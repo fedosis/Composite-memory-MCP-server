@@ -195,11 +195,17 @@ python -m pip install --index-url https://download.pytorch.org/whl/cpu \
 memory-server install-hermes-plugin
 ```
 
+To register the plugin for a specific profile instead:
+
+```bash
+memory-server install-hermes-plugin --hermes-home ~/.hermes/profiles/coder
+```
+
 The CPU PyTorch index avoids pulling CUDA libraries on CPU-only installations.
 For Qdrant, use `.[hermes,sentence,qdrant]` instead of `.[hermes,sentence,lancedb]`.
 For GPU embeddings, replace the CPU PyTorch index with the matching index from
-the official PyTorch selector. After installation, restart the Gateway from an
-interactive shell and verify the provider status. See the [Hermes Integration
+the official PyTorch selector. After installation, run `hermes gateway restart`
+from an interactive shell and verify the provider status. See the [Hermes Integration
 Guide](docs/INTEGRATION.md) for runtime selection and v0.19 compatibility notes.
 
 ## Dev Setup

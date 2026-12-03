@@ -66,6 +66,7 @@ FTS5_SEARCH_SQL = text("""
     ORDER BY rank
     LIMIT :limit
 """)
+_CONTEXT_FTS5_SEARCH_SQL = text(FTS5_SEARCH_SQL.text.replace("ORDER BY rank", "ORDER BY rank, facts.id ASC"))
 
 # Narrow catch tuple for the FTS fallback (see module docstring).
 _FTS_FALLBACK_ERRORS = (SQLAlchemyOperationalError, sqlite3.OperationalError)
@@ -110,9 +111,7 @@ class FactRepository:
             self._fts5_available = result.scalar() is not None
         except _FTS_FALLBACK_ERRORS as exc:
             if _is_expected_fts_failure(exc):
-                logger.debug(
-                    "FTS5 probe failed (%s); FTS unavailable — using fallback", exc
-                )
+                logger.debug("FTS5 probe failed (%s); FTS unavailable — using fallback", exc)
                 self._fts5_available = False
             else:
                 # Real DB operational failure (e.g. "database is locked") is
@@ -163,9 +162,7 @@ class FactRepository:
         )
         return set(result.scalars().all())
 
-    async def find_existing(
-        self, subject: str, predicate: str, object: str
-    ) -> Optional[Fact]:
+    async def find_existing(self, subject: str, predicate: str, object: str) -> Optional[Fact]:
         target_subject = normalize_spo_component(subject)
         target_predicate = normalize_spo_component(predicate)
         target_object = normalize_spo_component(object)
@@ -178,10 +175,14 @@ class FactRepository:
         for column, component in components:
             for token in component.split():
                 predicates.append(column.contains(token, autoescape=True))
-        stmt = select(FactORM).where(*predicates).order_by(
-            FactORM.confidence.desc(),
-            FactORM.created_at.desc(),
-            FactORM.id.desc(),
+        stmt = (
+            select(FactORM)
+            .where(*predicates)
+            .order_by(
+                FactORM.confidence.desc(),
+                FactORM.created_at.desc(),
+                FactORM.id.desc(),
+            )
         )
         result = await self._session.execute(stmt)
         for row in result.scalars().all():
@@ -204,6 +205,8 @@ class FactRepository:
         max_confidence: Optional[float] = None,
         lifecycle_state: Optional[str] = None,
         limit: int = 50,
+        *,
+        context_order: bool = False,
     ) -> list[Fact]:
         """Search facts with FTS5 full-text search or LIKE fallback.
 
@@ -217,11 +220,14 @@ class FactRepository:
             if fts5_q:
                 try:
                     result = await self._session.execute(
-                        FTS5_SEARCH_SQL,
+                        _CONTEXT_FTS5_SEARCH_SQL if context_order else FTS5_SEARCH_SQL,
                         {
-                            "query": fts5_q, "limit": limit,
-                            "subject": subject, "predicate": predicate,
-                            "object": object, "source": source,
+                            "query": fts5_q,
+                            "limit": limit,
+                            "subject": subject,
+                            "predicate": predicate,
+                            "object": object,
+                            "source": source,
                             "min_confidence": min_confidence,
                             "max_confidence": max_confidence,
                             "lifecycle_state": lifecycle_state,
@@ -235,9 +241,7 @@ class FactRepository:
                         return facts
                 except _FTS_FALLBACK_ERRORS as exc:
                     if _is_expected_fts_failure(exc):
-                        logger.debug(
-                            "FTS5 search failed (%s); falling back to LIKE", exc
-                        )
+                        logger.debug("FTS5 search failed (%s); falling back to LIKE", exc)
                     else:
                         # Real DB failure — do not hide it behind the LIKE
                         # fallback (see module docstring).
@@ -275,8 +279,10 @@ class FactRepository:
                 | FactORM.predicate.like(pattern, escape="\\")
                 | FactORM.object.like(pattern, escape="\\")
             )
-        stmt = stmt.order_by(FactORM.created_at.desc()).limit(limit)
-        result = await self._session.execute(stmt)
+        stmt = stmt.order_by(FactORM.created_at.desc())
+        if context_order:
+            stmt = stmt.order_by(FactORM.id.asc())
+        result = await self._session.execute(stmt.limit(limit))
         return [row.to_pydantic() for row in result.scalars().all()]
 
     async def update(self, fact_id: str, **kwargs) -> Optional[Fact]:
@@ -301,8 +307,13 @@ class FactRepository:
     ) -> Fact:
         """Session-aware CAS; use LifecycleRepository.transition to add history/event."""
         return await _cas_transition(
-            self._session, FactORM, memory_id, new_state,
-            expected_state, expected_version, confidence,
+            self._session,
+            FactORM,
+            memory_id,
+            new_state,
+            expected_state,
+            expected_version,
+            confidence,
         )
 
     async def update_lifecycle_state(self, fact_id: str, new_state: str) -> Optional[Fact]:

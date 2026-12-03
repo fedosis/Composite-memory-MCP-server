@@ -10,6 +10,7 @@ scores to 0.0-1.0 and deduplicates by content.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -38,7 +39,7 @@ class RankResult:
     content: str
     score: float = 0.0
     source: str = "fts"  # fts | semantic | graph
-    confidence: float = 1.0
+    confidence: float | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -175,10 +176,8 @@ class RankMerger:
     ) -> list[RankResult]:
         """Convert a list of Fact objects to FTS RankResults.
 
-        The score from FTS5 is not yet available in the Fact model directly,
-        so we infer it from confidence. In a real query the FTS5 rank column
-        provides the score — here we keep a placeholder until the raw FTS
-        score is surfaced.
+        FTS relevance is assigned from result position; canonical claim
+        confidence is carried separately when the fact provides it.
         """
         results: list[RankResult] = []
         for i, fact in enumerate(facts):
@@ -191,7 +190,7 @@ class RankMerger:
                     content=content,
                     score=score,
                     source="fts",
-                    confidence=fact.confidence,
+                    confidence=getattr(fact, "confidence", None),
                     metadata={
                         "id": fact.id,
                         "subject": fact.subject,
@@ -234,12 +233,20 @@ class RankMerger:
                 obj = payload.get("object", "")
                 content = f"{subj} {pred} {obj}".strip()
             score = r.get("score", 0.0)
+            confidence = payload.get("confidence")
+            if (
+                not isinstance(confidence, (int, float))
+                or isinstance(confidence, bool)
+                or not 0 <= confidence <= 1
+                or not math.isfinite(confidence)
+            ):
+                confidence = None
             results.append(
                 RankResult(
                     content=content or "No content",
                     score=score,
                     source="semantic",
-                    confidence=payload.get("confidence", 1.0),
+                    confidence=confidence,
                     metadata={
                         "id": r.get("id", ""),
                         **payload,
@@ -276,7 +283,7 @@ class RankMerger:
                     content=name,
                     score=score,
                     source="graph",
-                    confidence=1.0,
+                    confidence=None,
                     metadata=entity,
                 )
             )
@@ -292,7 +299,7 @@ class RankMerger:
                         content=rel_content,
                         score=0.8,  # Relations are informative but secondary to entities
                         source="graph",
-                        confidence=1.0,
+                        confidence=None,
                         metadata=rel,
                     )
                 )

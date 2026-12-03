@@ -344,6 +344,34 @@ def test_s204_incomplete_same_namespace_coverage_fails_closed(tmp_path: Path) ->
     os.chmod(proc / "5150" / "fd", 0o700)
 
 
+def test_s204_unreadable_same_namespace_descriptor_fails_closed(tmp_path: Path) -> None:
+    import errno
+
+    module = _s204_storage_lock()
+    proc = tmp_path / "proc"
+    pid = 5151 if os.getpid() == 5150 else 5150
+    entry = _s204_fake_proc(proc, pid, {}, namespace=_s204_own_namespace(), uid=os.getuid())
+    descriptor = entry / "fd" / "3"
+    descriptor.write_bytes(b"")
+    (proc / "locks").write_text("")
+    with pytest.raises(OSError) as exc:
+        os.readlink(descriptor)
+    assert exc.value.errno == errno.EINVAL
+
+    inventory = module.scan_writer_inventory(
+        {"source": str(tmp_path / "memory.db")}, proc_root=proc, exclude_pids=(os.getpid(),)
+    )
+    assert inventory.scanned_pids == 1
+    assert inventory.excluded_foreign_namespace == 0
+    assert inventory.excluded_foreign_credential == 0
+    assert not inventory.records
+    assert not inventory.lock_records
+    assert len(inventory.gaps) == 1
+    assert inventory.gaps[0].startswith(f"descriptor 3 of pid {pid} could not be read:")
+    assert inventory.covered is False
+    assert inventory.code == "E_WRITER_STATE_UNKNOWN"
+
+
 def test_s204_missing_proc_root_is_unsupported_and_fails_closed(tmp_path: Path) -> None:
     module = _s204_storage_lock()
     inventory = module.scan_writer_inventory(

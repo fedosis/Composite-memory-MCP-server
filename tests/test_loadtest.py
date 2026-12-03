@@ -10,21 +10,27 @@ Scenarios (all in one session):
 
 import asyncio
 import json
+import os
 import statistics
+import threading
 import time
-from uuid import uuid4
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from uuid import NAMESPACE_DNS, uuid4, uuid5
 
 import pytest
-from storage.outbox import OutboxRepository
+from sqlalchemy import select
+from storage.outbox import OutboxEntryORM
 
-from memory_server import server as server_module
-from memory_server.server import (
-    _get_graph_router,
-    _get_outbox_worker,
-    _get_provider,
-    _get_router,
-    mcp,
-)
+from memory_server.providers.embedding_provider import SentenceTransformerEmbeddingProvider
+from memory_server.providers.graph_provider import SimpleGraph
+from memory_server.providers.qdrant_provider import QdrantProvider
+from memory_server.providers.sqlite_provider import SQLiteProvider
+from memory_server.settings import Settings
+from memory_server.transports import mcp_stdio
+from tests.synthetic_storage_env import assert_not_live
 
 pytestmark = pytest.mark.asyncio
 
@@ -33,72 +39,268 @@ pytestmark = pytest.mark.asyncio
 
 async def _call_tool(name: str, args: dict) -> dict:
     """Call an MCP tool and parse the JSON result."""
-    content_list, _ = await mcp.call_tool(name, args)
+    content_list, _ = await mcp_stdio.mcp.call_tool(name, args)
     return json.loads(content_list[0].text)
 
 
-async def _reset_isolated_server(tmp_path, monkeypatch) -> None:
-    """Reset shared server singletons and point tests at a fresh backend."""
-    monkeypatch.setenv("MEMORY_SERVER_DB_URL", f"sqlite+aiosqlite:///{tmp_path / 'memory.db'}")
-    monkeypatch.setenv("MEMORY_VECTOR_BACKEND", "qdrant")
+@asynccontextmanager
+async def _load_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[tuple[mcp_stdio.MCPComposition, float, Callable[[], dict]]]:
+    model_value = os.environ.get("CMMS_TEST_EMBEDDING_MODEL")
+    assert model_value, "LOAD requires CMMS_TEST_EMBEDDING_MODEL with the approved local model"
+    model = Path(model_value).resolve()
+    assert model.is_dir() and (model / "modules.json").is_file(), "Invalid local embedding model directory"
+    assert all(os.environ.get(key) == "1" for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"))
+    assert mcp_stdio._active_composition is None, "LOAD cannot borrow an existing MCP owner"
 
-    for attr in (
-        "_outbox_task",
-        "_outbox_worker",
-        "_router",
-        "_graph_router",
-        "_graph",
-        "_qdrant",
-        "_lancedb",
-        "_embedder",
-        "_provider",
-        "_hybrid_router",
-    ):
-        value = getattr(server_module, attr)
-        if attr == "_outbox_task" and value is not None and not value.done():
-            value.cancel()
+    root = tmp_path.resolve(strict=True) / "load"
+    data = root / "data"
+    db = data / "memory.db"
+    snapshot = data / "graph.json"
+    for path in (root, db, snapshot, data / "lancedb"):
+        assert_not_live(path)
+    root.mkdir()
+    data.mkdir()
+    db_url = f"sqlite+aiosqlite:///{db}"
+
+    with monkeypatch.context() as patch:
+        for key, value in {
+            "DATA_ROOT": root,
+            "DB_URL": db_url,
+            "GRAPH_SNAPSHOT_PATH": snapshot,
+            "LANCEDB_PATH": data / "lancedb",
+            "VECTOR_BACKEND": "qdrant",
+            "QDRANT_LOCATION": ":memory:",
+            "EMBEDDING_PROVIDER": "sentence-transformers",
+            "EMBEDDING_MODEL": model,
+            "EMBEDDING_DEVICE": "cpu",
+        }.items():
+            patch.setenv(f"MEMORY_SERVER_{key}", str(value))
+        settings = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
+        assert settings.db_url == db_url and settings.graph_snapshot_path == snapshot
+        assert settings.vector_backend == "qdrant" and settings.qdrant_location == ":memory:"
+        assert settings.embedding_provider == "sentence-transformers"
+        assert settings.embedding_model == str(model) and settings.embedding_device == "cpu"
+        assert settings.extraction_mode == "regex" and settings.llm_model is None
+        patch.setattr(mcp_stdio, "get_settings", lambda: settings)
+
+        composition = primary = None
+        cold_start = time.perf_counter()
+        try:
+            async with mcp_stdio.lifespan(mcp_stdio.mcp):
+                try:
+                    composition = mcp_stdio._runtime_or_raise()
+                    layout, runtime = composition.layout, composition.runtime
+                    assert composition.settings is settings and layout.data_root == root
+                    assert layout.sqlite.local_path == db and layout.graph_snapshot_path == snapshot
+                    assert layout.vector.kind == "memory" and layout.vector.qdrant_location == ":memory:"
+                    assert layout.compatibility == ("ephemeral-projection:vector",)
+                    assert not layout.unavailable_projections
+                    assert runtime.layout is layout and composition.factory.runtime is runtime
+                    assert layout.root_lock_path.is_relative_to(root)
+                    assert runtime.started and composition.app is not None
+                    assert runtime.lock is not None and runtime.lock.root == root
+                    assert runtime.lock._fh is not None
+                    assert composition.worker_task is not None and not composition.worker_task.done()
+
+                    await _call_tool("ping", {})
+                    first_ping_ms = (time.perf_counter() - cold_start) * 1000
+
+                    deps = runtime.dependencies
+                    assert isinstance(deps.sqlite, SQLiteProvider)
+                    assert isinstance(deps.vector, QdrantProvider)
+                    assert isinstance(deps.graph, SimpleGraph)
+                    assert isinstance(deps.embedder, SentenceTransformerEmbeddingProvider)
+                    assert await mcp_stdio._get_provider() is deps.sqlite
+                    assert (await mcp_stdio._get_router())._vector_provider is deps.vector
+                    graph_router = await mcp_stdio._get_graph_router()
+                    assert graph_router.graph is deps.graph
+                    worker = deps.outbox_worker
+                    assert worker._engine is deps.sqlite.engine and worker._qdrant is deps.vector
+                    assert worker._embedder is deps.embedder and worker._graph_router is graph_router
+                    assert deps.embedder._model_name == str(model) and deps.embedder._device == "cpu"
+                    first_use = _watch_first_model_use(patch, deps.embedder, cold_start)
+                    yield composition, first_ping_ms, first_use
+                except BaseException as exc:
+                    primary = exc
+                    raise
+        except BaseException as exc:
+            if primary is not None and exc is not primary:
+                primary.add_note(f"MCP lifespan also failed while closing ({type(exc).__name__})")
+                raise primary from None
+            primary = exc
+            raise
+        finally:
             try:
-                await value
-            except asyncio.CancelledError:
-                pass
-            setattr(server_module, attr, None)
-            continue
-        if hasattr(value, "close"):
-            try:
-                await value.close()
-            except Exception:
-                pass
-        setattr(server_module, attr, None)
+                assert mcp_stdio._active_composition is None, "MCP owner slot was not cleared"
+                if composition is not None:
+                    runtime = composition.runtime
+                    report = runtime._report
+                    assert report is not None, "No actual runtime shutdown report"
+                    assert report.code is None and report.unsettled == 0, "Runtime shutdown did not settle"
+                    assert not (report.lock_retained or report.retained_resources or report.errors)
+                    assert runtime.state == "CLOSED" and runtime.lock is None
+                    assert composition.worker_task is not None and composition.worker_task.done()
+                    assert _owned_work_is_idle(runtime), "Owned work survived MCP close"
+                    print("  MCP shutdown: CLOSED, unsettled=0, no retained resources or lock")
+            except AssertionError as exc:
+                if primary is None:
+                    raise
+                primary.add_note(f"MCP shutdown verification failed: {exc}")
 
 
-async def _drain_outbox(timeout_s: float = 60.0) -> dict:
-    """Process all pending outbox entries until the queue is empty."""
-    worker = await _get_outbox_worker()
-    deadline = time.monotonic() + timeout_s
-    total_processed = 0
-    total_failed = 0
+def _watch_first_model_use(patch, embedder, cold_start):
+    assert embedder._model is None, "First-use timing requires a cold model"
+    loop_thread = threading.current_thread()
+    lock = threading.Lock()
+    first = {}
 
-    while True:
-        summary = await worker.process_all_pending()
-        total_processed += summary.get("processed", 0)
-        total_failed += summary.get("failed", 0)
+    def observe(kind, method):
+        def forward(value):
+            if kind == "batch" and not value:
+                return method(value)
+            with lock:
+                entry = time.perf_counter()
+                is_first = not first
+                if is_first:
+                    first.update(
+                        kind=kind, entry=entry, on_loop=threading.current_thread() is loop_thread,
+                    )
+                elif "end" not in first and "next_entry" not in first:
+                    first["next_entry"] = entry
+            result = method(value)
+            if is_first:
+                finished = time.perf_counter()
+                with lock:
+                    first["end"] = finished
+            return result
 
-        async with worker._session_factory() as session:
-            repo = OutboxRepository(session)
-            pending = await repo.get_pending_count()
+        return forward
 
-        if pending == 0:
+    embed = observe("single", embedder.embed)
+    embed_batch = observe("batch", embedder.embed_batch)
+    patch.setattr(embedder, "embed", lambda text: embed(text))
+    patch.setattr(embedder, "embed_batch", lambda texts: embed_batch(texts))
+
+    def timing():
+        with lock:
+            assert "end" in first, "The first real model call did not complete successfully"
             return {
-                "processed": total_processed,
-                "failed": total_failed,
-                "pending": pending,
+                "kind": first["kind"],
+                "on_loop": first["on_loop"],
+                "overlap": first.get("next_entry", first["end"]) < first["end"],
+                "entry_ms": (first["entry"] - cold_start) * 1000,
+                "duration_ms": (first["end"] - first["entry"]) * 1000,
+                "completed_ms": (first["end"] - cold_start) * 1000,
             }
 
-        if time.monotonic() >= deadline:
-            raise AssertionError(
-                f"Timed out waiting for outbox drain: {pending} pending entries "
-                f"after processing {total_processed}"
+    return timing
+
+
+def _owned_work_is_idle(runtime, worker_task=None):
+    _, tasks, natives = runtime.owned_snapshot()
+    return (
+        all(
+            (worker_task is not None and record.task is worker_task and record.state == "ATTACHED")
+            or (
+                record.state not in {"RESERVED", "ATTACHED", "ATTACH_UNKNOWN"}
+                and (record.task is None or record.task.done())
             )
+            for record in tasks
+        )
+        and all(
+            record.state == "TERMINATED"
+            and (record.thread is None or not record.thread.is_alive())
+            and all(
+                future is None or future.done()
+                for future in (record.reaper, record.native_future, record.async_result)
+            )
+            for record in natives
+        )
+        and all(future.done() for pair in runtime._executors.items() for future in pair)
+        and all(task.done() for task in runtime._admitted)
+    )
+
+
+async def _join_read(read, deadline):
+    """Keep the read owned by this case until it exits, even on timeout/cancel."""
+    task = asyncio.create_task(read)
+    try:
+        async with asyncio.timeout_at(deadline):
+            result = await asyncio.shield(task)
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError("LOAD read exceeded its deadline")
+            return result
+    except BaseException as primary:
+        # A Qdrant read may be using to_thread. Never close its owner underneath
+        # it. The parent test unit's wall limit bounds this failure-path join.
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        try:
+            task.result()
+        except BaseException as secondary:
+            if secondary is not primary:
+                primary.add_note(f"In-flight LOAD read also failed ({type(secondary).__name__})")
+        raise
+
+
+async def _outbox_census(provider):
+    entry = OutboxEntryORM
+    async with provider._session_factory() as session:
+        rows = await session.execute(
+            select(entry.id, entry.status, entry.record_type, entry.record_id, entry.operation)
+            .order_by(entry.id)
+        )
+        census = tuple(tuple(row) for row in rows)
+    assert all(
+        status in {"pending", "processing", "completed", "failed"}
+        for _, status, _, _, _ in census
+    ), "Unknown committed outbox status"
+    return census
+
+
+def _idle_epoch(composition):
+    runtime = composition.runtime
+    worker = runtime.dependencies.outbox_worker
+    worker_task = composition.worker_task
+    assert mcp_stdio._runtime_or_raise() is composition and worker_task is not None
+    assert not worker_task.done(), "Outbox worker exited before settlement"
+    epoch, tasks, _ = runtime.owned_snapshot()
+    assert any(record.task is worker_task and record.state == "ATTACHED" for record in tasks)
+    if (
+        worker._active_claim is not None or worker._retained_claims or worker._claim_lock.locked()
+        or (worker._compact_task is not None and not worker._compact_task.done())
+        or not _owned_work_is_idle(runtime, worker_task)
+    ):
+        return None
+    return epoch
+
+
+async def _wait_for_settlement(composition):
+    """Observe committed idle state; let the production worker do all claiming."""
+    provider = composition.runtime.dependencies.sqlite
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 60.0
+    try:
+        async with asyncio.timeout_at(deadline):
+            while loop.time() < deadline:
+                before = _idle_epoch(composition)
+                if before is not None:
+                    census = await _join_read(_outbox_census(provider), deadline)
+                    if before == _idle_epoch(composition) and all(
+                        status in {"completed", "failed"} for _, status, _, _, _ in census
+                    ):
+                        return census, before
+                await asyncio.sleep(0.01)
+    except TimeoutError as exc:
+        raise TimeoutError("Outbox did not reach committed settlement within 60 seconds") from exc
+    raise TimeoutError("Outbox did not reach committed settlement within 60 seconds")
 
 
 def _get_vmrss_kb() -> int:
@@ -462,16 +664,19 @@ async def _scenario_mixed_workload() -> dict:
 # ─── Scenario 5: Data integrity after load ──────────────────────────────
 
 
-async def _scenario_data_integrity() -> dict:
+async def _scenario_data_integrity(composition, census) -> dict:
     """Count SQLite facts, graph nodes, Qdrant points — verify consistency."""
-    provider = await _get_provider()
-    router = await _get_router()
-    graph_router = await _get_graph_router()
+    provider = await mcp_stdio._get_provider()
+    router = await mcp_stdio._get_router()
+    graph_router = await mcp_stdio._get_graph_router()
     graph = graph_router.graph
+    deps = composition.runtime.dependencies
+    assert provider is deps.sqlite and graph is deps.graph
 
     # SQLite fact count
-    sqlite_facts = await provider.search_facts(text="", limit=100000)
+    sqlite_facts = await provider.search_facts(text=None, limit=100000)
     sqlite_count = len(sqlite_facts)
+    assert sqlite_count < 100000, "SQLite integrity read reached its limit"
     print(f"\n  [integrity] SQLite facts: {sqlite_count}")
 
     # Graph node count
@@ -481,8 +686,35 @@ async def _scenario_data_integrity() -> dict:
 
     # Vector store point count via scroll
     vector_prov = router._vector_provider
+    assert vector_prov is deps.vector
     qdrant_points = await vector_prov.scroll(limit=100000)
     qdrant_count = len(qdrant_points)
+    assert qdrant_count == await vector_prov.count_points(), "Qdrant integrity scroll was incomplete"
+    point_types = {point["id"]: point["payload"].get("memory_type") for point in qdrant_points}
+    assert len(point_types) == qdrant_count, "Duplicate Qdrant point IDs"
+
+    # Qdrant includes indexed beliefs and facts outside the active SQLite filter.
+    # Failed indexing is terminal but does not prove a vector was written.
+    active_facts = {str(uuid5(NAMESPACE_DNS, f"fact:{fact.id}")) for fact in sqlite_facts}
+    assert len(active_facts) == sqlite_count, "Duplicate SQLite fact IDs"
+    known_types = dict.fromkeys(active_facts, "fact")
+    failed = set()
+    completed = set()
+    for _, status, kind, record_id, operation in census:
+        if kind in {"fact", "belief"} and operation == f"index_{kind}":
+            point_id = str(uuid5(NAMESPACE_DNS, f"{kind}:{record_id}"))
+            known_types[point_id] = kind
+            (completed if status == "completed" else failed).add(point_id)
+    assert all(
+        point_id in known_types and known_types[point_id] == kind
+        for point_id, kind in point_types.items()
+    ), "Unexpected Qdrant point identity or memory type"
+    missing_facts = active_facts - point_types.keys()
+    if not missing_facts.issubset(failed - completed):
+        raise AssertionError("Unexplained missing active fact vectors")
+    completed_beliefs = {point_id for point_id in completed if known_types[point_id] == "belief"}
+    if not completed_beliefs.issubset(point_types):
+        raise AssertionError("Missing completed belief vectors")
     print(f"    Vector store points: {qdrant_count}")
 
     # Consistency check
@@ -500,6 +732,11 @@ async def _scenario_data_integrity() -> dict:
         "qdrant_points": qdrant_count,
         "sqlite_eq_qdrant": sqlite_qdrant_ok,
         "discrepancies": discrepancies,
+        "vector_beliefs": sum(kind == "belief" for kind in point_types.values()),
+        "vector_facts_outside_active_filter": sum(
+            kind == "fact" and point_id not in active_facts for point_id, kind in point_types.items()
+        ),
+        "active_facts_missing_after_failed_index": len(missing_facts),
     }
 
     print(f"    SQLite == Qdrant: {sqlite_qdrant_ok}")
@@ -528,19 +765,20 @@ class TestLoadTest:
 
     async def test_full_loadtest(self, tmp_path, monkeypatch):
         """Run all 5 load test scenarios sequentially and report results."""
-        await _reset_isolated_server(tmp_path, monkeypatch)
         print("\n" + "=" * 72)
         print("  COMPOSITE MEMORY MCP SERVER — LOAD TEST")
         print("=" * 72)
+        print("\n--- Warmup (cold composition + first ping) ---")
 
-        results = {}
+        async with _load_owner(tmp_path, monkeypatch) as (composition, first_ping_ms, first_use):
+            results, summary = await self._run_scenarios(composition, first_ping_ms, first_use)
 
-        # ── Warmup ──
-        print("\n--- Warmup (cold start + ping) ---")
-        t0 = time.perf_counter()
-        await _call_tool("ping", {})
-        warmup_ms = (time.perf_counter() - t0) * 1000
-        print(f"  First ping: {warmup_ms:.1f}ms (includes model load)")
+        TestLoadTest.summary = summary
+        TestLoadTest.results = results
+
+    async def _run_scenarios(self, composition, first_ping_ms, first_use):
+        print(f"  Cold composition to first ping: {first_ping_ms:.1f}ms")
+        results: dict[str, Any] = {"first_ping_ms": first_ping_ms}
 
         mem_before = await _measure_memory()
         print(f"  VmRSS before: {mem_before['vmrss_kb']} KB")
@@ -604,12 +842,30 @@ class TestLoadTest:
         print("\n" + "-" * 72)
         print("  SCENARIO 5: DATA INTEGRITY AFTER LOAD")
         print("-" * 72)
-        outbox_summary = await _drain_outbox()
+        census, epoch = await _wait_for_settlement(composition)
+        statuses = [status for _, status, _, _, _ in census]
+        results["outbox"] = {status: statuses.count(status) for status in ("completed", "failed")}
         print(
-            "  Outbox drained before integrity check: "
-            f"processed={outbox_summary['processed']} failed={outbox_summary['failed']}"
+            "  Outbox settled before integrity check: "
+            f"completed={results['outbox']['completed']} failed={results['outbox']['failed']}"
         )
-        results["integrity"] = await _scenario_data_integrity()
+
+        async def read_integrity():
+            provider = composition.runtime.dependencies.sqlite
+            assert _idle_epoch(composition) == epoch, "Ownership changed before integrity read"
+            if await _outbox_census(provider) != census:
+                raise AssertionError("Outbox changed before integrity read")
+            assert _idle_epoch(composition) == epoch, "Work started before integrity read"
+            report = await _scenario_data_integrity(composition, census)
+            assert _idle_epoch(composition) == epoch, "Work ran during integrity read"
+            if await _outbox_census(provider) != census:
+                raise AssertionError("Outbox changed during integrity read")
+            assert _idle_epoch(composition) == epoch, "Ownership changed during integrity read"
+            return report
+
+        results["integrity"] = await _join_read(read_integrity(), asyncio.get_running_loop().time() + 60.0)
+        results["first_model_use"] = first_use()
+        print(f"  First real model call: {results['first_model_use']}")
 
         # ── Final summary ──
         print("\n" + "=" * 72)
@@ -677,10 +933,6 @@ class TestLoadTest:
         summary_text = " | ".join(summary_parts)
         print(f"\n  Load test complete — {summary_text}")
 
-        # Store summary as class attribute for external access
-        TestLoadTest.summary = summary_text
-        TestLoadTest.results = results
-
         # No crash assertions
         assert v["search_verification_rate"] >= 0.9, (
             f"Search verification rate too low: {v['search_verification_rate']}"
@@ -692,5 +944,4 @@ class TestLoadTest:
             f"Data integrity violation: SQLite {ig['sqlite_facts']} != Qdrant {ig['qdrant_points']}"
         )
 
-        # Return results so pytest can print them
-        return results
+        return results, summary_text

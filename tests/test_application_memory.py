@@ -32,7 +32,6 @@ from memory_server.providers.sqlite_provider import SQLiteProvider
 from memory_server.services.ingestion_service import MemoryIngestionService
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-APPLICATION_DIR = REPO_ROOT / "src" / "memory_server" / "application"
 WIRE_SNAPSHOT = REPO_ROOT / "tests" / "fixtures" / "runtime_contracts.json"
 LIVE_DATA_ROOTS = (Path("/home/shtorm/.hermes/data"), Path("/home/shtorm/memory-server/data"))
 TOOL_NAMES_C00 = frozenset(
@@ -530,7 +529,7 @@ async def test_graph_derived_from_best_effort_is_preserved(tmp_path) -> None:
         assert survived["fact"].id
 
 
-async def test_application_builds_from_a_provider_without_importing_the_runtime(live_env) -> None:
+async def test_application_builds_from_a_provider_without_importing_the_runtime(live_env, tmp_path) -> None:
     """RED-by-absence — parity guard for the C10 handoff shape."""
     from memory_server.application import MemoryApplication, MemoryPolicy
     app, provider = live_env
@@ -540,13 +539,70 @@ async def test_application_builds_from_a_provider_without_importing_the_runtime(
         _session_factory = object()  # the RuntimeDependencies.sqlite shape
     duck = MemoryApplication.from_provider(SqliteHandle())
     assert duck.memory is not None and "memory_server" not in json.dumps(duck.describe())
-    forbidden = ("memory_server.runtime", "memory_server.server", "memory_server.providers",
-                 "memory_server.plugins", "memory_server.transports")
-    for path in sorted(APPLICATION_DIR.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        modules = [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
-        modules += [n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module]
-        assert not any(m.startswith(forbidden) for m in modules), (path, modules)
+
+    source = textwrap.dedent("""\
+        import sys
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from sqlalchemy.engine import Engine
+        from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+        from sqlalchemy.orm import Session
+
+        blocked = []
+
+        def audit(event, args):
+            if event in {"sqlite3.connect", "socket.connect", "socket.getaddrinfo"}:
+                blocked.append(event)
+                raise AssertionError(f"Unexpected I/O: {event}")
+
+        sys.addaudithook(audit)
+        forbidden = (
+            "memory_server.runtime", "memory_server.server", "memory_server.plugins",
+            "memory_server.transports", "sentence_transformers", "transformers", "torch",
+        )
+
+        def loaded(prefixes):
+            return sorted(name for name in sys.modules
+                          if any(name == prefix or name.startswith(prefix + ".") for prefix in prefixes))
+
+        assert not loaded((*forbidden, "memory_server.application"))
+        borrowed = Mock(side_effect=AssertionError("Unexpected borrowed session creation"))
+        stop = AssertionError("Unexpected owned engine or session creation")
+        with (
+            patch.object(Engine, "__init__", side_effect=stop) as engine,
+            patch.object(AsyncEngine, "__init__", side_effect=stop) as async_engine,
+            patch.object(Session, "__init__", side_effect=stop) as session,
+            patch.object(AsyncSession, "__init__", side_effect=stop) as async_session,
+        ):
+            import memory_server.application as core
+            from memory_server.application import MemoryApplication, MemoryService
+
+            assert Path(core.__file__).resolve().is_relative_to(Path(sys.argv[1]))
+            app = MemoryApplication.from_provider(SimpleNamespace(_session_factory=borrowed))
+            assert isinstance(app.memory, MemoryService)
+            assert app.memory.session_factory is borrowed
+            for spy in (borrowed, engine, async_engine, session, async_session):
+                spy.assert_not_called()
+        assert not blocked, blocked
+        assert not loaded(forbidden), loaded(forbidden)
+        """)
+    home, temp = tmp_path / "home", tmp_path / "tmp"
+    home.mkdir()
+    temp.mkdir()
+    _SCRATCH_PATHS.extend([tmp_path, home, temp])
+    src = REPO_ROOT / "src"
+    result = subprocess.run(
+        [sys.executable, "-B", "-s", "-c", source, str(src)],
+        cwd=tmp_path,
+        env={
+            "HOME": str(home), "TMPDIR": str(temp), "PYTHONPATH": os.pathsep.join(map(str, (src, REPO_ROOT))),
+            "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+        },
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_bulk_import_is_not_published_as_a_new_tool() -> None:

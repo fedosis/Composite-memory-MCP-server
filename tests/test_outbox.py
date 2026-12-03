@@ -890,96 +890,373 @@ class TestOutboxWorker:
 
     async def test_index_fact_false_upsert_not_completed_retried_then_failed(self):
         """qdrant.upsert returning False → never completed; retried then failed."""
+        fake_qdrant = _FakeQdrantFalse()
+        upsert_returns = []
+        original_upsert = fake_qdrant.upsert
+
+        async def observed_upsert(**kwargs):
+            returned = await original_upsert(**kwargs)
+            upsert_returns.append((kwargs["point_id"], kwargs["payload"], returned))
+            return returned
+
+        fake_qdrant.upsert = observed_upsert
         worker = await _make_worker(
-            qdrant=_FakeQdrantFalse(),
+            qdrant=fake_qdrant,
             embedder=_FakeEmbedder(),
             graph_router=None,
         )
         try:
             await self._insert_entry(
-                worker, "index_fact", "f-false-upsert",
+                worker,
+                "index_fact",
+                "f-false-upsert",
                 {"subject": "S", "predicate": "p", "object": "O", "source": "test"},
             )
+            row = await self._entry_row(worker, "f-false-upsert")
+            event_id = row.id
+            expected_point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, "fact:f-false-upsert"))
+            expected_payload = {
+                "subject": "S",
+                "predicate": "p",
+                "object": "O",
+                "source": "test",
+                "memory_type": "fact",
+            }
+            assert row.record_type == "fact"
+            assert row.record_id == "f-false-upsert"
+            assert row.operation == "index_fact"
             assert await worker.process_all_pending() == {"processed": 0, "failed": 0}
-            assert (await self._entry_row(worker, "f-false-upsert")).status == "pending"
+            row = await self._entry_row(worker, "f-false-upsert")
+            assert row.id == event_id
+            assert row.record_type == "fact"
+            assert row.record_id == "f-false-upsert"
+            assert row.operation == "index_fact"
+            assert row.status == "pending"
+            assert row.retry_count == 1
+            assert row.error == "E_OUTBOX"
+            assert fake_qdrant.upsert_calls == 1
+            assert fake_qdrant.upsert_batch_calls == 0
+            assert len(upsert_returns) == 1
+            assert upsert_returns[0][0] == expected_point_id
+            assert upsert_returns[0][1] == expected_payload
+            assert upsert_returns[0][2] is False
             assert await worker.process_all_pending() == {"processed": 0, "failed": 0}
-            assert (await self._entry_row(worker, "f-false-upsert")).status == "pending"
+            row = await self._entry_row(worker, "f-false-upsert")
+            assert row.id == event_id
+            assert row.record_type == "fact"
+            assert row.record_id == "f-false-upsert"
+            assert row.operation == "index_fact"
+            assert row.status == "pending"
+            assert row.retry_count == 2
+            assert row.error == "E_OUTBOX"
+            assert fake_qdrant.upsert_calls == 2
+            assert fake_qdrant.upsert_batch_calls == 0
+            assert len(upsert_returns) == 2
+            assert upsert_returns[1][0] == expected_point_id
+            assert upsert_returns[1][1] == expected_payload
+            assert upsert_returns[1][2] is False
             assert await worker.process_all_pending() == {"processed": 0, "failed": 1}
             row = await self._entry_row(worker, "f-false-upsert")
+            assert row.id == event_id
+            assert row.record_type == "fact"
+            assert row.record_id == "f-false-upsert"
+            assert row.operation == "index_fact"
             assert row.status == "failed"
             assert row.retry_count == 3
-            assert "returned False" in (row.error or "")
+            assert row.error == "E_OUTBOX"
+            assert fake_qdrant.upsert_calls == 3
+            assert fake_qdrant.upsert_batch_calls == 0
+            assert len(upsert_returns) == 3
+            assert upsert_returns[2][0] == expected_point_id
+            assert upsert_returns[2][1] == expected_payload
+            assert upsert_returns[2][2] is False
         finally:
             await worker.close()
 
     async def test_index_belief_false_upsert_not_completed_retried_then_failed(self):
         """Belief upsert returning False → never completed; retried then failed."""
+        fake_qdrant = _FakeQdrantFalse()
+        upsert_returns = []
+        original_upsert = fake_qdrant.upsert
+
+        async def observed_upsert(**kwargs):
+            returned = await original_upsert(**kwargs)
+            upsert_returns.append(
+                (
+                    kwargs["point_id"],
+                    tuple(sorted(dict(kwargs["payload"]).items())),
+                    returned,
+                )
+            )
+            return returned
+
+        fake_qdrant.upsert = observed_upsert
         worker = await _make_worker(
-            qdrant=_FakeQdrantFalse(),
+            qdrant=fake_qdrant,
             embedder=_FakeEmbedder(),
             graph_router=None,
         )
         try:
             await self._insert_entry(
-                worker, "index_belief", "b-false-upsert",
+                worker,
+                "index_belief",
+                "b-false-upsert",
                 {"proposition": "P", "confidence": 0.5, "tags": []},
             )
+            row = await self._entry_row(worker, "b-false-upsert")
+            event_id = row.id
+            expected_point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, "belief:b-false-upsert"))
+            expected_payload = {
+                "proposition": "P",
+                "confidence": 0.5,
+                "tags": [],
+                "source": "system",
+                "memory_type": "belief",
+            }
+            expected_payload_items = tuple(sorted(expected_payload.items()))
+            expected_record_payload = {"proposition": "P", "confidence": 0.5, "tags": []}
             assert await worker.process_all_pending() == {"processed": 0, "failed": 0}
-            assert (await self._entry_row(worker, "b-false-upsert")).status == "pending"
+            row = await self._entry_row(worker, "b-false-upsert")
+            assert row.id == event_id
+            assert row.record_type == "belief"
+            assert row.record_id == "b-false-upsert"
+            assert row.operation == "index_belief"
+            assert json.loads(row.payload_json) == expected_record_payload
+            assert row.status == "pending"
+            assert row.retry_count == 1
+            assert row.error == "E_OUTBOX"
+            assert fake_qdrant.upsert_calls == 1
+            assert fake_qdrant.upsert_batch_calls == 0
+            assert len(upsert_returns) == 1
+            assert upsert_returns[0][0] == expected_point_id
+            assert upsert_returns[0][1] == expected_payload_items
+            assert upsert_returns[0][2] is False
             assert await worker.process_all_pending() == {"processed": 0, "failed": 0}
-            assert (await self._entry_row(worker, "b-false-upsert")).status == "pending"
+            row = await self._entry_row(worker, "b-false-upsert")
+            assert row.id == event_id
+            assert row.record_type == "belief"
+            assert row.record_id == "b-false-upsert"
+            assert row.operation == "index_belief"
+            assert json.loads(row.payload_json) == expected_record_payload
+            assert row.status == "pending"
+            assert row.retry_count == 2
+            assert row.error == "E_OUTBOX"
+            assert fake_qdrant.upsert_calls == 2
+            assert fake_qdrant.upsert_batch_calls == 0
+            assert len(upsert_returns) == 2
+            assert upsert_returns[1][0] == expected_point_id
+            assert upsert_returns[1][1] == expected_payload_items
+            assert upsert_returns[1][2] is False
             assert await worker.process_all_pending() == {"processed": 0, "failed": 1}
             row = await self._entry_row(worker, "b-false-upsert")
+            assert row.id == event_id
+            assert row.record_type == "belief"
+            assert row.record_id == "b-false-upsert"
+            assert row.operation == "index_belief"
+            assert json.loads(row.payload_json) == expected_record_payload
             assert row.status == "failed"
             assert row.retry_count == 3
-            assert "returned False" in (row.error or "")
+            assert row.error == "E_OUTBOX"
+            assert fake_qdrant.upsert_calls == 3
+            assert fake_qdrant.upsert_batch_calls == 0
+            assert len(upsert_returns) == 3
+            assert upsert_returns[2][0] == expected_point_id
+            assert upsert_returns[2][1] == expected_payload_items
+            assert upsert_returns[2][2] is False
         finally:
             await worker.close()
 
     async def test_index_fact_false_sync_fact_not_completed_retried_then_failed(self):
         """graph sync_fact returning False → never completed; retried then failed."""
+        router = _FakeRouterFalse()
+        sync_returns = []
+        original_sync_fact = router.sync_fact
+
+        def observed_sync_fact(*args, **kwargs):
+            call = (tuple(args), tuple(sorted(kwargs.items())))
+            returned = original_sync_fact(*args, **kwargs)
+            sync_returns.append((call, returned))
+            return returned
+
+        router.sync_fact = observed_sync_fact
         worker = await _make_worker(
             qdrant=None,
             embedder=_FakeEmbedder(),
-            graph_router=_FakeRouterFalse(),
+            graph_router=router,
         )
         try:
             await self._insert_entry(
-                worker, "index_fact", "f-false-sync",
+                worker,
+                "index_fact",
+                "f-false-sync",
                 {"subject": "S", "predicate": "p", "object": "O", "source": "test"},
             )
+            row = await self._entry_row(worker, "f-false-sync")
+            event_id = row.id
+            expected_record_payload = {
+                "subject": "S",
+                "predicate": "p",
+                "object": "O",
+                "source": "test",
+            }
             assert await worker.process_all_pending() == {"processed": 0, "failed": 0}
-            assert (await self._entry_row(worker, "f-false-sync")).status == "pending"
+            row = await self._entry_row(worker, "f-false-sync")
+            assert row.id == event_id
+            assert row.record_type == "fact"
+            assert row.record_id == "f-false-sync"
+            assert row.operation == "index_fact"
+            assert json.loads(row.payload_json) == expected_record_payload
+            assert row.status == "pending"
+            assert row.retry_count == 1
+            assert row.error == "E_OUTBOX"
+            assert router.sync_fact_calls == 1
+            assert router.sync_facts_batch_calls == 0
+            assert len(sync_returns) == 1
+            assert sync_returns[0][0] == (("S", "p", "O"), ())
+            assert sync_returns[0][1] is False
             assert await worker.process_all_pending() == {"processed": 0, "failed": 0}
-            assert (await self._entry_row(worker, "f-false-sync")).status == "pending"
+            row = await self._entry_row(worker, "f-false-sync")
+            assert row.id == event_id
+            assert row.record_type == "fact"
+            assert row.record_id == "f-false-sync"
+            assert row.operation == "index_fact"
+            assert json.loads(row.payload_json) == expected_record_payload
+            assert row.status == "pending"
+            assert row.retry_count == 2
+            assert row.error == "E_OUTBOX"
+            assert router.sync_fact_calls == 2
+            assert router.sync_facts_batch_calls == 0
+            assert len(sync_returns) == 2
+            assert sync_returns[1][0] == (("S", "p", "O"), ())
+            assert sync_returns[1][1] is False
             assert await worker.process_all_pending() == {"processed": 0, "failed": 1}
             row = await self._entry_row(worker, "f-false-sync")
+            assert row.id == event_id
+            assert row.record_type == "fact"
+            assert row.record_id == "f-false-sync"
+            assert row.operation == "index_fact"
+            assert json.loads(row.payload_json) == expected_record_payload
             assert row.status == "failed"
             assert row.retry_count == 3
-            assert "sync_fact returned False" in (row.error or "")
+            assert row.error == "E_OUTBOX"
+            assert router.sync_fact_calls == 3
+            assert router.sync_facts_batch_calls == 0
+            assert len(sync_returns) == 3
+            assert sync_returns[2][0] == (("S", "p", "O"), ())
+            assert sync_returns[2][1] is False
         finally:
             await worker.close()
 
     @pytest.mark.parametrize("exc", [ProviderWriteError, ProviderSearchError])
     async def test_provider_typed_error_not_completed_retried_then_failed(self, exc):
         """Typed provider error → never completed; retried then failed (green-guard)."""
+        qdrant = _FakeQdrantRaises(exc)
+        upsert_errors = []
+        upsert_returns = []
+        original_upsert = qdrant.upsert
+
+        async def observed_upsert(**kwargs):
+            point_id = kwargs["point_id"]
+            payload_items = tuple(sorted(dict(kwargs["payload"]).items()))
+            try:
+                returned = await original_upsert(**kwargs)
+            except Exception as error:
+                upsert_errors.append((point_id, payload_items, error))
+                raise
+            upsert_returns.append((point_id, payload_items, returned))
+            return returned
+
+        qdrant.upsert = observed_upsert
         worker = await _make_worker(
-            qdrant=_FakeQdrantRaises(exc),
+            qdrant=qdrant,
             embedder=_FakeEmbedder(),
             graph_router=None,
         )
         try:
+            record_id = f"f-typed-{exc.__name__}"
             await self._insert_entry(
-                worker, "index_fact", f"f-typed-{exc.__name__}",
+                worker,
+                "index_fact",
+                record_id,
                 {"subject": "S", "predicate": "p", "object": "O", "source": "test"},
             )
+            row = await self._entry_row(worker, record_id)
+            event_id = row.id
+            expected_point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"fact:{record_id}"))
+            expected_payload_items = tuple(
+                sorted(
+                    {
+                        "subject": "S",
+                        "predicate": "p",
+                        "object": "O",
+                        "source": "test",
+                        "memory_type": "fact",
+                    }.items()
+                )
+            )
+            expected_record_payload = {
+                "subject": "S",
+                "predicate": "p",
+                "object": "O",
+                "source": "test",
+            }
             assert await worker.process_all_pending() == {"processed": 0, "failed": 0}
+            row = await self._entry_row(worker, record_id)
+            assert row.id == event_id
+            assert row.record_type == "fact"
+            assert row.record_id == record_id
+            assert row.operation == "index_fact"
+            assert json.loads(row.payload_json) == expected_record_payload
+            assert row.status == "pending"
+            assert row.retry_count == 1
+            assert row.error == "E_OUTBOX"
+            assert len(upsert_errors) == 1
+            assert upsert_errors[0][0] == expected_point_id
+            assert upsert_errors[0][1] == expected_payload_items
+            assert type(upsert_errors[0][2]) is exc
+            tb = upsert_errors[0][2].__traceback__
+            while tb is not None and tb.tb_frame.f_code.co_name != "_process_entry":
+                tb = tb.tb_next
+            assert tb is not None
+            assert upsert_returns == []
             assert await worker.process_all_pending() == {"processed": 0, "failed": 0}
+            row = await self._entry_row(worker, record_id)
+            assert row.id == event_id
+            assert row.record_type == "fact"
+            assert row.record_id == record_id
+            assert row.operation == "index_fact"
+            assert json.loads(row.payload_json) == expected_record_payload
+            assert row.status == "pending"
+            assert row.retry_count == 2
+            assert row.error == "E_OUTBOX"
+            assert len(upsert_errors) == 2
+            assert upsert_errors[1][0] == expected_point_id
+            assert upsert_errors[1][1] == expected_payload_items
+            assert type(upsert_errors[1][2]) is exc
+            tb = upsert_errors[1][2].__traceback__
+            while tb is not None and tb.tb_frame.f_code.co_name != "_process_entry":
+                tb = tb.tb_next
+            assert tb is not None
+            assert upsert_returns == []
             assert await worker.process_all_pending() == {"processed": 0, "failed": 1}
-            row = await self._entry_row(worker, f"f-typed-{exc.__name__}")
+            row = await self._entry_row(worker, record_id)
+            assert row.id == event_id
+            assert row.record_type == "fact"
+            assert row.record_id == record_id
+            assert row.operation == "index_fact"
+            assert json.loads(row.payload_json) == expected_record_payload
             assert row.status == "failed"
             assert row.retry_count == 3
-            assert "backend boom" in (row.error or "")
+            assert row.error == "E_OUTBOX"
+            assert len(upsert_errors) == 3
+            assert upsert_errors[2][0] == expected_point_id
+            assert upsert_errors[2][1] == expected_payload_items
+            assert type(upsert_errors[2][2]) is exc
+            tb = upsert_errors[2][2].__traceback__
+            while tb is not None and tb.tb_frame.f_code.co_name != "_process_entry":
+                tb = tb.tb_next
+            assert tb is not None
+            assert upsert_returns == []
         finally:
             await worker.close()
 
@@ -987,6 +1264,29 @@ class TestOutboxWorker:
         """Vector chunk upsert_batch False → per-entry fallback → all retried."""
         qdrant = _FakeQdrantFalse()
         router = _FakeRouterFalse()
+        batch_returns = []
+        upsert_returns = []
+        timeline = []
+        original_upsert_batch = qdrant.upsert_batch
+        original_upsert = qdrant.upsert
+
+        async def observed_upsert_batch(points):
+            points_snapshot = tuple((point["id"], tuple(sorted(dict(point["payload"]).items()))) for point in points)
+            returned = await original_upsert_batch(points)
+            batch_returns.append((points_snapshot, returned))
+            timeline.append(("batch", returned, tuple(point_id for point_id, _ in points_snapshot)))
+            return returned
+
+        async def observed_upsert(**kwargs):
+            point_id = kwargs["point_id"]
+            payload_items = tuple(sorted(dict(kwargs["payload"]).items()))
+            returned = await original_upsert(**kwargs)
+            upsert_returns.append((point_id, payload_items, returned))
+            timeline.append(("single", point_id, returned))
+            return returned
+
+        qdrant.upsert_batch = observed_upsert_batch
+        qdrant.upsert = observed_upsert
         worker = await _make_worker(
             qdrant=qdrant,
             embedder=_FakeEmbedder(),
@@ -996,19 +1296,81 @@ class TestOutboxWorker:
         try:
             for i in range(3):
                 await self._insert_entry(
-                    worker, "index_fact", f"f-batch-{i}",
+                    worker,
+                    "index_fact",
+                    f"f-batch-{i}",
                     {"subject": f"S{i}", "predicate": "p", "object": "O", "source": "test"},
                 )
+            event_ids = {}
+            expected_vector_payloads = {}
+            for i in range(3):
+                record_id = f"f-batch-{i}"
+                row = await self._entry_row(worker, record_id)
+                event_ids[record_id] = row.id
+                point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"fact:{record_id}"))
+                expected_vector_payloads[point_id] = tuple(
+                    sorted(
+                        {
+                            "subject": f"S{i}",
+                            "predicate": "p",
+                            "object": "O",
+                            "source": "test",
+                            "memory_type": "fact",
+                        }.items()
+                    )
+                )
+            assert len(set(event_ids.values())) == 3
             with caplog.at_level(logging.WARNING, logger="storage.outbox_worker"):
                 assert await worker._poll_once() == 3
-            for i in range(3):
-                row = await self._entry_row(worker, f"f-batch-{i}")
-                assert row.status == "pending"
-                assert row.retry_count == 1
-                assert "qdrant upsert returned False" in (row.error or "")
+            assert len(batch_returns) == 1
+            batch_points, batch_result = batch_returns[0]
+            assert batch_result is False
+            batch_ids = tuple(point_id for point_id, _ in batch_points)
+            assert len(batch_ids) == 3
+            assert len(set(batch_ids)) == 3
+            assert set(batch_ids) == set(expected_vector_payloads)
+            for point_id, payload_items in batch_points:
+                assert payload_items == expected_vector_payloads[point_id]
+            assert len(upsert_returns) == 3
+            assert tuple(point_id for point_id, _, _ in upsert_returns) == batch_ids
+            for point_id, payload_items, returned in upsert_returns:
+                assert payload_items == expected_vector_payloads[point_id]
+                assert returned is False
+            assert timeline[0] == ("batch", False, batch_ids)
+            assert tuple(item[0] for item in timeline[1:]) == ("single", "single", "single")
+            assert tuple(item[1] for item in timeline[1:]) == batch_ids
+            assert all(item[2] is False for item in timeline[1:])
             assert qdrant.upsert_batch_calls == 1
             assert qdrant.upsert_calls == 3
-            assert "upsert_batch returned False" in caplog.text
+            assert router.sync_facts_batch_calls == 0
+            assert router.sync_fact_calls == 0
+            for i in range(3):
+                record_id = f"f-batch-{i}"
+                row = await self._entry_row(worker, record_id)
+                assert row.id == event_ids[record_id]
+                assert row.record_type == "fact"
+                assert row.record_id == record_id
+                assert row.operation == "index_fact"
+                assert json.loads(row.payload_json) == {
+                    "subject": f"S{i}",
+                    "predicate": "p",
+                    "object": "O",
+                    "source": "test",
+                }
+                assert row.status == "pending"
+                assert row.retry_count == 1
+                assert row.error == "E_OUTBOX"
+            warning_template = "Fact chunk of %d entries failed (%s); falling back to per-entry"
+            warnings = [
+                record
+                for record in caplog.records
+                if record.name == "storage.outbox_worker" and record.msg == warning_template
+            ]
+            assert len(warnings) == 1
+            assert warnings[0].levelno == logging.WARNING
+            assert warnings[0].args == (3, "E_OUTBOX")
+            assert warnings[0].exc_info is None
+            assert warnings[0].stack_info is None
         finally:
             await worker.close()
 
@@ -1016,6 +1378,50 @@ class TestOutboxWorker:
         """Graph chunk sync_facts_batch False → per-entry fallback → all retried."""
         qdrant = _FakeQdrantTrue()
         router = _FakeRouterFalse()
+        vector_batch_returns = []
+        vector_upsert_returns = []
+        graph_batch_returns = []
+        graph_sync_returns = []
+        timeline = []
+        original_upsert_batch = qdrant.upsert_batch
+        original_upsert = qdrant.upsert
+        original_sync_facts_batch = router.sync_facts_batch
+        original_sync_fact = router.sync_fact
+
+        async def observed_upsert_batch(points):
+            points_snapshot = tuple((point["id"], tuple(sorted(dict(point["payload"]).items()))) for point in points)
+            returned = await original_upsert_batch(points)
+            vector_batch_returns.append((points_snapshot, returned))
+            timeline.append(("vector_batch", returned, tuple(point_id for point_id, _ in points_snapshot)))
+            return returned
+
+        async def observed_upsert(**kwargs):
+            point_id = kwargs["point_id"]
+            payload_items = tuple(sorted(dict(kwargs["payload"]).items()))
+            returned = await original_upsert(**kwargs)
+            vector_upsert_returns.append((point_id, payload_items, returned))
+            timeline.append(("vector_single", point_id, returned))
+            return returned
+
+        def observed_sync_facts_batch(*args, **kwargs):
+            payloads_snapshot = tuple(tuple(sorted(dict(payload).items())) for payload in args[0])
+            kwargs_snapshot = tuple(sorted(kwargs.items()))
+            returned = original_sync_facts_batch(*args, **kwargs)
+            graph_batch_returns.append((payloads_snapshot, kwargs_snapshot, returned))
+            timeline.append(("graph_batch", returned, payloads_snapshot))
+            return returned
+
+        def observed_sync_fact(*args, **kwargs):
+            call = (tuple(args), tuple(sorted(kwargs.items())))
+            returned = original_sync_fact(*args, **kwargs)
+            graph_sync_returns.append((call, returned))
+            timeline.append(("graph_single", call, returned))
+            return returned
+
+        qdrant.upsert_batch = observed_upsert_batch
+        qdrant.upsert = observed_upsert
+        router.sync_facts_batch = observed_sync_facts_batch
+        router.sync_fact = observed_sync_fact
         worker = await _make_worker(
             qdrant=qdrant,
             embedder=_FakeEmbedder(),
@@ -1025,20 +1431,102 @@ class TestOutboxWorker:
         try:
             for i in range(3):
                 await self._insert_entry(
-                    worker, "index_fact", f"f-gbatch-{i}",
+                    worker,
+                    "index_fact",
+                    f"f-gbatch-{i}",
                     {"subject": f"S{i}", "predicate": "p", "object": "O", "source": "test"},
                 )
+            event_ids = {}
+            expected_graph_payloads = {}
+            expected_vector_payloads = {}
+            for i in range(3):
+                record_id = f"f-gbatch-{i}"
+                row = await self._entry_row(worker, record_id)
+                event_ids[record_id] = row.id
+                graph_payload = {
+                    "subject": f"S{i}",
+                    "predicate": "p",
+                    "object": "O",
+                    "source": "test",
+                }
+                expected_graph_payloads[f"S{i}"] = tuple(sorted(graph_payload.items()))
+                point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"fact:{record_id}"))
+                expected_vector_payloads[point_id] = tuple(sorted({**graph_payload, "memory_type": "fact"}.items()))
+            assert len(set(event_ids.values())) == 3
             with caplog.at_level(logging.WARNING, logger="storage.outbox_worker"):
                 assert await worker._poll_once() == 3
-            for i in range(3):
-                row = await self._entry_row(worker, f"f-gbatch-{i}")
-                assert row.status == "pending"
-                assert row.retry_count == 1
-                assert "sync_fact returned False" in (row.error or "")
+            assert len(vector_batch_returns) == 1
+            vector_points, vector_batch_result = vector_batch_returns[0]
+            assert vector_batch_result is True
+            vector_batch_ids = tuple(point_id for point_id, _ in vector_points)
+            assert len(vector_batch_ids) == 3
+            assert len(set(vector_batch_ids)) == 3
+            assert set(vector_batch_ids) == set(expected_vector_payloads)
+            for point_id, payload_items in vector_points:
+                assert payload_items == expected_vector_payloads[point_id]
+            assert len(graph_batch_returns) == 1
+            graph_payloads, graph_kwargs, graph_batch_result = graph_batch_returns[0]
+            assert graph_kwargs == ()
+            assert graph_batch_result is False
+            expected_graph_order = tuple(
+                expected_graph_payloads[dict(expected_vector_payloads[point_id])["subject"]]
+                for point_id in vector_batch_ids
+            )
+            assert graph_payloads == expected_graph_order
+            assert len(vector_upsert_returns) == 3
+            assert tuple(point_id for point_id, _, _ in vector_upsert_returns) == vector_batch_ids
+            for point_id, payload_items, returned in vector_upsert_returns:
+                assert payload_items == expected_vector_payloads[point_id]
+                assert returned is True
+            assert len(graph_sync_returns) == 3
+            assert tuple(item[0][0] for item in graph_sync_returns) == tuple(
+                (dict(expected_vector_payloads[point_id])["subject"], "p", "O") for point_id in vector_batch_ids
+            )
+            assert all(item[0][1] == () and item[1] is False for item in graph_sync_returns)
+            assert timeline[0] == ("vector_batch", True, vector_batch_ids)
+            assert timeline[1] == ("graph_batch", False, graph_payloads)
+            assert len(timeline) == 8
+            for index, point_id in enumerate(vector_batch_ids):
+                assert timeline[2 + index * 2] == ("vector_single", point_id, True)
+                assert timeline[3 + index * 2][0] == "graph_single"
+                assert timeline[3 + index * 2][1][0] == (
+                    dict(expected_vector_payloads[point_id])["subject"],
+                    "p",
+                    "O",
+                )
+                assert timeline[3 + index * 2][1][1] == ()
+                assert timeline[3 + index * 2][2] is False
             assert qdrant.upsert_batch_calls == 1
+            assert qdrant.upsert_calls == 3
             assert router.sync_facts_batch_calls == 1
             assert router.sync_fact_calls == 3
-            assert "sync_facts_batch returned False" in caplog.text
+            for i in range(3):
+                record_id = f"f-gbatch-{i}"
+                row = await self._entry_row(worker, record_id)
+                assert row.id == event_ids[record_id]
+                assert row.record_type == "fact"
+                assert row.record_id == record_id
+                assert row.operation == "index_fact"
+                assert json.loads(row.payload_json) == {
+                    "subject": f"S{i}",
+                    "predicate": "p",
+                    "object": "O",
+                    "source": "test",
+                }
+                assert row.status == "pending"
+                assert row.retry_count == 1
+                assert row.error == "E_OUTBOX"
+            warning_template = "Fact chunk of %d entries failed (%s); falling back to per-entry"
+            warnings = [
+                record
+                for record in caplog.records
+                if record.name == "storage.outbox_worker" and record.msg == warning_template
+            ]
+            assert len(warnings) == 1
+            assert warnings[0].levelno == logging.WARNING
+            assert warnings[0].args == (3, "E_OUTBOX")
+            assert warnings[0].exc_info is None
+            assert warnings[0].stack_info is None
         finally:
             await worker.close()
 
@@ -1476,6 +1964,22 @@ class TestOutboxExceptionContract:
         """Vector upsert raises → entry never completed → failed; graph untouched."""
         graph = SimpleGraph()
         qdrant = FakeVectorProvider(fail_predicate=lambda payload: True)
+        upsert_errors = []
+        upsert_returns = []
+        original_upsert = qdrant.upsert
+
+        async def observed_upsert(**kwargs):
+            point_id = kwargs["point_id"]
+            payload_items = tuple(sorted(dict(kwargs["payload"]).items()))
+            try:
+                returned = await original_upsert(**kwargs)
+            except RuntimeError as error:
+                upsert_errors.append((point_id, payload_items, error))
+                raise
+            upsert_returns.append((point_id, payload_items, returned))
+            return returned
+
+        qdrant.upsert = observed_upsert
         worker, engine, db_path = await self._worker(
             qdrant=qdrant,
             embedder=StubEmbedder(),
@@ -1484,19 +1988,53 @@ class TestOutboxExceptionContract:
         )
         try:
             entry_id = await self._add_entry(
-                worker, "index_fact", "f-raise",
+                worker,
+                "index_fact",
+                "f-raise",
                 {"subject": "Raise", "predicate": "is", "object": "Broken", "source": "test"},
             )
             result = await worker.process_all_pending()
             assert result == {"processed": 0, "failed": 1}
+            expected_point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, "fact:f-raise"))
+            expected_payload_items = tuple(
+                sorted(
+                    {
+                        "subject": "Raise",
+                        "predicate": "is",
+                        "object": "Broken",
+                        "source": "test",
+                        "memory_type": "fact",
+                    }.items()
+                )
+            )
+            assert qdrant.upsert_calls == 1
+            assert qdrant.upsert_batch_calls == 0
+            assert len(upsert_errors) == 1
+            assert upsert_errors[0][0] == expected_point_id
+            assert upsert_errors[0][1] == expected_payload_items
+            assert type(upsert_errors[0][2]) is RuntimeError
+            tb = upsert_errors[0][2].__traceback__
+            while tb is not None and tb.tb_frame.f_code.co_name != "_process_entry":
+                tb = tb.tb_next
+            assert tb is not None
+            assert upsert_returns == []
 
             async with worker._session_factory() as session:
                 repo = OutboxRepository(session)
                 failed = await repo.get_failed()
                 assert len(failed) == 1
                 assert failed[0].id == entry_id
+                assert failed[0].record_type == "fact"
+                assert failed[0].record_id == "f-raise"
+                assert failed[0].operation == "index_fact"
+                assert json.loads(failed[0].payload_json) == {
+                    "subject": "Raise",
+                    "predicate": "is",
+                    "object": "Broken",
+                    "source": "test",
+                }
                 assert failed[0].retry_count == 1
-                assert "injected upsert failure" in (failed[0].error or "")
+                assert failed[0].error == "E_OUTBOX"
 
             # Graph sync never ran because the upsert failed first.
             assert graph.to_dict()["nodes"] == {}

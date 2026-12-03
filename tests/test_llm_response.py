@@ -1,9 +1,10 @@
 """Tests for the strict LLM response validator (Card A1)."""
 
 import json
+from types import SimpleNamespace
+from unittest.mock import Mock
 
-import pytest
-
+from memory_server.extractors import llm_response
 from memory_server.extractors.llm_response import (
     ExtractedResult,
     _clean,
@@ -226,12 +227,18 @@ class TestValidateLlmResult:
         )
         assert validate_llm_result(payload) is None
 
-    def test_deeply_nested_json_is_invalid(self):
-        """Deeply nested JSON returns None instead of escaping RecursionError."""
+    def test_deeply_nested_json_is_invalid(self, monkeypatch):
+        """Reject the actual deep input and handle decoder recursion independently."""
         payload = "[" * 10000 + "]" * 10000
-        with pytest.raises(RecursionError):
-            json.loads(payload)
         assert validate_llm_result(payload) is None
+
+        loads = Mock(side_effect=RecursionError)
+        monkeypatch.setattr(
+            llm_response, "json", SimpleNamespace(loads=loads, JSONDecodeError=json.JSONDecodeError)
+        )
+        valid_payload = _payload([], [])
+        assert validate_llm_result(valid_payload) is None
+        loads.assert_called_once_with(valid_payload)
 
     def test_extremely_long_integer_literal_is_invalid(self):
         """JSON integers beyond Python's conversion limit return None."""

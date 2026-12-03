@@ -45,6 +45,7 @@ from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Optional
 
@@ -85,15 +86,11 @@ class _TraversalBudget:
     pairs: int = 0
 
 
-_TRAVERSAL_BUDGET: ContextVar[_TraversalBudget | None] = ContextVar(
-    "memory_graph_traversal_budget", default=None
-)
+_TRAVERSAL_BUDGET: ContextVar[_TraversalBudget | None] = ContextVar("memory_graph_traversal_budget", default=None)
 
 
 @contextmanager
-def _bounded_traversal(
-    max_nodes: int, max_edges: int, max_pairs: int, max_depth: int
-) -> Iterator[_TraversalBudget]:
+def _bounded_traversal(max_nodes: int, max_edges: int, max_pairs: int, max_depth: int) -> Iterator[_TraversalBudget]:
     budget = _TraversalBudget(max_nodes, max_edges, max_pairs, max_depth)
     token = _TRAVERSAL_BUDGET.set(budget)
     try:
@@ -515,9 +512,7 @@ def _file_lock(lock_path: Path, timeout: float = GRAPH_LOCK_TIMEOUT, *, managed=
                     break
                 except OSError:
                     if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            f"timed out waiting for graph lock {lock_path}"
-                        ) from None
+                        raise TimeoutError(f"timed out waiting for graph lock {lock_path}") from None
                     time.sleep(0.05)
             try:
                 yield
@@ -538,9 +533,7 @@ def _file_lock(lock_path: Path, timeout: float = GRAPH_LOCK_TIMEOUT, *, managed=
                     break
                 except OSError:
                     if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            f"timed out waiting for graph lock {lock_path}"
-                        ) from None
+                        raise TimeoutError(f"timed out waiting for graph lock {lock_path}") from None
                     time.sleep(0.05)
             try:
                 yield
@@ -698,12 +691,22 @@ class SimpleGraph:
             self._journal.append(("delete_node", id))
         self._persist_if_needed()
 
-    def get_all_nodes(self, *, scan_limit: int | None = None) -> list[GraphNode]:
+    def get_all_nodes(self, *, scan_limit: int | None = None, partial: bool = False) -> list[GraphNode]:
         """Get all nodes in the graph.
 
         Returns:
             List of all GraphNode objects.
         """
+        if partial:
+            remaining = _remaining("nodes")
+            limit = scan_limit if scan_limit is not None else remaining
+            if limit is None:
+                raise ValueError("partial graph scan requires a node budget")
+            nodes: list[GraphNode] = []
+            for node in islice(self._nodes.values(), max(0, limit)):
+                _charge("nodes")
+                nodes.append(node)
+            return nodes
         if scan_limit is not None or _TRAVERSAL_BUDGET.get() is not None:
             if scan_limit is not None and len(self._nodes) > scan_limit:
                 budget = _TRAVERSAL_BUDGET.get()
@@ -741,10 +744,7 @@ class SimpleGraph:
             type(roots) is not tuple
             or not 1 <= len(roots) <= 6
             or any(
-                type(root) is not str
-                or not root
-                or len(root) > 8192
-                or len(root.encode("utf-8")) > 8192
+                type(root) is not str or not root or len(root) > 8192 or len(root.encode("utf-8")) > 8192
                 for root in roots
             )
             or direction not in {"out", "both"}
@@ -963,10 +963,7 @@ class SimpleGraph:
         Raises:
             KeyError: If no edges exist between these nodes.
         """
-        if (
-            source_id not in self._edges
-            or target_id not in self._edges[source_id]
-        ):
+        if source_id not in self._edges or target_id not in self._edges[source_id]:
             raise KeyError(f"Edge from '{source_id}' to '{target_id}' not found")
         del self._edges[source_id][target_id]
         if not self._edges[source_id]:
@@ -1227,6 +1224,7 @@ class SimpleGraph:
         relation: str | None = None,
         *,
         edge_limit: int | None = None,
+        partial: bool = False,
     ) -> list[tuple[GraphNode, GraphEdge]]:
         """Get all neighbors of a node, optionally filtered by relation.
 
@@ -1238,7 +1236,7 @@ class SimpleGraph:
             List of (neighbor_node, edge) tuples.
         """
         if edge_limit is not None or _TRAVERSAL_BUDGET.get() is not None:
-            return self._get_neighbors_bounded(node_id, relation, edge_limit)
+            return self._get_neighbors_bounded(node_id, relation, edge_limit, partial=partial)
         if node_id not in self._nodes:
             return []
 
@@ -1269,7 +1267,11 @@ class SimpleGraph:
         node_id: str,
         relation: str | None,
         edge_limit: int | None,
+        *,
+        partial: bool = False,
     ) -> list[tuple[GraphNode, GraphEdge]]:
+        if partial:
+            return self._get_neighbors_partial(node_id, relation, edge_limit)
         if node_id not in self._nodes:
             return []
         neighbors: list[tuple[GraphNode, GraphEdge]] = []
@@ -1302,6 +1304,51 @@ class SimpleGraph:
             if node_id in targets:
                 for edge in targets[node_id]:
                     inspect(edge, source_id)
+        return neighbors
+
+    def _get_neighbors_partial(
+        self, node_id: str, relation: str | None, edge_limit: int | None
+    ) -> list[tuple[GraphNode, GraphEdge]]:
+        if node_id not in self._nodes:
+            return []
+        neighbors: list[tuple[GraphNode, GraphEdge]] = []
+        inspected = 0
+
+        def charged(items):
+            nonlocal inspected
+            iterator = iter(items)
+            while (edge_limit is None or inspected < edge_limit) and _remaining("edges") != 0:
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    return
+                _charge("edges")
+                inspected += 1
+                yield item
+
+        def inspect(edge: GraphEdge, neighbor_id: str) -> None:
+            if not isinstance(edge, GraphEdge):
+                return
+            if relation is not None and edge.relation != relation:
+                return
+            neighbor_node = self._nodes.get(neighbor_id)
+            if neighbor_node is not None:
+                neighbors.append((neighbor_node, edge))
+
+        for target_id, edges in charged(self._edges.get(node_id, {}).items()):
+            for edge in charged(edges):
+                inspect(edge, target_id)
+                if (edge_limit is not None and inspected >= edge_limit) or _remaining("edges") == 0:
+                    return neighbors
+
+        for source_id, targets in charged(self._edges.items()):
+            if source_id == node_id:
+                continue
+            if node_id in targets:
+                for edge in charged(targets[node_id]):
+                    inspect(edge, source_id)
+                    if (edge_limit is not None and inspected >= edge_limit) or _remaining("edges") == 0:
+                        return neighbors
         return neighbors
 
     # --- Pathfinding ---
@@ -1533,9 +1580,7 @@ class SimpleGraph:
             # Lock file could not be created (e.g. read-only data dir) —
             # fall back to an unlocked read. Writes are atomic (unique tmp +
             # os.replace), so a reader can never observe torn JSON.
-            logger.warning(
-                "Could not lock %s (%s); reading snapshot without lock", lock_path, exc
-            )
+            logger.warning("Could not lock %s (%s); reading snapshot without lock", lock_path, exc)
             try:
                 text = snapshot_path.read_text(encoding="utf-8")
                 data = json.loads(text)
@@ -1771,17 +1816,36 @@ class SimpleGraph:
             data = json.loads(raw.decode("utf-8"))
             nodes, edges = cls._build_state_from(data)
             node_parts = [
-                json.dumps({"id": node.id, "type": node.type, "name": node.name, "attributes": node.attributes},
-                           sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                json.dumps(
+                    {"id": node.id, "type": node.type, "name": node.name, "attributes": node.attributes},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
                 for node in sorted(nodes.values(), key=lambda item: item.id)
             ]
             edge_values = [edge for targets in edges.values() for edge_list in targets.values() for edge in edge_list]
             edge_parts = [
-                json.dumps({"source_id": edge.source_id, "target_id": edge.target_id,
-                            "relation": edge.relation, "attributes": edge.attributes},
-                           sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-                for edge in sorted(edge_values, key=lambda item: (item.source_id, item.target_id, item.relation,
-                                                                    json.dumps(item.attributes, sort_keys=True)))
+                json.dumps(
+                    {
+                        "source_id": edge.source_id,
+                        "target_id": edge.target_id,
+                        "relation": edge.relation,
+                        "attributes": edge.attributes,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                for edge in sorted(
+                    edge_values,
+                    key=lambda item: (
+                        item.source_id,
+                        item.target_id,
+                        item.relation,
+                        json.dumps(item.attributes, sort_keys=True),
+                    ),
+                )
             ]
             return GraphValidation(
                 valid=True,
@@ -1906,9 +1970,7 @@ class SimpleGraph:
         if kind == "add_node":
             _, nid, ntype, name, attributes = op
             if graph._nodes.get(nid) is None:
-                graph._nodes[nid] = GraphNode(
-                    id=nid, type=ntype, name=name, attributes=attributes or {}
-                )
+                graph._nodes[nid] = GraphNode(id=nid, type=ntype, name=name, attributes=attributes or {})
             # else: a concurrent writer already created this node — keep it.
         elif kind == "delete_node":
             _, nid = op
@@ -1959,9 +2021,7 @@ class SimpleGraph:
         try:
             payload = json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
             snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = snapshot_path.with_name(
-                f".{snapshot_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-            )
+            tmp_path = snapshot_path.with_name(f".{snapshot_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
             try:
                 tmp_path.write_text(payload, encoding="utf-8")
                 os.replace(tmp_path, snapshot_path)

@@ -385,3 +385,87 @@ async def test_context_max200_empty_and_revealer_stay_masked(tmp_path, monkeypat
             status, body = await post(port, auth, "context", task="absentmarker")
             assert status == 200 and body["package"] == {"facts": [], "decisions": [], "total": 0}
             assert body["memories"] == [] and calls == []
+
+
+@pytest.mark.asyncio
+async def test_quality_hydration_snapshot(tmp_path, monkeypatch):
+    import asyncio
+
+    from storage.repositories.fact_repo import FactRepository
+
+    from memory_server.api.invalidate import invalidate
+    from memory_server.models import Fact
+    from memory_server.projection_rebuild import deterministic_vector_id
+    from memory_server.providers.sqlite_provider import SQLiteProvider
+    from memory_server.router.embedding_router import SourceOutcome
+
+    provider = SQLiteProvider(f"sqlite+aiosqlite:///{tmp_path / 'snapshot.sqlite'}")
+    await provider.initialize()
+    first_read = asyncio.Event()
+    resume = asyncio.Event()
+    observations = []
+    fact = Fact(
+        id="snapshot-fact", subject="snapneedle", predicate="keeps", object="canonical", lifecycle_state="active"
+    )
+
+    async def sources(task, limit):
+        hit = dict(
+            id=deterministic_vector_id("fact", fact.id),
+            score=0.9,
+            payload=dict(memory_type="fact", subject=fact.subject, predicate=fact.predicate, object=fact.object),
+        )
+        return SourceOutcome("ok", (hit,), None), None
+
+    search = FactRepository.search
+
+    async def pause(repo, **kwargs):
+        result = await search(repo, **kwargs)
+        if not first_read.is_set():
+            assert [row.id for row in result] == [fact.id]
+            first_read.set()
+            await resume.wait()
+        return result
+
+    def observe(conn, cursor, sql, parameters, context, executemany):
+        observations.append((conn.connection.dbapi_connection, " ".join(sql.split())))
+
+    try:
+        await provider.create_fact(fact)
+        async with provider.engine.connect() as conn:
+            assert (await conn.execute(text("PRAGMA journal_mode"))).scalar() == "wal"
+        engine = provider.engine.sync_engine
+        event.listen(engine, "before_cursor_execute", observe)
+        monkeypatch.setattr(FactRepository, "search", pause)
+        task = asyncio.create_task(get_context(provider, "snapneedle", context_sources=sources))
+        try:
+            await asyncio.wait_for(first_read.wait(), timeout=5)
+            assert not any("INDEXED BY" in sql for _, sql in observations)
+            await asyncio.wait_for(invalidate(provider, fact.id, reason="snapshot concurrency test"), timeout=5)
+            resume.set()
+            old = await asyncio.wait_for(task, timeout=5)
+            assert [(item["id"], item["lifecycle_state"]) for item in old["facts"]] == [(fact.id, "active")]
+            reader = next(conn for conn, sql in observations if sql == "BEGIN")
+            writer = next(conn for conn, sql in observations if sql.startswith("UPDATE facts"))
+            assert reader is not writer
+            reader_sql = [sql for conn, sql in observations if conn is reader]
+            assert reader_sql.count("BEGIN") == 1
+            markers = (
+                "BEGIN",
+                "FROM facts_fts JOIN facts",
+                "INDEXED BY uq_facts_spo_active",
+                "SELECT * FROM facts WHERE id IN",
+                "FROM decisions",
+            )
+            positions = [next(i for i, sql in enumerate(reader_sql) if marker in sql) for marker in markers]
+            assert positions == sorted(set(positions))
+            assert (await get_context(provider, "snapneedle", context_sources=sources))["facts"] == []
+            historical = await get_context(provider, "snapneedle", include_inactive=True)
+            assert [row["lifecycle_state"] for row in historical["facts"]] == ["discarded"]
+            print("C1_SNAPSHOT WAL, separate writer; BEGIN/lexical/resolver/hydration/decisions on one reader")
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            event.remove(engine, "before_cursor_execute", observe)
+    finally:
+        await provider.close()

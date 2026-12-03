@@ -848,12 +848,10 @@ def _checkpoint_write(path: Path, state: dict[str, Any]) -> None:
 
 
 async def _staged_ids(path: Path) -> set[str]:
-    """The ids currently in a staged/published vector store, handle released.
+    """Read the ids currently in a staged/published vector store.
 
-    S3-04 review residual R-S304-e: this helper used to leave the opened table
-    handle behind. It now releases it in a ``finally`` (lancedb 0.34.0 exposes
-    ``close_lsm_writers()``, not ``close()``) and never creates a directory for a
-    path that does not exist.
+    The opened table is used only for this materialized read; a missing path is
+    never created.
     """
     if not path.exists():
         return set()
@@ -867,13 +865,8 @@ async def _staged_ids(path: Path) -> set[str]:
         return set()
     table = await asyncio.to_thread(db.open_table, "memories")
     with _held_verification_handle(f"staged_ids:{path}"):
-        try:
-            rows = await asyncio.to_thread(table.to_arrow)
-            return {str(value) for value in rows.column("id").to_pylist()}
-        finally:
-            close = getattr(table, "close_lsm_writers", None)
-            if close is not None:
-                await asyncio.to_thread(close)
+        rows = await asyncio.to_thread(table.to_arrow)
+        return {str(value) for value in rows.column("id").to_pylist()}
 
 
 async def rebuild_projections(

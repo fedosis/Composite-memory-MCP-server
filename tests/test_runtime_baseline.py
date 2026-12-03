@@ -3,11 +3,8 @@
 Captures the real MCP stdio wire behaviour and the real Hermes native provider
 surface of base ``3c5f11a7cbe76f11a85116699e9b0b5d97c3c59e`` into
 ``tests/fixtures/runtime_contracts.json`` (DETAIL §4.1 steps 5-7, §2.3 B1-B6)
-and re-proves it on every run by driving the same transports again.  It is
-characterization, never RED (§1.3).  Every entry carries the raw transcript of a
-live transport plus its SHA-256, and
-``test_baseline_snapshots_were_produced_by_real_transports`` refuses a fixture
-the transports do not reproduce.
+and checks the current transports against its explicitly versioned successor
+view. Each historical entry retains its original transcript and SHA-256.
 
 Boundaries crossed (§1.4): real ``memory-server serve`` (``cli.py`` ->
 ``server.py:1466-1467``) over real stdio (``tests/test_ping.py:8-17`` pattern);
@@ -24,15 +21,19 @@ the real offline refusal, never as a fabricated success.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import functools
 import hashlib
+import inspect
 import json
 import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import uuid
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,8 @@ SERVER_BIN = Path(
     os.environ.get("CMMS_C00_SERVER_BIN", "/home/shtorm/memory-server/.venv/bin/memory-server")
 )
 BASE_COMMIT = "3c5f11a7cbe76f11a85116699e9b0b5d97c3c59e"
+V012_COMMIT = "009a38fccf805c11508920b2111a5c24e51341f6"
+FIXTURE_SHA256 = "2ef6273139a33ac232c408a64ed3ee6ce34f07db994a654f9cf8d648da7dd00b"
 CAPTURE_MODE = os.environ.get("CMMS_C00_CAPTURE") == "1"
 LIVE_DATA_ROOTS = (Path("/home/shtorm/.hermes/data"), Path("/home/shtorm/memory-server/data"))
 
@@ -120,6 +123,86 @@ def _metrics_projection(text: str) -> str:
 
 def _project(key: str, raw: str) -> str:
     return _metrics_projection(raw) if key.split(".")[-1] == "metrics" else _normalize(raw)
+
+
+def canonical_mcp_tools(tools):
+    result = deepcopy(tools)
+    # Only these descriptions have the known indentation-only drift.
+    dedented = {
+        "search", "get_context", "remember", "learn", "semantic_search", "graph_search",
+        "route", "audit", "set_belief", "get_belief", "resolve_conflict", "reflect",
+    }
+    for tool in result:
+        if tool["name"] in dedented:
+            tool["description"] = inspect.cleandoc(tool["description"])
+    return result
+
+
+def expected_current_mcp_tools(historical_tools):
+    tools = canonical_mcp_tools(historical_tools)
+    assert [tool["name"] for tool in tools] == list(EXPECTED_MCP_TOOLS)
+    include_inactive = {"default": False, "title": "Include Inactive", "type": "boolean"}
+    additions = {
+        "invalidate": {
+            "to_state": {"default": "discarded", "title": "To State", "type": "string"},
+            "superseded_by": {"default": "", "title": "Superseded By", "type": "string"},
+        },
+        "route": {"include_inactive": include_inactive.copy()},
+        "search": {"include_inactive": include_inactive.copy()},
+        "semantic_search": {"include_inactive": include_inactive.copy()},
+    }
+    for tool in tools:
+        fields = additions.get(tool["name"], {})
+        if fields:
+            props = tool["input_schema"]["properties"]
+            assert props.keys().isdisjoint(fields)
+            props.update(fields)
+    return tools
+
+
+def expected_current_mcp_entry(key, historical_entry):
+    entry = deepcopy(historical_entry)
+    if key == "happy.invalidate":
+        payload = json.loads(entry["observed"])
+        assert "superseded_by" not in payload
+        payload["superseded_by"] = None
+        entry["observed"] = _project(key, json.dumps(payload))
+    return entry
+
+
+def expected_current_contract_inventory(historical_contracts):
+    """The same v0.12 delta in the committed contract-file inventory."""
+    contracts = deepcopy(historical_contracts)
+    tools = contracts["tool_contracts"]
+    assert "invalidate.schema.json" not in contracts["files"] and "invalidate" not in tools
+    contracts["files"] = sorted([*contracts["files"], "invalidate.schema.json"])
+    contracts["tools_without_contract"].remove("invalidate")
+    tools["invalidate"] = ["expected_version", "memory_id", "memory_type", "reason", "superseded_by", "to_state"]
+    for name in ("route", "search", "semantic_search"):
+        assert "include_inactive" not in tools[name]
+        tools[name] = sorted([*tools[name], "include_inactive"])
+    return contracts
+
+
+def _native_schema_view(schema):
+    return {
+        "name": schema["name"],
+        "description": schema.get("description", ""),
+        "input_schema": schema["parameters"] if "parameters" in schema else schema["inputSchema"],
+    }
+
+
+def _expected_current_native_schemas():
+    source = subprocess.check_output(
+        ["git", "show", f"{V012_COMMIT}:src/memory_server/plugins/hermes/provider.py"], cwd=REPO_ROOT
+    )
+    (provider,) = (n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "HermesProvider")
+    (method,) = (n for n in provider.body if isinstance(n, ast.FunctionDef) and n.name == "get_tool_schemas")
+    (result,) = (n for n in ast.walk(method) if isinstance(n, ast.Return))
+    assert isinstance(result.value, ast.List)
+    schemas = [_native_schema_view(s) for s in ast.literal_eval(result.value)]
+    assert [s["name"] for s in schemas] == ["invalidate", *EXPECTED_NATIVE_TOOLS]
+    return schemas
 
 
 def _sandbox_env(wire: Path) -> dict[str, str]:
@@ -354,10 +437,12 @@ def _capture_contracts() -> dict[str, Any]:
     }
 
 
-def _contract_drift(mcp_tools: list[dict[str, Any]]) -> dict[str, Any]:
+def _contract_drift(mcp_tools: list[dict[str, Any]], contracts: dict[str, list[str]] | None = None) -> dict[str, Any]:
     """Property-level drift between each contract file and the live tool schema."""
     live = {t["name"]: sorted(t["input_schema"].get("properties", {})) for t in mcp_tools}
-    contracts = _capture_contracts()["tool_contracts"]
+    if contracts is None:
+        contracts = _capture_contracts()["tool_contracts"]
+    assert contracts is not None
     drift = {}
     for name, props in sorted(contracts.items()):
         recorded = live.get(name, [])
@@ -424,18 +509,13 @@ def _capture_native(monkeypatch: pytest.MonkeyPatch, synthetic: Any) -> dict[str
 
     provider = build()
     try:
-        observed["schemas"] = [
-            {"name": s["name"], "description": s.get("description", ""),
-             "input_schema": s.get("inputSchema", {})}
-            for s in provider.get_tool_schemas()
-        ]
+        observed["schemas"] = [_native_schema_view(s) for s in provider.get_tool_schemas()]
         observed["calls"]["remember"] = provider.handle_tool_call("remember", {
             "subject": "baseline-native", "predicate": "records",
             "object": "canonical rows", "source": "baseline"})
         observed["calls"]["learn"] = provider.handle_tool_call(
             "learn", {"text": "Baseline native fact", "source": "baseline"})
-        # 2. generic error envelope (provider.py:1572) from a real failing call;
-        #    ``invalidate``/``add_relation`` are MCP-only tools (provider.py:1576-1591).
+        # 2. generic error envelope (provider.py:1572) from a real failing call.
         observed["envelopes"]["generic_error"] = provider.handle_tool_call("resolve_conflict", {
             "belief_a_id": "11111111-1111-1111-1111-111111111111",
             "belief_b_id": "22222222-2222-2222-2222-222222222222",
@@ -533,7 +613,7 @@ def _build_fixture(live: dict[str, Any]) -> dict[str, Any]:
 @functools.lru_cache(maxsize=1)
 def _capture_once(tmp_root: str) -> tuple[dict[str, Any], tuple[Path, ...]]:
     mcp = _capture_mcp()
-    monkeypatch, paths = pytest.MonkeyPatch(), [SCRATCH, BASE_REPO, Path(tmp_root)]
+    monkeypatch, paths = pytest.MonkeyPatch(), [SCRATCH, Path(tmp_root)]
     try:
         from tests.synthetic_storage_env import activate_synthetic_storage_env
 
@@ -557,7 +637,7 @@ def baseline(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     assert FIXTURE_PATH.exists(), (
         f"runtime contract fixture missing: {FIXTURE_PATH}; capture with CMMS_C00_CAPTURE=1")
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
-    return {"live": live, "fixture": fixture, "paths": paths}
+    return {"live": live, "fixture": fixture, "paths": paths, "current_provenance": _provenance()}
 
 
 def _entries(baseline: dict[str, Any], prefix: str) -> dict[str, Any]:
@@ -575,11 +655,23 @@ def test_baseline_provenance_and_normalization_rules_are_complete(baseline) -> N
     """The fixture is auditable: commit, interpreter, tools, hashes, whitelist."""
     provenance = baseline["fixture"]["provenance"]
     recorded = provenance["provenance"]
+    assert hashlib.sha256(FIXTURE_PATH.read_bytes()).hexdigest() == FIXTURE_SHA256
+    assert baseline["fixture"]["schema"] == "cmms.runtime_contracts.v1"
     assert provenance["base_commit"] == BASE_COMMIT
-    assert recorded["interpreter"]["path"] == str(PYTHON)
+    interpreter = Path(recorded["interpreter"]["path"])
+    command, action = recorded["server_command"]
+    server = Path(command)
+    assert interpreter.is_absolute() and interpreter.name == "python"
+    assert server.is_absolute() and server.name == "memory-server" and action == "serve"
+    assert interpreter.parent == server.parent
+    assert recorded["scratch_root"] == provenance["scratch_root"]
     assert recorded["interpreter"]["version"]
     assert recorded["transport"] == "mcp.client.stdio.stdio_client"
-    assert recorded["server_command"] == [str(SERVER_BIN), "serve"]
+    current = baseline["current_provenance"]
+    assert PYTHON.is_absolute() and PYTHON.is_file()
+    assert SERVER_BIN.is_absolute() and SERVER_BIN.is_file()
+    assert current["interpreter"]["path"] == str(PYTHON)
+    assert current["server_command"] == [str(SERVER_BIN), "serve"]
     assert provenance["tool_names"] == list(EXPECTED_MCP_TOOLS)
     assert provenance["native_tool_names"] == list(EXPECTED_NATIVE_TOOLS)
     assert set(provenance["entry_transcript_hashes"]) == set(provenance["entry_keys"])
@@ -600,18 +692,25 @@ def test_mcp_stdio_initialize_capabilities_match_snapshot(baseline) -> None:
 def test_mcp_stdio_tool_inventory_and_schemas_match_snapshot(baseline) -> None:
     """The 16 registered tools, their live schemas and the committed contracts."""
     live_tools = baseline["live"]["mcp"]["main"]["tools"]
-    assert live_tools == baseline["fixture"]["mcp"]["tools"]
+    historical_tools = baseline["fixture"]["mcp"]["tools"]
+    expected_tools = expected_current_mcp_tools(historical_tools)
+    assert canonical_mcp_tools(live_tools) == expected_tools
     assert [t["name"] for t in live_tools] == list(EXPECTED_MCP_TOOLS)
     contracts = baseline["fixture"]["mcp"]["contracts"]
-    assert contracts == _capture_contracts()
-    # Recorded, not repaired: three registered tools have no contract file and two
-    # contract files drifted from the live tool schema (C00 finding).
+    expected_contracts = expected_current_contract_inventory(contracts)
+    assert expected_contracts == _capture_contracts()
+    # Keep the C00 drift check separate from the current, versioned schema delta.
     assert contracts["tools_without_contract"] == ["add_relation", "invalidate", "metrics"]
     assert set(contracts["tools_without_contract"]) | set(contracts["tool_contracts"]) == set(
         EXPECTED_MCP_TOOLS)
+    assert set(expected_contracts["tools_without_contract"]) | set(expected_contracts["tool_contracts"]) == set(
+        EXPECTED_MCP_TOOLS)
     assert sorted(baseline["fixture"]["mcp"]["contract_drift"]) == [
         "graph_search", "reflect"]
-    assert baseline["fixture"]["mcp"]["contract_drift"] == _contract_drift(live_tools)
+    assert baseline["fixture"]["mcp"]["contract_drift"] == _contract_drift(
+        historical_tools, contracts["tool_contracts"]
+    )
+    assert _contract_drift(live_tools) == _contract_drift(expected_tools, expected_contracts["tool_contracts"])
 
 
 @pytest.mark.parametrize("tool", EXPECTED_MCP_TOOLS)
@@ -623,7 +722,7 @@ def test_mcp_stdio_call_tool_happy_paths_match_snapshot(baseline, tool) -> None:
     for key in keys:
         live, fixture = _entries(baseline, "live")[key], _entries(baseline, "fixture")[key]
         assert live["isError"] is False, live["raw"]
-        assert live["observed"] == fixture["observed"]
+        assert live["observed"] == expected_current_mcp_entry(key, fixture)["observed"]
         # The raw transcript itself carries fresh ids/timestamps, so only its
         # self-consistency (and the normalized observation) can be reproduced.
         assert live["transcript_sha256"] == _sha(live["raw"])
@@ -658,10 +757,14 @@ def test_mcp_stdio_projection_unavailable_envelope_is_a_string_result(baseline) 
 
 
 def test_native_provider_tool_schemas_match_snapshot(baseline) -> None:
-    """The 14 native schemas, from a real provider, with no ``mcp_`` prefix."""
+    """Keep the historical 14 and check all 15 live full schemas separately."""
     live = baseline["live"]["native"]["schemas"]
-    assert live == baseline["fixture"]["native"]["schemas"]
-    assert [s["name"] for s in live] == list(EXPECTED_NATIVE_TOOLS)
+    historical = baseline["fixture"]["native"]["schemas"]
+    assert [s["name"] for s in historical] == list(EXPECTED_NATIVE_TOOLS)
+    # Empty parameters were a legacy capture-key bug, not the native contract.
+    expected = _expected_current_native_schemas()
+    assert historical == [dict(s, input_schema={}) for s in expected if s["name"] != "invalidate"]
+    assert live == expected
     assert all(not s["name"].startswith("mcp_") for s in live)
 
 
@@ -713,10 +816,13 @@ def test_canonical_storage_effects_match_snapshot(baseline) -> None:
 
 
 def test_baseline_snapshots_were_produced_by_real_transports(baseline) -> None:
-    """Refuse a hand-assembled fixture: the live transports reproduce every entry."""
+    """Check historical transcript integrity and the exact current successor view."""
     provenance = baseline["fixture"]["provenance"]
     entries = baseline["fixture"]["mcp"]["entries"]
     assert entries, "fixture carries no MCP entries"
+    live = _entries(baseline, "live")
+    expected = {key: expected_current_mcp_entry(key, entry) for key, entry in entries.items()}
+    assert live.keys() == expected.keys()
     for key, entry in sorted(entries.items()):
         assert set(entry) >= {"raw", "transcript_sha256", "observed", "isError"}
         assert entry["transcript_sha256"] == _sha(entry["raw"]), (
@@ -724,13 +830,16 @@ def test_baseline_snapshots_were_produced_by_real_transports(baseline) -> None:
         assert provenance["entry_transcript_hashes"][key] == entry["transcript_sha256"]
         assert entry["observed"] == _project(key, entry["raw"]), (
             f"{key}: fixture observation is not the projection of its own raw text")
-        assert _entries(baseline, "live")[key]["observed"] == entry["observed"], (
-            f"{key}: the live transport does not reproduce the fixture entry")
-    assert provenance["entry_digest"] == _digest(_entries(baseline, "live"))
+        assert live[key]["observed"] == expected[key]["observed"], (
+            f"{key}: live observation differs from the versioned expectation")
+        assert live[key]["isError"] == expected[key]["isError"]
+    assert provenance["entry_digest"] == _digest(entries)
+    assert _digest(live) == _digest(expected)
     for key, entry in baseline["fixture"]["mcp"]["projection_unavailable"].items():
         assert entry["transcript_sha256"] == _sha(entry["raw"])
+        assert entry["transcript_sha256"] == provenance["projection_entry_hashes"][key]
         assert baseline["live"]["mcp"]["projection"][key]["observed"] == entry["observed"]
-    assert baseline["live"]["native"]["schemas"] == baseline["fixture"]["native"]["schemas"]
+    assert baseline["live"]["native"]["schemas"] == _expected_current_native_schemas()
 
 
 def test_baseline_harness_paths_are_inside_scratch(baseline) -> None:

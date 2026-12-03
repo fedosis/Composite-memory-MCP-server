@@ -13,12 +13,15 @@ result set.
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from memory_server.application.errors import UnknownDependencyError
+from memory_server.application.graph_service import retrieval_graph_budget
 from memory_server.providers.embedding_provider import (
     EmbeddingProvider,
 )
@@ -36,6 +39,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_COLLECTION = "memories"
 DEFAULT_TOP_K = 10
 DEFAULT_SCORE_THRESHOLD = 0.0
+ROUTE_RESULT_MAX_BYTES = 65_536
 
 # Union type for vector providers. Keep runtime as Any so importing the router
 # does not import optional vector backend packages in clean base installs.
@@ -51,6 +55,92 @@ FailureCode = Literal["E_CAPABILITY_UNAVAILABLE", "E_VECTOR_BACKEND", "E_GRAPH_B
 RankCollector = Callable[[], Awaitable[list[RankResult]]]
 
 
+def _bounded_json_size(value: Any, limit: int) -> int:
+    """Return exact default JSON byte size, or limit+1 without unbounded dumps."""
+    seen: set[int] = set()
+
+    def add_string(value: str, remaining: int) -> int:
+        if len(value) + 2 > remaining:
+            return limit + 1
+        size = 2
+        for offset in range(0, len(value), 256):
+            part = value[offset : offset + 256]
+            size += len(json.dumps(part, ensure_ascii=True, allow_nan=False).encode("ascii")) - 2
+            if size > remaining:
+                return limit + 1
+        return size
+
+    def scalar_size(item: Any, remaining: int, *, key: bool = False) -> int:
+        if isinstance(item, str):
+            return add_string(item, remaining)
+        if item is None or isinstance(item, bool):
+            raw = json.dumps(item, ensure_ascii=True, allow_nan=False)
+        elif isinstance(item, int):
+            if item.bit_length() > max(1, remaining * 4):
+                return limit + 1
+            raw = json.dumps(item, ensure_ascii=True, allow_nan=False)
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                return limit + 1
+            raw = json.dumps(item, ensure_ascii=True, allow_nan=False)
+        else:
+            return limit + 1
+        if key:
+            raw = json.dumps(raw, ensure_ascii=True)
+        size = len(raw.encode("ascii"))
+        return size if size <= remaining else limit + 1
+
+    def walk(item: Any, remaining: int, depth: int) -> int:
+        if isinstance(item, (dict, list, tuple)):
+            if depth >= 32:
+                return limit + 1
+            ident = id(item)
+            if ident in seen:
+                return limit + 1
+            seen.add(ident)
+            size = 2
+            first = True
+            iterator = item.items() if isinstance(item, dict) else enumerate(item)
+            for key, child in iterator:
+                if not first:
+                    size += 2
+                first = False
+                if isinstance(item, dict):
+                    key_size = scalar_size(key, remaining - size, key=True)
+                    if key_size > remaining - size:
+                        return limit + 1
+                    size += key_size + 2
+                child_size = walk(child, remaining - size, depth + 1)
+                if child_size > remaining - size:
+                    return limit + 1
+                size += child_size
+                if size > remaining:
+                    return limit + 1
+            seen.remove(ident)
+            return size
+        return scalar_size(item, remaining)
+
+    if type(limit) is not int or limit < 0:
+        return 0
+    try:
+        return walk(value, limit, 0)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return limit + 1
+
+
+def serialize_route_result(result: dict[str, Any]) -> str:
+    """Serialize shared route/semantic payloads using the legacy JSON style."""
+    if isinstance(result, dict) and "all_results" in result:
+        result = dict(result)
+        result["all_results"] = _route_rows_as_dicts(result["all_results"])
+    return json.dumps(result)
+
+
+def _route_rows_as_dicts(rows: Any) -> list[Any]:
+    """Project public rank rows for JSON, retaining legacy duck-typed rows."""
+    return [row if isinstance(row, dict) else row.__dict__ for row in rows]
+
+
 class StrictSourceFailed(Exception):  # noqa: N818 - frozen public contract name
     def __init__(self, code: BackendCode) -> None:
         self.code = code
@@ -64,9 +154,14 @@ class HybridOutcome:
     executed: set[Source]
 
 
-async def collect_strict(*, fts: RankCollector | None, semantic: RankCollector | None,
-                         graph: RankCollector | None, merger: RankMerger,
-                         limit: int) -> HybridOutcome:
+async def collect_strict(
+    *,
+    fts: RankCollector | None,
+    semantic: RankCollector | None,
+    graph: RankCollector | None,
+    merger: RankMerger,
+    limit: int,
+) -> HybridOutcome:
     failures: dict[Source, FailureCode] = {}
     executed: set[Source] = set()
     batches = []
@@ -164,6 +259,8 @@ class HybridRouter:
               - sources: breakdown of results by source
               - total: total unique results
         """
+        if type(top_k) is not int or not 1 <= top_k <= 100:
+            return {"error": "E_VALIDATION"}
         if not query or not query.strip():
             return self._llm_fallback(query)
 
@@ -174,8 +271,14 @@ class HybridRouter:
                 "routing rule matched",
             )
             # Even with a rule match, run all searches and merge
-            all_ranked = await self._search_all(query, top_k, score_threshold)
-            return {
+            try:
+                all_ranked, saw_oversized = await self._search_all(query, top_k, score_threshold)
+            except StrictSourceFailed as exc:
+                if exc.code == "E_GRAPH_BACKEND":
+                    logger.warning("graph route backend failed")
+                    return {"error": "E_GRAPH_BACKEND"}
+                raise
+            base = {
                 "stage": 1,
                 "route": "rules",
                 "rule_match": {
@@ -183,49 +286,119 @@ class HybridRouter:
                     "rule_name": rule_result.rule_name,
                     "matched_keyword": rule_result.matched_keyword,
                 },
-                "all_results": all_ranked,
-                "ranked_results": [r.__dict__ for r in all_ranked],
-                "total": len(all_ranked),
             }
+            return self._route_envelope(all_ranked, top_k, base, saw_oversized)
 
         # Search all sources and merge via RankMerger
-        all_ranked = await self._search_all(query, top_k, score_threshold)
+        try:
+            all_ranked, saw_oversized = await self._search_all(query, top_k, score_threshold)
+        except StrictSourceFailed as exc:
+            if exc.code == "E_GRAPH_BACKEND":
+                logger.warning("graph route backend failed")
+                return {"error": "E_GRAPH_BACKEND"}
+            raise
 
         if not all_ranked:
+            if saw_oversized:
+                return {"error": "E_FRAME"}
             logger.info("routing no results")
             return self._llm_fallback(query)
+        return self._route_envelope(all_ranked, top_k, {}, saw_oversized)
 
-        # Determine winning source from top result
-        top_source = all_ranked[0].source
-        source_map = {"fts": 1, "semantic": 2, "graph": 3}
-        stage = source_map.get(top_source, 4)
+    def _route_envelope(
+        self, rows: list[RankResult], top_k: int, base: dict[str, Any], saw_oversized: bool
+    ) -> dict[str, Any]:
+        ranked = list(rows)
+        row_sizes = [_bounded_json_size(_route_rows_as_dicts([row])[0], ROUTE_RESULT_MAX_BYTES // 2) for row in ranked]
 
-        # Count sources
-        sources = {"fts": 0, "semantic": 0, "graph": 0}
-        for r in all_ranked:
-            if r.source in sources:
-                sources[r.source] += 1
+        def fits(index: int, current_count: int, accumulated_size: int) -> bool:
+            headers = []
+            for source, stage in (("fts", 1), ("semantic", 2), ("graph", 3)):
+                empty = (
+                    {**base, "all_results": [], "ranked_results": [], "total": 0}
+                    if base
+                    else {
+                        "stage": stage,
+                        "route": source,
+                        "all_results": [],
+                        "ranked_results": [],
+                        "sources": {"fts": 0, "semantic": 0, "graph": 0},
+                        "total": 0,
+                    }
+                )
+                headers.append(_bounded_json_size(empty, ROUTE_RESULT_MAX_BYTES))
+            size = row_sizes[index]
+            return (
+                size <= ROUTE_RESULT_MAX_BYTES // 2
+                and max(headers) + 8 + accumulated_size + 2 * size + 4 * current_count <= ROUTE_RESULT_MAX_BYTES
+            )
 
-        logger.info(
-            "Route '%s': %d results merged (FTS=%d, semantic=%d, graph=%d)",
-            top_source, len(all_ranked), sources["fts"], sources["semantic"], sources["graph"],
-        )
-
-        return {
-            "stage": stage,
-            "route": top_source,
-            "all_results": all_ranked,
-            "ranked_results": [r.__dict__ for r in all_ranked],
-            "sources": sources,
-            "total": len(all_ranked),
-        }
+        if top_k >= 3:
+            chosen: set[int] = set()
+            represented: set[str] = set()
+            accumulated_size = 0
+            for index, row in enumerate(ranked):
+                if row.source in represented:
+                    continue
+                if fits(index, len(chosen), accumulated_size):
+                    chosen.add(index)
+                    represented.add(row.source)
+                    accumulated_size += 2 * row_sizes[index]
+                    if len(chosen) == top_k:
+                        break
+        else:
+            chosen = set()
+            accumulated_size = 0
+        if len(chosen) < top_k:
+            for index, row in enumerate(ranked):
+                if index in chosen:
+                    continue
+                if fits(index, len(chosen), accumulated_size):
+                    chosen.add(index)
+                    accumulated_size += 2 * row_sizes[index]
+                    if len(chosen) == top_k:
+                        break
+        final = [row for index, row in enumerate(ranked) if index in chosen]
+        if not final and saw_oversized:
+            return {"error": "E_FRAME"}
+        if rows and not final:
+            return {"error": "E_FRAME"}
+        if base:
+            envelope = {
+                **base,
+                "all_results": final,
+                "ranked_results": [row.__dict__ for row in final],
+                "total": len(final),
+            }
+        else:
+            sources = {"fts": 0, "semantic": 0, "graph": 0}
+            for row in final:
+                if row.source in sources:
+                    sources[row.source] += 1
+            stage = {"fts": 1, "semantic": 2, "graph": 3}.get(final[0].source, 4) if final else 4
+            route = final[0].source if final else "llm_fallback"
+            if not final:
+                return self._llm_fallback("")
+            envelope = {
+                "stage": stage,
+                "route": route,
+                "all_results": final,
+                "ranked_results": [row.__dict__ for row in final],
+                "sources": sources,
+                "total": len(final),
+            }
+        budget_envelope = dict(envelope)
+        budget_envelope["all_results"] = _route_rows_as_dicts(envelope["all_results"])
+        if _bounded_json_size(budget_envelope, ROUTE_RESULT_MAX_BYTES) > ROUTE_RESULT_MAX_BYTES:
+            return {"error": "E_FRAME"}
+        return envelope
 
     async def _search_all(
         self,
         query: str,
         top_k: int = DEFAULT_TOP_K,
         score_threshold: float | None = DEFAULT_SCORE_THRESHOLD,
-    ) -> list[RankResult]:
+    ) -> tuple[list[RankResult], bool]:
         """Search all three sources (FTS, semantic, graph) and merge.
 
         Args:
@@ -236,6 +409,8 @@ class HybridRouter:
         Returns:
             Unified ranked list of RankResult, deduplicated and sorted.
         """
+        candidate_limit = min(100, 2 * top_k)
+        saw_oversized = False
         fts_results: list[RankResult] = []
         semantic_results: list[RankResult] = []
         graph_results: list[RankResult] = []
@@ -243,8 +418,21 @@ class HybridRouter:
         # FTS keyword search (if provider is configured)
         if self._fts_provider is not None:
             try:
-                facts = await self._fts_provider.search_facts(text=query, limit=top_k)
-                fts_results = RankMerger.fts_from_facts(facts, query)
+                facts = await self._fts_provider.search_facts(text=query, limit=candidate_limit)
+                if len(facts) > candidate_limit:
+                    raise ValueError("FTS adapter exceeded candidate limit")
+                bounded_facts = []
+                for fact in facts:
+                    fields = (
+                        getattr(fact, "subject", None),
+                        getattr(fact, "predicate", None),
+                        getattr(fact, "object", None),
+                    )
+                    if all(type(value) is str for value in fields) and sum(map(len, fields)) + 2 > 32768:
+                        saw_oversized = True
+                        continue
+                    bounded_facts.append(fact)
+                fts_results = RankMerger.fts_from_facts(bounded_facts, query)
                 logger.debug("FTS returned %d results", len(fts_results))
             except Exception:
                 logger.warning("FTS search failed")
@@ -255,24 +443,98 @@ class HybridRouter:
             qdrant_results = await self._vector_provider.search(
                 collection=self._collection,
                 vector=vector,
-                limit=top_k,
+                limit=candidate_limit,
                 score_threshold=score_threshold,
             )
-            semantic_results = RankMerger.semantic_from_vector(qdrant_results)
+            if len(qdrant_results) > candidate_limit:
+                raise ValueError("semantic adapter exceeded candidate limit")
+            semantic_rows = []
+            for result in qdrant_results:
+                if not isinstance(result, dict):
+                    continue
+                score = result.get("score")
+                if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
+                    continue
+                payload = result.get("payload", {})
+                if isinstance(payload, dict):
+                    content = payload.get("content")
+                    if isinstance(content, str) and len(content) > 32768:
+                        saw_oversized = True
+                        continue
+                    pieces = (payload.get("subject"), payload.get("predicate"), payload.get("object"))
+                    if all(type(value) is str for value in pieces) and sum(map(len, pieces)) + 2 > 32768:
+                        saw_oversized = True
+                        continue
+                semantic_rows.append(result)
+            semantic_rows.sort(
+                key=lambda result: (
+                    -float(result["score"]),
+                    result.get("id") if type(result.get("id")) is str else "",
+                    (
+                        result.get("payload", {}).get("content")
+                        if isinstance(result.get("payload"), dict) and type(result["payload"].get("content")) is str
+                        else ""
+                    ),
+                )
+            )
+            semantic_results = RankMerger.semantic_from_vector(semantic_rows)
             logger.debug("Semantic search returned %d results", len(semantic_results))
         except Exception:
             logger.warning("Semantic search failed")
 
         # Graph search (entity relation)
         try:
-            graph_result = self._graph_router.query(query)
-            graph_results = RankMerger.graph_from_router(graph_result)
+            budget = retrieval_graph_budget(candidate_limit)
+            graph_result = self._graph_router.query_bounded(
+                query,
+                max_nodes=budget.max_nodes,
+                max_edges=budget.max_edges,
+                max_pairs=budget.max_pairs,
+                max_depth=budget.max_depth,
+                partial=True,
+            )
+            entities = graph_result.get("entities", [])[:500]
+            relations = graph_result.get("relations", [])[: 4 * candidate_limit]
+            bounded_entities = []
+            for entity in entities:
+                if not isinstance(entity, dict):
+                    continue
+                name, ident = entity.get("name"), entity.get("id")
+                if (type(name) is str and len(name) > 32768) or (type(ident) is str and len(ident) > 32768):
+                    saw_oversized = True
+                    continue
+                bounded_entities.append(entity)
+            bounded_relations = []
+            for relation in relations:
+                if not isinstance(relation, dict):
+                    continue
+                strings = tuple(relation.get(key) for key in ("source_name", "relation", "target_name"))
+                if all(type(value) is str for value in strings) and sum(map(len, strings)) + 2 > 32768:
+                    saw_oversized = True
+                    continue
+                bounded_relations.append(relation)
+            graph_results = RankMerger.graph_from_router({"entities": bounded_entities, "relations": bounded_relations})
+            graph_results.sort(
+                key=lambda row: (
+                    -row.score,
+                    (0, row.metadata.get("id", ""))
+                    if "id" in row.metadata
+                    else (
+                        1,
+                        row.metadata.get("source_id", ""),
+                        row.metadata.get("target_id", ""),
+                        row.metadata.get("relation", ""),
+                    ),
+                )
+            )
+            graph_results = graph_results[:candidate_limit]
             logger.debug("Graph search returned %d results", len(graph_results))
-        except Exception:
+        except Exception as exc:
             logger.warning("Graph search failed")
+            raise StrictSourceFailed("E_GRAPH_BACKEND") from exc
 
         # Merge all results
-        return self._merger.merge(fts_results, semantic_results, graph_results)
+        return self._merger.merge(fts_results, semantic_results, graph_results), saw_oversized
 
     # --- Graph integration helpers ---
 

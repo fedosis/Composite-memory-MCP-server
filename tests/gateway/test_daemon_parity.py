@@ -10,6 +10,7 @@ from memory_server.providers.graph_provider import SimpleGraph
 from memory_server.router.embedding_router import EmbeddingRouter
 from memory_server.router.graph_router import GraphRouter
 from memory_server.router.hybrid_router import HybridRouter
+from tests.test_runtime_baseline import canonical_mcp_tools, expected_current_mcp_tools
 
 
 class EmptyVector:
@@ -41,7 +42,7 @@ async def test_router_logs_metadata_only(caplog):
 
 @pytest.mark.parametrize("failure", [RuntimeError, ValueError])
 @pytest.mark.asyncio
-async def test_router_warning_paths_do_not_log_backend_content(caplog, failure):
+async def test_router_warning_paths_do_not_log_backend_content(caplog, failure, monkeypatch):
     canary = "S04_SYNTHETIC_BACKEND_TOKEN_PATH_CANARY"
     caplog.set_level(logging.DEBUG)
 
@@ -58,11 +59,46 @@ async def test_router_warning_paths_do_not_log_backend_content(caplog, failure):
     assert await EmbeddingRouter(FailedVector(), embedder).search(canary) == []
     router = HybridRouter(FailedVector(), embedder, graph=graph, fts_provider=FailedFTS())
 
-    def failed_graph(query):
+    bounded_calls = []
+    legacy_calls = []
+
+    def failed_graph(text, *, max_nodes, max_edges, max_pairs, max_depth, partial=False):
+        bounded_calls.append(
+            (
+                text,
+                {
+                    "max_nodes": max_nodes,
+                    "max_edges": max_edges,
+                    "max_pairs": max_pairs,
+                    "max_depth": max_depth,
+                    "partial": partial,
+                },
+            )
+        )
         raise failure(canary)
 
-    router._graph_router.query = failed_graph
-    await router.route(canary)
+    monkeypatch.setattr(router._graph_router, "query_bounded", failed_graph)
+
+    def unexpected_legacy_query(text):
+        legacy_calls.append(text)
+        raise AssertionError("unexpected legacy graph query")
+
+    monkeypatch.setattr(router._graph_router, "query", unexpected_legacy_query)
+    result = await router.route(canary)
+    assert bounded_calls == [
+        (
+            canary,
+            {
+                "max_nodes": 500,
+                "max_edges": 80,
+                "max_pairs": 1,
+                "max_depth": 1,
+                "partial": True,
+            },
+        )
+    ]
+    assert legacy_calls == []
+    assert result == {"error": "E_GRAPH_BACKEND"}
     assert "FTS search failed" in caplog.text
     assert "Semantic search failed" in caplog.text
     assert "Graph search failed" in caplog.text
@@ -128,7 +164,7 @@ async def test_mcp_native_bundle_exact_payload_schema_and_close_parity(tmp_path,
         tools_before = [dict(name=t.name, description=t.description or "", input_schema=t.inputSchema)
                         for t in await mcp.mcp.list_tools()]
         golden = json.loads((Path(__file__).parents[1]/"fixtures/runtime_contracts.json").read_text())
-        assert tools_before == golden["mcp"]["tools"]
+        assert canonical_mcp_tools(tools_before) == expected_current_mcp_tools(golden["mcp"]["tools"])
         legacy_write = await mcp.remember_tool(**payload)
         native_write = await remember(native.dependencies.sqlite, **payload)
         async with daemon.acquire(ctx()) as session:

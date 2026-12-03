@@ -54,52 +54,51 @@
               "rule_name": { "type": "string" },
               "matched_keyword": { "type": "string" }
             },
-            "required": ["route", "rule_name", "matched_keyword"]
-          }
-        },
-        "required": ["stage", "route", "rule_match"],
-        "additionalProperties": false
-      },
-      {
-        "title": "Stage 2 — Semantic",
-        "type": "object",
-        "properties": {
-          "stage": { "const": 2 },
-          "route": { "const": "semantic" },
-          "semantic_results": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "id": { "type": "string" },
-                "score": { "type": "number" },
-                "payload": { "type": "object" }
-              },
-              "required": ["id", "score", "payload"]
-            }
+            "required": ["route", "rule_name", "matched_keyword"],
+            "additionalProperties": false
           },
-          "total": { "type": "integer" }
+          "all_results": { "$ref": "#/$defs/ranked_rows" },
+          "ranked_results": { "$ref": "#/$defs/ranked_rows" },
+          "total": { "type": "integer", "minimum": 0, "maximum": 100 }
         },
-        "required": ["stage", "route", "semantic_results", "total"],
+        "required": ["stage", "route", "rule_match", "all_results", "ranked_results", "total"],
         "additionalProperties": false
       },
       {
-        "title": "Stage 3 — Graph",
+        "title": "Ranked Route Results",
         "type": "object",
         "properties": {
-          "stage": { "const": 3 },
-          "route": { "const": "graph" },
-          "graph_result": {
+          "stage": { "enum": [1, 2, 3] },
+          "route": { "enum": ["fts", "semantic", "graph"] },
+          "all_results": { "$ref": "#/$defs/ranked_rows" },
+          "ranked_results": { "$ref": "#/$defs/ranked_rows" },
+          "sources": {
             "type": "object",
             "properties": {
-              "entities": { "type": "array", "items": { "type": "object" } },
-              "relations": { "type": "array", "items": { "type": "object" } },
-              "paths": { "type": "array", "items": { "type": "array" } }
+              "fts": { "type": "integer", "minimum": 0, "maximum": 100 },
+              "semantic": { "type": "integer", "minimum": 0, "maximum": 100 },
+              "graph": { "type": "integer", "minimum": 0, "maximum": 100 }
             },
-            "required": ["entities", "relations", "paths"]
-          }
+            "required": ["fts", "semantic", "graph"],
+            "additionalProperties": false
+          },
+          "total": { "type": "integer", "minimum": 1, "maximum": 100 }
         },
-        "required": ["stage", "route", "graph_result"],
+        "required": ["stage", "route", "all_results", "ranked_results", "sources", "total"],
+        "allOf": [
+          {
+            "if": { "properties": { "stage": { "const": 1 } }, "required": ["stage"] },
+            "then": { "properties": { "route": { "const": "fts" } } }
+          },
+          {
+            "if": { "properties": { "stage": { "const": 2 } }, "required": ["stage"] },
+            "then": { "properties": { "route": { "const": "semantic" } } }
+          },
+          {
+            "if": { "properties": { "stage": { "const": 3 } }, "required": ["stage"] },
+            "then": { "properties": { "route": { "const": "graph" } } }
+          }
+        ],
         "additionalProperties": false
       },
       {
@@ -116,7 +115,37 @@
     ]
   },
 
+  "$defs": {
+    "ranked_row": {
+      "type": "object",
+      "properties": {
+        "content": { "type": "string" },
+        "score": { "type": "number", "minimum": 0, "maximum": 1 },
+        "source": { "enum": ["fts", "semantic", "graph"] },
+        "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "metadata": { "type": "object" }
+      },
+      "required": ["content", "score", "source", "confidence", "metadata"],
+      "additionalProperties": false
+    },
+    "ranked_rows": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/ranked_row" },
+      "maxItems": 100
+    }
+  },
+
   "errors": {
-    "$ref": "common.schema.json#/definitions/error_envelope"
+    "oneOf": [
+      { "$ref": "common.schema.json#/definitions/error_envelope" },
+      {
+        "type": "object",
+        "properties": {
+          "error": { "enum": ["E_VALIDATION", "E_FRAME", "E_GRAPH_BACKEND"] }
+        },
+        "required": ["error"],
+        "additionalProperties": false
+      }
+    ]
   }
 }

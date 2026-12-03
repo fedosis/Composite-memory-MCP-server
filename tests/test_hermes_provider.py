@@ -8,11 +8,13 @@ Tests the HermesProvider class with:
 
 These tests mock the CMMS backend (SQLiteProvider) and Hermes ABC contract.
 """
+
 from __future__ import annotations
 
 import asyncio
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 from storage.outbox import OutboxRepository
@@ -35,8 +37,8 @@ def _s1_synthetic_provider_environment(request, monkeypatch):
     env.assert_injection()
     # A frozen synthetic Settings object has no cache to invalidate.
     from memory_server.settings import get_settings
-    monkeypatch.setattr(get_settings, "cache_clear", lambda: None, raising=False)
 
+    monkeypatch.setattr(get_settings, "cache_clear", lambda: None, raising=False)
 
 
 class TestHermesProviderLifecycle:
@@ -74,7 +76,6 @@ class TestHermesProviderLifecycle:
         provider.initialize(
             session_id="test-session",
             config={"db_url": "sqlite+aiosqlite://"},
-            hermes_home="/tmp/test-hermes",
         )
         assert provider.is_available() is True
         provider.shutdown()
@@ -155,9 +156,21 @@ class TestHermesProviderToolSchemas:
     """Test that all 14 CMMS tools are exposed as native schemas."""
 
     EXPECTED_TOOLS = {
-        "ping", "search", "remember", "get_context", "learn",
-        "semantic_search", "graph_search", "route", "audit", "metrics",
-        "set_belief", "get_belief", "resolve_conflict", "reflect", "invalidate",
+        "ping",
+        "search",
+        "remember",
+        "get_context",
+        "learn",
+        "semantic_search",
+        "graph_search",
+        "route",
+        "audit",
+        "metrics",
+        "set_belief",
+        "get_belief",
+        "resolve_conflict",
+        "reflect",
+        "invalidate",
     }
 
     def test_get_tool_schemas_returns_list(self):
@@ -172,8 +185,7 @@ class TestHermesProviderToolSchemas:
         schemas = provider.get_tool_schemas()
         names = {s["name"] for s in schemas}
         assert names == self.EXPECTED_TOOLS, (
-            f"Missing: {self.EXPECTED_TOOLS - names}, "
-            f"Extra: {names - self.EXPECTED_TOOLS}"
+            f"Missing: {self.EXPECTED_TOOLS - names}, Extra: {names - self.EXPECTED_TOOLS}"
         )
 
     def test_tool_schemas_have_description(self):
@@ -181,18 +193,14 @@ class TestHermesProviderToolSchemas:
         provider = HermesProvider()
         schemas = provider.get_tool_schemas()
         for schema in schemas:
-            assert schema.get("description"), (
-                f"Tool '{schema['name']}' missing description"
-            )
+            assert schema.get("description"), f"Tool '{schema['name']}' missing description"
 
     def test_tool_schemas_have_parameters(self):
         """Verify every tool schema has a parameters dict."""
         provider = HermesProvider()
         schemas = provider.get_tool_schemas()
         for schema in schemas:
-            assert "parameters" in schema, (
-                f"Tool '{schema['name']}' missing parameters"
-            )
+            assert "parameters" in schema, f"Tool '{schema['name']}' missing parameters"
             assert isinstance(schema["parameters"], dict)
 
     def test_no_mcp_prefix_on_tool_names(self):
@@ -200,9 +208,7 @@ class TestHermesProviderToolSchemas:
         provider = HermesProvider()
         schemas = provider.get_tool_schemas()
         for schema in schemas:
-            assert not schema["name"].startswith("mcp_"), (
-                f"Tool '{schema['name']}' has mcp_ prefix"
-            )
+            assert not schema["name"].startswith("mcp_"), f"Tool '{schema['name']}' has mcp_ prefix"
 
     def test_required_tools_have_required_params(self):
         """Verify tools with required parameters declare them."""
@@ -240,13 +246,12 @@ class TestHermesProviderToolSchemas:
     def test_schema_names_no_special_chars(self):
         """Verify tool names are valid (alphanumeric + underscores)."""
         import re
+
         provider = HermesProvider()
         schemas = provider.get_tool_schemas()
         valid_name = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
         for schema in schemas:
-            assert valid_name.match(schema["name"]), (
-                f"Invalid tool name: '{schema['name']}'"
-            )
+            assert valid_name.match(schema["name"]), f"Invalid tool name: '{schema['name']}'"
 
 
 class TestHermesProviderToolRouting:
@@ -274,7 +279,6 @@ class TestHermesProviderToolRouting:
         assert result["status"] == "ok"
         provider.shutdown()
 
-
     def test_remember_with_fact(self):
         """Verify remember stores a fact and returns receipt."""
         provider = HermesProvider()
@@ -282,16 +286,18 @@ class TestHermesProviderToolRouting:
             session_id="test",
             config={"db_url": "sqlite+aiosqlite://"},
         )
-        result = json.loads(provider.handle_tool_call(
-            "remember",
-            {
-                "subject": "Python",
-                "predicate": "is",
-                "object": "a programming language",
-                "confidence": 1.0,
-                "source": "test",
-            },
-        ))
+        result = json.loads(
+            provider.handle_tool_call(
+                "remember",
+                {
+                    "subject": "Python",
+                    "predicate": "is",
+                    "object": "a programming language",
+                    "confidence": 1.0,
+                    "source": "test",
+                },
+            )
+        )
         assert "receipt" in result
         assert "fact" in result
         assert result["fact"]["subject"] == "Python"
@@ -316,10 +322,12 @@ class TestHermesProviderToolRouting:
             },
         )
         # Then retrieve context
-        result = json.loads(provider.handle_tool_call(
-            "get_context",
-            {"task": "Docker"},
-        ))
+        result = json.loads(
+            provider.handle_tool_call(
+                "get_context",
+                {"task": "Docker"},
+            )
+        )
         assert "facts" in result
         assert len(result["facts"]) >= 1
         provider.shutdown()
@@ -343,20 +351,17 @@ class TestHermesProviderToolRouting:
             },
         )
         # Search for it
-        result = json.loads(provider.handle_tool_call(
-            "search",
-            {"query": "Caddy"},
-        ))
-        assert result["total"] >= 1
-        assert any(
-            f["subject"] == "Caddy"
-            for f in result["results"]
+        result = json.loads(
+            provider.handle_tool_call(
+                "search",
+                {"query": "Caddy"},
+            )
         )
+        assert result["total"] >= 1
+        assert any(f["subject"] == "Caddy" for f in result["results"])
         provider.shutdown()
 
-    def test_semantic_search_uses_persistent_backend_and_outbox_worker(
-        self, tmp_path, monkeypatch
-    ):
+    def test_semantic_search_uses_persistent_backend_and_outbox_worker(self, tmp_path, monkeypatch):
         """remember() should become visible to native semantic_search via persisted vectors."""
         monkeypatch.setenv("MEMORY_VECTOR_BACKEND", "lancedb")
 
@@ -426,6 +431,7 @@ class TestHermesProviderToolRouting:
         )
 
         from storage.outbox_worker import OutboxWorker
+
         close_n = {"n": 0}
         orig_close = OutboxWorker.close
 
@@ -531,14 +537,10 @@ class TestHermesProviderBeliefReinforcement:
         )
         return provider
 
-    def test_reinforcement_returns_fresh_belief_and_persists_history(
-        self, tmp_path, monkeypatch
-    ):
+    def test_reinforcement_returns_fresh_belief_and_persists_history(self, tmp_path, monkeypatch):
         provider = self._make_provider(tmp_path, monkeypatch)
         try:
-            original = provider._provider.create_belief(
-                Belief(proposition="User prefers Docker", confidence=0.4)
-            )
+            original = provider._provider.create_belief(Belief(proposition="User prefers Docker", confidence=0.4))
             # ``create_belief`` is async; initialize the belief in the backing store.
             original = _run_async(original)
 
@@ -584,9 +586,7 @@ class TestHermesProviderBeliefReinforcement:
         finally:
             provider.shutdown()
 
-    def test_reinforcement_rolls_back_when_timestamp_update_fails(
-        self, tmp_path, monkeypatch
-    ):
+    def test_reinforcement_rolls_back_when_timestamp_update_fails(self, tmp_path, monkeypatch):
         provider = self._make_provider(tmp_path, monkeypatch)
 
         async def boom(self, belief_id: str):
@@ -595,9 +595,7 @@ class TestHermesProviderBeliefReinforcement:
         monkeypatch.setattr(BeliefRepository, "update_reinforced_at", boom)
         try:
             original = _run_async(
-                provider._provider.create_belief(
-                    Belief(proposition="Rollback Docker", confidence=0.4)
-                )
+                provider._provider.create_belief(Belief(proposition="Rollback Docker", confidence=0.4))
             )
 
             payload = json.loads(
@@ -616,6 +614,7 @@ class TestHermesProviderBeliefReinforcement:
 
             stored = _run_async(provider._provider.get_belief(original.id))
             receipt = _run_async(provider._provider.get_receipt(original.id))
+
             async def _inspect():
                 async with await provider._provider._get_session() as session:
                     lifecycle_repo = LifecycleRepository(session)
@@ -662,17 +661,17 @@ class TestHermesProviderConflictAtomicity:
     def test_discard_both_commits_without_nested_session_lock(self, tmp_path, monkeypatch):
         provider = self._make_provider(tmp_path, monkeypatch)
         try:
-            belief_a = _run_async(provider._provider.create_belief(
-                Belief(proposition="discard A", confidence=0.8)
-            ))
-            belief_b = _run_async(provider._provider.create_belief(
-                Belief(proposition="discard B", confidence=0.7)
-            ))
-            payload = json.loads(_run_async(provider._handle_resolve_conflict(
-                belief_a_id=belief_a.id,
-                belief_b_id=belief_b.id,
-                resolution="discard_both",
-            )))
+            belief_a = _run_async(provider._provider.create_belief(Belief(proposition="discard A", confidence=0.8)))
+            belief_b = _run_async(provider._provider.create_belief(Belief(proposition="discard B", confidence=0.7)))
+            payload = json.loads(
+                _run_async(
+                    provider._handle_resolve_conflict(
+                        belief_a_id=belief_a.id,
+                        belief_b_id=belief_b.id,
+                        resolution="discard_both",
+                    )
+                )
+            )
             assert payload["resolution"] == "discard_both"
             assert len(payload["events"]) == 2
             assert _run_async(provider._provider.get_receipt(payload["receipt"]["id"])) is not None
@@ -745,6 +744,7 @@ class TestHermesProviderConflictAtomicity:
 
             fresh_a = _run_async(provider._provider.get_belief(belief_a.id))
             fresh_b = _run_async(provider._provider.get_belief(belief_b.id))
+
             async def _inspect():
                 async with await provider._provider._get_session() as session:
                     lifecycle_repo = LifecycleRepository(session)
@@ -833,14 +833,16 @@ class TestHermesProviderPrefetch:
             config={"db_url": "sqlite+aiosqlite://"},
         )
         try:
-            _run_async(provider._provider.create_decision(
-                Decision(
-                    id="pd1",
-                    context="Hermes",
-                    choice="Use native CMMS provider",
-                    reason="Faster than MCP transport",
+            _run_async(
+                provider._provider.create_decision(
+                    Decision(
+                        id="pd1",
+                        context="Hermes",
+                        choice="Use native CMMS provider",
+                        reason="Faster than MCP transport",
+                    )
                 )
-            ))
+            )
             result = provider.prefetch(query="Hermes")
             assert "--- Memory Context ---" in result
             assert "Decisions:" in result
@@ -861,24 +863,28 @@ class TestHermesProviderPrefetch:
             config={"db_url": "sqlite+aiosqlite://"},
         )
         try:
-            _run_async(provider._provider.create_decision(
-                Decision(
-                    id="pd_high",
-                    context="Hermes",
-                    choice="High confidence choice",
-                    reason="Confirmed",
-                    confidence=0.95,
+            _run_async(
+                provider._provider.create_decision(
+                    Decision(
+                        id="pd_high",
+                        context="Hermes",
+                        choice="High confidence choice",
+                        reason="Confirmed",
+                        confidence=0.95,
+                    )
                 )
-            ))
-            _run_async(provider._provider.create_decision(
-                Decision(
-                    id="pd_low",
-                    context="Hermes",
-                    choice="Low confidence choice",
-                    reason="Uncertain",
-                    confidence=0.5,
+            )
+            _run_async(
+                provider._provider.create_decision(
+                    Decision(
+                        id="pd_low",
+                        context="Hermes",
+                        choice="Low confidence choice",
+                        reason="Uncertain",
+                        confidence=0.5,
+                    )
                 )
-            ))
+            )
             result = provider.prefetch(query="Hermes")
             assert "--- Memory Context ---" in result
             assert "Decisions:" in result
@@ -976,9 +982,14 @@ class TestHermesProviderGenerationGuard:
         provider._prefetch_async = fake
         provider._session_id = "s1"
         # Publish qA entry for session s1.
-        _run_async(provider._queue_prefetch_async(
-            "qA", session="s1", gen=0, seq=1,
-        ))
+        _run_async(
+            provider._queue_prefetch_async(
+                "qA",
+                session="s1",
+                gen=0,
+                seq=1,
+            )
+        )
 
         # Same query + same session -> served from cache.
         assert provider.prefetch("qA", session_id="s1") == "CONTEXT-A"
@@ -999,9 +1010,14 @@ class TestHermesProviderGenerationGuard:
         provider = self._make_provider()
         provider._prefetch_generation = 7
 
-        _run_async(provider._queue_prefetch_async(
-            "qOld", session="s1", gen=6, seq=1,
-        ))
+        _run_async(
+            provider._queue_prefetch_async(
+                "qOld",
+                session="s1",
+                gen=6,
+                seq=1,
+            )
+        )
 
         assert "prefetch" not in provider._context_cache
 
@@ -1010,9 +1026,14 @@ class TestHermesProviderGenerationGuard:
         provider = self._make_provider()
         provider._session_id = "s2"  # switched away from s1
 
-        _run_async(provider._queue_prefetch_async(
-            "qA", session="s1", gen=provider._prefetch_generation, seq=1,
-        ))
+        _run_async(
+            provider._queue_prefetch_async(
+                "qA",
+                session="s1",
+                gen=provider._prefetch_generation,
+                seq=1,
+            )
+        )
 
         assert "prefetch" not in provider._context_cache
 
@@ -1030,9 +1051,14 @@ class TestHermesProviderGenerationGuard:
                 return "CONTEXT-A"
 
             provider._prefetch_async = slow
-            task_a = asyncio.create_task(provider._queue_prefetch_async(
-                "qA", session="s1", gen=0, seq=1,
-            ))
+            task_a = asyncio.create_task(
+                provider._queue_prefetch_async(
+                    "qA",
+                    session="s1",
+                    gen=0,
+                    seq=1,
+                )
+            )
             await asyncio.sleep(0.01)  # A is now parked on the barrier
 
             async def fast(query, max_results=5):
@@ -1040,7 +1066,10 @@ class TestHermesProviderGenerationGuard:
 
             provider._prefetch_async = fast
             await provider._queue_prefetch_async(
-                "qB", session="s1", gen=0, seq=2,
+                "qB",
+                session="s1",
+                gen=0,
+                seq=2,
             )
             entry = provider._context_cache["prefetch"]
             assert entry["query"] == "qB" and entry["text"] == "CONTEXT-B"
@@ -1069,9 +1098,14 @@ class TestHermesProviderGenerationGuard:
                 return "CONTEXT-X"
 
             provider._prefetch_async = cancellable
-            task = asyncio.create_task(provider._queue_prefetch_async(
-                "qX", session="s1", gen=0, seq=1,
-            ))
+            task = asyncio.create_task(
+                provider._queue_prefetch_async(
+                    "qX",
+                    session="s1",
+                    gen=0,
+                    seq=1,
+                )
+            )
             await started.wait()
             task.cancel()
             await task  # CancelledError is swallowed inside the guard
@@ -1091,7 +1125,10 @@ class TestHermesProviderGenerationGuard:
         try:
             gen_before = provider._prefetch_generation
             provider._context_cache["prefetch"] = {
-                "query": "qOld", "session": "s1", "seq": 1, "text": "ctx-s1",
+                "query": "qOld",
+                "session": "s1",
+                "seq": 1,
+                "text": "ctx-s1",
             }
             provider.on_session_switch(new_session_id="s2")
 
@@ -1115,9 +1152,14 @@ class TestHermesProviderGenerationGuard:
                 return "CONTEXT-OLD"
 
             provider._prefetch_async = slow
-            task = asyncio.create_task(provider._queue_prefetch_async(
-                "qOld", session="s1", gen=provider._prefetch_generation, seq=1,
-            ))
+            task = asyncio.create_task(
+                provider._queue_prefetch_async(
+                    "qOld",
+                    session="s1",
+                    gen=provider._prefetch_generation,
+                    seq=1,
+                )
+            )
             await asyncio.sleep(0.01)
             # Session switches while the old-session load is still running.
             provider._prefetch_generation += 1
@@ -1127,9 +1169,7 @@ class TestHermesProviderGenerationGuard:
             release.set()
             await task
 
-            assert "prefetch" not in provider._context_cache, (
-                "stale session load polluted the new session"
-            )
+            assert "prefetch" not in provider._context_cache, "stale session load polluted the new session"
 
         asyncio.run(scenario())
 
@@ -1148,15 +1188,22 @@ class TestHermesProviderGraphHandlerSnapshot:
         snapshot = tmp_path / "graph.json"
         monkeypatch.setenv("MEMORY_SERVER_GRAPH_SNAPSHOT_PATH", str(snapshot))
         get_settings.cache_clear()
-        snapshot.write_text(json.dumps({
-            "nodes": {
-                "alpha": {
-                    "id": "alpha", "type": "entity", "name": "AlphaNode",
-                    "attributes": {},
-                },
-            },
-            "edges": [],
-        }), encoding="utf-8")
+        snapshot.write_text(
+            json.dumps(
+                {
+                    "nodes": {
+                        "alpha": {
+                            "id": "alpha",
+                            "type": "entity",
+                            "name": "AlphaNode",
+                            "attributes": {},
+                        },
+                    },
+                    "edges": [],
+                }
+            ),
+            encoding="utf-8",
+        )
 
         provider = HermesProvider()
         provider.initialize(
@@ -1165,13 +1212,12 @@ class TestHermesProviderGraphHandlerSnapshot:
         )
         try:
             result = provider.handle_tool_call(
-                "graph_search", {"entity_id": "alpha"},
+                "graph_search",
+                {"entity_id": "alpha"},
             )
             payload = json.loads(result)
             names = [n.get("name") for n in payload.get("nodes", [])]
-            assert "AlphaNode" in names, (
-                f"handler must see the snapshot node, got nodes={names}"
-            )
+            assert "AlphaNode" in names, f"handler must see the snapshot node, got nodes={names}"
 
             # The shared graph is now cached on the provider and contains the
             # snapshot node — not an empty memory-only graph.
@@ -1181,7 +1227,9 @@ class TestHermesProviderGraphHandlerSnapshot:
             provider.shutdown()
 
     def test_graph_search_does_not_blind_route_with_empty_graph(
-        self, tmp_path, monkeypatch,
+        self,
+        tmp_path,
+        monkeypatch,
     ):
         """Calling graph_search first must not replace the snapshot-backed
         graph with an empty one for subsequent shared-graph callers."""
@@ -1190,15 +1238,22 @@ class TestHermesProviderGraphHandlerSnapshot:
         snapshot = tmp_path / "graph.json"
         monkeypatch.setenv("MEMORY_SERVER_GRAPH_SNAPSHOT_PATH", str(snapshot))
         get_settings.cache_clear()
-        snapshot.write_text(json.dumps({
-            "nodes": {
-                "beta": {
-                    "id": "beta", "type": "entity", "name": "BetaNode",
-                    "attributes": {},
-                },
-            },
-            "edges": [],
-        }), encoding="utf-8")
+        snapshot.write_text(
+            json.dumps(
+                {
+                    "nodes": {
+                        "beta": {
+                            "id": "beta",
+                            "type": "entity",
+                            "name": "BetaNode",
+                            "attributes": {},
+                        },
+                    },
+                    "edges": [],
+                }
+            ),
+            encoding="utf-8",
+        )
 
         provider = HermesProvider()
         provider.initialize(
@@ -1229,13 +1284,15 @@ class TestHermesPluginConfig:
 
     def test_from_dict_with_values(self):
         """Verify from_dict accepts custom values."""
-        config = HermesPluginConfig.from_dict({
-            "db_url": "sqlite+aiosqlite:///custom.db",
-            "writer": {
-                "flush_interval": 2.0,
-                "max_batch": 100,
-            },
-        })
+        config = HermesPluginConfig.from_dict(
+            {
+                "db_url": "sqlite+aiosqlite:///custom.db",
+                "writer": {
+                    "flush_interval": 2.0,
+                    "max_batch": 100,
+                },
+            }
+        )
         assert config.db_url == "sqlite+aiosqlite:///custom.db"
         assert config.writer.flush_interval == 2.0
         assert config.writer.max_batch == 100
@@ -1389,9 +1446,21 @@ def test_combined_provider_layout_missing_home_lifecycle_and_tools(synthetic_sto
         assert provider._provider is not None
         assert provider._writer is not None
         assert {schema["name"] for schema in provider.get_tool_schemas()} == {
-            "ping", "search", "remember", "get_context", "learn", "semantic_search",
-            "graph_search", "route", "audit", "metrics", "set_belief", "get_belief",
-            "resolve_conflict", "reflect", "invalidate",
+            "ping",
+            "search",
+            "remember",
+            "get_context",
+            "learn",
+            "semantic_search",
+            "graph_search",
+            "route",
+            "audit",
+            "metrics",
+            "set_belief",
+            "get_belief",
+            "resolve_conflict",
+            "reflect",
+            "invalidate",
         }
         assert provider.is_available() is True
     finally:
@@ -1434,3 +1503,318 @@ def test_initialize_rollback_consumes_retained_shutdown_report(synthetic_storage
     with pytest.raises(RuntimeError, match="cleanup failed"):
         provider.initialize("retry", hermes_home=str(home))
     provider.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_quality_native_owner_metrics(monkeypatch, synthetic_storage_env):
+    """Native tool metrics wrap known owner dispatches once with bounded labels."""
+    from unittest.mock import Mock
+
+    import prometheus_client
+
+    from memory_server.evaluation import metrics
+    from memory_server.native.schema_v1 import TOOL_NAMES
+    from memory_server.plugins.hermes import provider as provider_module
+
+    registry = prometheus_client.CollectorRegistry()
+    collector = metrics.MetricsCollector(registry=registry)
+    monkeypatch.setattr(metrics, "get_collector", lambda: collector)
+
+    class Runtime:
+        def __init__(self):
+            self.admitted = 0
+            self.released = []
+
+        def admit(self):
+            self.admitted += 1
+            return self.admitted
+
+        def release_admitted(self, token):
+            self.released.append(token)
+
+    runtime = Runtime()
+    snapshot = SimpleNamespace(
+        live_pending=4,
+        terminal_failed=2,
+        retry_waiting=3,
+        in_flight=1,
+    )
+    snapshot_reader = Mock(return_value=snapshot)
+    writer = SimpleNamespace(pending_snapshot=snapshot_reader)
+    provider = HermesProvider()
+    provider._bridge = SimpleNamespace(runtime=runtime)
+    provider._writer = writer  # type: ignore[assignment]
+
+    async def _noop_async(_provider=None):
+        return None
+
+    monkeypatch.setattr(provider_module, "_update_outbox_metrics", _noop_async)
+
+    search_result = {"message": "the word error here is not a structured error"}
+
+    async def search_payload():
+        return search_result
+
+    async def raise_failure():
+        raise ValueError("controlled handler failure")
+
+    monkeypatch.setattr(provider, "_handle_search", search_payload)
+    monkeypatch.setattr(provider, "_handle_audit", raise_failure)
+
+    assert await provider.execute_tool_async("ping", {}) == '{"status": "ok"}'
+    reflected = await provider.execute_tool_async("reflect", {"mode": "not-a-mode"})
+    assert json.loads(reflected)["error"].startswith("Invalid mode")
+    embedded = await provider.execute_tool_async("search", {})
+    assert json.loads(embedded) == {"message": "the word error here is not a structured error"}
+    failed = await provider.execute_tool_async("audit", {})
+    assert json.loads(failed)["error"] == "controlled handler failure"
+    monkeypatch.setattr(provider_module, "_update_outbox_metrics", _noop_async)
+    scrape = await provider.execute_tool_async("metrics", {})
+    assert isinstance(scrape, str)
+
+    # Base-compatible query is deliberately evaluated before candidate-only
+    # native metric helpers are used, so BASE fails on absent observations.
+    assert (
+        registry.get_sample_value(
+            "native_tool_calls_total",
+            {"transport": "native_owner", "operation": "ping", "status": "success"},
+        )
+        == 1
+    )
+    assert (
+        registry.get_sample_value(
+            "native_tool_calls_total",
+            {"transport": "native_owner", "operation": "reflect", "status": "error"},
+        )
+        == 1
+    )
+    assert (
+        registry.get_sample_value(
+            "native_tool_calls_total",
+            {"transport": "native_owner", "operation": "search", "status": "success"},
+        )
+        == 1
+    )
+    assert (
+        registry.get_sample_value(
+            "native_tool_calls_total",
+            {"transport": "native_owner", "operation": "audit", "status": "error"},
+        )
+        == 1
+    )
+    assert (
+        registry.get_sample_value(
+            "native_tool_calls_total",
+            {"transport": "native_owner", "operation": "metrics", "status": "success"},
+        )
+        == 1
+    )
+    assert (
+        sum(
+            registry.get_sample_value(
+                "native_tool_calls_total",
+                {"transport": "native_owner", "operation": name, "status": status},
+            )
+            or 0
+            for name in (*TOOL_NAMES, "other")
+            for status in ("success", "error")
+        )
+        == 5
+    )
+    assert (
+        sum(
+            sample.value
+            for family in registry.collect()
+            if family.name == "native_tool_latency_ms"
+            for sample in family.samples
+            if sample.name == "native_tool_latency_ms_count"
+        )
+        == 5
+    )
+    assert (
+        registry.get_sample_value("native_tool_error_total", {"transport": "native_owner", "operation": "reflect"}) == 1
+    )
+    assert (
+        registry.get_sample_value("native_tool_error_total", {"transport": "native_owner", "operation": "audit"}) == 1
+    )
+    snapshot_reader.assert_called_once_with()
+    assert registry.get_sample_value("native_writer_live_pending", {"transport": "native_owner"}) == 4
+    assert registry.get_sample_value("native_writer_terminal_failed", {"transport": "native_owner"}) == 2
+    assert registry.get_sample_value("native_writer_retry_waiting", {"transport": "native_owner"}) == 3
+    assert registry.get_sample_value("native_writer_in_flight", {"transport": "native_owner"}) == 1
+    assert runtime.admitted == 5
+    assert runtime.released == [1, 2, 3, 4, 5]
+
+    before = registry.get_sample_value(
+        "native_tool_calls_total",
+        {"transport": "native_owner", "operation": "ping", "status": "success"},
+    )
+    with pytest.raises(ValueError, match="Unknown CMMS tool"):
+        await provider.execute_tool_async("not-a-tool", {})
+    assert (
+        registry.get_sample_value(
+            "native_tool_calls_total",
+            {"transport": "native_owner", "operation": "ping", "status": "success"},
+        )
+        == before
+    )
+    assert runtime.admitted == 5
+
+    cancelled = asyncio.CancelledError("owner search cancelled")
+
+    async def cancel_search():
+        raise cancelled
+
+    monkeypatch.setattr(provider, "_handle_search", cancel_search)
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await provider.execute_tool_async("search", {})
+    assert caught.value is cancelled
+    assert (
+        registry.get_sample_value(
+            "native_tool_calls_total",
+            {"transport": "native_owner", "operation": "search", "status": "error"},
+        )
+        == 1
+    )
+    assert (
+        registry.get_sample_value("native_tool_error_total", {"transport": "native_owner", "operation": "search"}) == 1
+    )
+    assert (
+        registry.get_sample_value(
+            "native_tool_latency_ms_count",
+            {"transport": "native_owner", "operation": "search", "status": "error"},
+        )
+        == 1
+    )
+    assert registry.get_sample_value("tool_calls_total", {"tool": "search", "status": "success"}) is None
+    assert runtime.released == [1, 2, 3, 4, 5, 6]
+
+    classifications = (
+        ({"error": ""}, "error"),
+        ({"error": None}, "success"),
+        ('{"error": false}', "error"),
+        ('{"error": null}', "success"),
+        ('{"nested": {"error": "x"}}', "success"),
+        ("plain error text", "success"),
+        ("{invalid-json", "success"),
+        ('{"error": {}}', "error"),
+    )
+    monkeypatch.setattr(provider, "_handle_search", search_payload)
+    for search_result, status in classifications:
+        previous = (
+            registry.get_sample_value(
+                "native_tool_calls_total",
+                {"transport": "native_owner", "operation": "search", "status": status},
+            )
+            or 0
+        )
+        await provider.execute_tool_async("search", {})
+        assert (
+            registry.get_sample_value(
+                "native_tool_calls_total",
+                {"transport": "native_owner", "operation": "search", "status": status},
+            )
+            == previous + 1
+        )
+
+    samples = [sample for family in registry.collect() for sample in family.samples]
+    native_call_samples = [sample for sample in samples if sample.name == "native_tool_calls_total"]
+    allowed_operations = set(TOOL_NAMES) | {"other"}
+    assert native_call_samples
+    assert all(set(sample.labels) == {"transport", "operation", "status"} for sample in native_call_samples)
+    assert all(sample.labels["transport"] == "native_owner" for sample in native_call_samples)
+    assert all(sample.labels["operation"] in allowed_operations for sample in native_call_samples)
+    assert all(sample.labels["status"] in {"success", "error"} for sample in native_call_samples)
+
+    provider._writer = None
+    await provider.execute_tool_async("metrics", {})
+    for gauge in (
+        "native_writer_live_pending",
+        "native_writer_terminal_failed",
+        "native_writer_retry_waiting",
+        "native_writer_in_flight",
+    ):
+        assert registry.get_sample_value(gauge, {"transport": "native_owner"}) == 0
+
+    from memory_server.transports import mcp_stdio
+
+    synthetic_storage_env.root.joinpath("data").mkdir(exist_ok=True)
+    monkeypatch.setattr(mcp_stdio, "get_collector", lambda: collector)
+    mcp_composition = mcp_stdio.MCPComposition.create()
+    monkeypatch.setattr(mcp_stdio, "_active_composition", mcp_composition)
+    await mcp_composition.start()
+    try:
+        mcp_before = registry.get_sample_value("tool_calls_total", {"tool": "search", "status": "success"}) or 0
+        native_before = sum(
+            registry.get_sample_value(
+                "native_tool_calls_total",
+                {"transport": "native_owner", "operation": name, "status": status},
+            )
+            or 0
+            for name in (*TOOL_NAMES, "other")
+            for status in ("success", "error")
+        )
+        await mcp_stdio.search_tool(query="quality native metric parity")
+        assert registry.get_sample_value("tool_calls_total", {"tool": "search", "status": "success"}) == mcp_before + 1
+        native_after = sum(
+            registry.get_sample_value(
+                "native_tool_calls_total",
+                {"transport": "native_owner", "operation": name, "status": status},
+            )
+            or 0
+            for name in (*TOOL_NAMES, "other")
+            for status in ("success", "error")
+        )
+        assert native_after == native_before
+    finally:
+        await mcp_composition.close()
+
+
+def test_quality_recall_canonical(synthetic_storage_env):
+    from memory_server.models import Fact
+    from memory_server.projection_rebuild import deterministic_vector_id
+    from memory_server.providers.lancedb_provider import LanceDBProvider
+
+    owner = HermesProvider()
+    home = synthetic_storage_env.root / "quality-recall"
+    home.mkdir()
+    synthetic_storage_env.root.joinpath("data").mkdir(exist_ok=True)
+    owner.initialize("quality-recall", hermes_home=str(home))
+
+    async def exercise():
+        vector = owner._lancedb
+        assert isinstance(vector, LanceDBProvider)
+        collection = owner._config.vector_collection
+        query = "unrelated lookup request"
+        embedding = owner._embedder.embed(query)
+        high = Fact(
+            id="recall-high", subject="Marble Spool", predicate="holds", object="canonical label", confidence=0.91
+        )
+        low = Fact(id="recall-low", subject="Low Claim", predicate="holds", object="low label", confidence=0.4)
+        unknown = Fact(id="recall-unknown", subject="Unknown Claim", predicate="holds", object="unknown label")
+        for fact in (high, low):
+            await owner._provider.create_fact(fact)
+        points = []
+        for fact in (high, low, unknown):
+            payload = {key: getattr(fact, key) for key in ("subject", "predicate", "object")}
+            payload.update(memory_type="fact", content="RAW_VECTOR_CANARY")
+            if fact is not unknown:
+                payload["confidence"] = 1.0
+            points.append(dict(id=deterministic_vector_id("fact", fact.id), vector=embedding, payload=payload))
+        assert await vector.upsert_batch(points, collection=collection)
+        hits = await vector.search(collection=collection, vector=embedding, limit=5)
+        assert {hit["id"] for hit in hits} == {point["id"] for point in points}
+        assert await owner.recall_context_async(query, session_id="quality-recall") == (
+            "--- Memory Context ---\n"
+            "  Marble Spool holds canonical label (confidence: 0.91)\n"
+            "--- End Memory Context ---"
+        )
+        assert await vector.delete(collection=collection, point_id=points[0]["id"])
+        assert await owner.recall_context_async(query, session_id="quality-recall") == ""
+        await owner._queue_prefetch_async(query, session="quality-recall", gen=owner._prefetch_generation, seq=1)
+        assert "prefetch" not in owner._context_cache
+
+    try:
+        _run_async(exercise())
+    finally:
+        owner.shutdown()

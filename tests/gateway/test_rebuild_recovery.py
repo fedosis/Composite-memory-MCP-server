@@ -125,12 +125,23 @@ def test_s20a_owned_reader_no_legacy_observer():
     forbidden = {"to_thread", "_staged_ids", "_observe_vector_artifact", "rebuild_projections", "to_arrow"}
     references = owned_references(owned)
     assert not (references & forbidden), "S20A_OWNED_NO_LEGACY_OBSERVER"
-    for name, start, end in (("_observe_vector_artifact", 496, 561), ("_staged_ids", 840, 866)):
+    historical = (
+        ("_observe_vector_artifact", 496, 561, "396b339b677c56943d745071e73da1dd0af6fadece25a45daf18409f753d10d4"),
+        ("_staged_ids", 840, 866, "d87215624741e263f543fbb7338d92f4a0660c9cafe6c4163403edf1025775b9"),
+    )
+    for name, start, end, digest in historical:
         old_node, new_node = old_nodes[name], new_nodes[name]
         assert (old_node.lineno, old_node.end_lineno) == (start, end), "S20A_FROZEN: observer span"
-        expected = base.splitlines(keepends=True)[start - 1:end]
-        actual = source.splitlines(keepends=True)[new_node.lineno - 1:new_node.end_lineno]
-        assert actual == expected, "S20A_FROZEN: observer byte identity"
+        expected = b"".join(base.splitlines(keepends=True)[start - 1:end])
+        assert hashlib.sha256(expected).hexdigest() == digest, "S20A_FROZEN: historical observer bytes"
+        actual = b"".join(source.splitlines(keepends=True)[new_node.lineno - 1:new_node.end_lineno])
+        if name == "_staged_ids":
+            # Approved frozen B2 successor; the original span remains pinned above.
+            assert hashlib.sha256(actual).hexdigest() == (
+                "d636b02c825a7977bf7e4db3603122a590afd1f53c69f448c4c90d44ef2edad3"
+            ), "S20A_FROZEN: B2 staged observer bytes"
+        else:
+            assert actual == expected, "S20A_FROZEN: observer byte identity"
 
 
 @pytest.mark.asyncio

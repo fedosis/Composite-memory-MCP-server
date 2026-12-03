@@ -19,6 +19,42 @@
 
 ---
 
+## Current v0.12 Native Owner Metrics
+
+Native Hermes tool attempts are measured on the owner loop at
+`HermesProvider.execute_tool_async`, after handler lookup and before runtime
+admission. Unknown tool names rejected before dispatch are not observations.
+The existing MCP counters and latency histograms remain MCP-only; the native
+series use separate names and never add request, error-text, session, profile,
+or other dynamic values as labels.
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `native_tool_calls_total` | `transport`, `operation`, `status` | One admitted native owner tool attempt on finalization. `transport` is `native_owner`; `operation` is one of the native tool names or `other`; `status` is `success` or `error`. |
+| `native_tool_error_total` | `transport`, `operation` | One error outcome, including structured top-level JSON tool errors and owner cancellation. |
+| `native_tool_latency_ms` | `transport`, `operation`, `status` | Owner-call duration in milliseconds; buckets are 1, 5, 10, 25, 50, 100, 250, 500, and 1000 ms. |
+| `native_writer_live_pending` | `transport` | Live pending queue count from the writer's pending snapshot. |
+| `native_writer_terminal_failed` | `transport` | Terminal failed queue count from that snapshot. |
+| `native_writer_retry_waiting` | `transport` | Retry-waiting queue count from that snapshot. |
+| `native_writer_in_flight` | `transport` | In-flight batch count from that snapshot. |
+
+The seven native metric families are registered lazily when the first native
+owner context is entered, so MCP-only collection does not add native HELP/TYPE
+families. Writer gauges are refreshed only immediately before a native
+`metrics` scrape, from one `pending_snapshot()` call (or set to zero if the
+writer is absent); they are snapshots, not per-tool updates or queue scans.
+Because the scrape's own call is finalized after its response is generated,
+that call appears in tool counters on the next scrape. These gauges do not
+replace or retag the existing outbox SQL gauges.
+
+Only a top-level JSON object's non-null `error` member is classified as a
+structured native tool error. Nested or textual mentions of `error` do not
+change the outcome. Service-side waiter timeouts are not owner completions and
+are not counted as a second tool attempt; a late owner completion is observed
+once when it actually finishes.
+
+---
+
 ## 1. Adequacy Metrics (does it work correctly?)
 
 ### 1.1 `remember()` → `search()` — Precision & Recall at Volume

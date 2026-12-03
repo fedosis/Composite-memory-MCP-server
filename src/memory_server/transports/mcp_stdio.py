@@ -24,7 +24,6 @@ from mcp.server.fastmcp import FastMCP
 from storage.outbox_worker import OutboxWorker
 
 from memory_server.api.add_relation import add_relation as add_relation_fn
-from memory_server.api.get_context import get_context as get_context_fn
 from memory_server.api.invalidate import invalidate as invalidate_fn
 from memory_server.api.learn import learn as learn_fn
 from memory_server.api.remember import remember as remember_fn
@@ -38,6 +37,7 @@ from memory_server.application.application import MemoryApplication
 from memory_server.application.contracts import (
     AuditCommand,
     BeliefPolicy,
+    ContextCommand,
     GraphPolicy,
     GraphSearchCommand,
     MemoryPolicy,
@@ -137,16 +137,18 @@ class MCPComposition:
     @classmethod
     def create(cls) -> "MCPComposition":
         settings = get_settings()
-        layout = resolve_storage_layout(StorageResolutionInputs(
-            mode="standalone",
-            data_root=os.environ.get("MEMORY_SERVER_DATA_ROOT") or None,
-            sqlite_url=settings.db_url,
-            vector_backend=settings.vector_backend,
-            lancedb_path=settings.lancedb_path,
-            graph_snapshot_path=settings.graph_snapshot_path,
-            qdrant_location=settings.qdrant_location,
-            vector_collection=settings.vector_collection,
-        ))
+        layout = resolve_storage_layout(
+            StorageResolutionInputs(
+                mode="standalone",
+                data_root=os.environ.get("MEMORY_SERVER_DATA_ROOT") or None,
+                sqlite_url=settings.db_url,
+                vector_backend=settings.vector_backend,
+                lancedb_path=settings.lancedb_path,
+                graph_snapshot_path=settings.graph_snapshot_path,
+                qdrant_location=settings.qdrant_location,
+                vector_collection=settings.vector_collection,
+            )
+        )
         hooks = _MCPRuntimeHooks()
         factory = RuntimeFactory.create(
             layout,
@@ -177,15 +179,19 @@ class MCPComposition:
             )
         self.routers["graph_router"] = graph_router
 
-        confidence = ConfidenceEngine(settings={
-            "confidence_source_reliability": self.factory.config.evaluation["confidence"]["source_reliability"],
-            "confidence_ttl_days": self.factory.config.evaluation["confidence"]["ttl_days"],
-            "confidence_lifecycle_multipliers": self.factory.config.evaluation["confidence"]["lifecycle_multipliers"],
-            "confidence_corroboration_boost": self.factory.config.evaluation["confidence"]["corroboration_boost"],
-            "confidence_boost_threshold": self.factory.config.evaluation["confidence"]["boost_threshold"],
-            "confidence_conflict_penalty": self.factory.config.evaluation["confidence"]["conflict_penalty"],
-            "confidence_penalty_threshold": self.factory.config.evaluation["confidence"]["penalty_threshold"],
-        })
+        confidence = ConfidenceEngine(
+            settings={
+                "confidence_source_reliability": self.factory.config.evaluation["confidence"]["source_reliability"],
+                "confidence_ttl_days": self.factory.config.evaluation["confidence"]["ttl_days"],
+                "confidence_lifecycle_multipliers": self.factory.config.evaluation["confidence"][
+                    "lifecycle_multipliers"
+                ],
+                "confidence_corroboration_boost": self.factory.config.evaluation["confidence"]["corroboration_boost"],
+                "confidence_boost_threshold": self.factory.config.evaluation["confidence"]["boost_threshold"],
+                "confidence_conflict_penalty": self.factory.config.evaluation["confidence"]["conflict_penalty"],
+                "confidence_penalty_threshold": self.factory.config.evaluation["confidence"]["penalty_threshold"],
+            }
+        )
         validator = Validator(confidence_engine=confidence)
         decay_values = self.factory.config.evaluation["decay"]
         decay = DecayEngine(
@@ -223,6 +229,7 @@ class MCPComposition:
             get_embedding_router=self.get_embedding_router,
             get_hybrid_router=self.get_hybrid_router,
             get_graph_router=_get_graph_router,
+            context_native=self.runtime.submit_native,
             belief_provider=sqlite,
             belief_policy=BeliefPolicy.capture(self.settings),
             get_graph=self.get_graph,
@@ -288,6 +295,7 @@ class MCPComposition:
                 vector_provider=self._dependency("vector"),
                 embedder=self._dependency("embedder"),
                 graph=self._dependency("graph"),
+                fts_provider=self._dependency("sqlite"),
             )
             self.routers["hybrid_router"] = router
         return router
@@ -351,15 +359,18 @@ def _projection_error(exc: BaseException) -> str | None:
     message = str(exc)
     if not message.startswith("E_PROJECTION_UNAVAILABLE"):
         return None
-    return json.dumps({
-        "error": "E_PROJECTION_UNAVAILABLE",
-        "message": message,
-        "hint": PROJECTION_MIGRATION_HINT,
-    })
+    return json.dumps(
+        {
+            "error": "E_PROJECTION_UNAVAILABLE",
+            "message": message,
+            "hint": PROJECTION_MIGRATION_HINT,
+        }
+    )
 
 
 def _stable_projection_errors(function):
     """Map only projection-unavailable failures at public tool boundaries."""
+
     @functools.wraps(function)
     async def wrapped(*args, **kwargs):
         try:
@@ -369,6 +380,7 @@ def _stable_projection_errors(function):
             if result is not None:
                 return result
             raise
+
     return wrapped
 
 
@@ -380,6 +392,7 @@ def _runtime_or_raise() -> MCPComposition:
 
 def _runtime_admitted(function):
     """Admit each operation through CMMSRuntime and release it in ``finally``."""
+
     @functools.wraps(function)
     async def wrapped(*args, **kwargs):
         runtime = _runtime_or_raise().runtime
@@ -389,6 +402,7 @@ def _runtime_admitted(function):
             return await result if inspect.isawaitable(result) else result
         finally:
             runtime.release_admitted(token)
+
     return wrapped
 
 
@@ -404,16 +418,18 @@ def _get_storage_settings():
 
 
 def _resolve_layout_from_settings(settings: Any) -> StorageLayout:
-    return resolve_storage_layout(StorageResolutionInputs(
-        mode="standalone",
-        data_root=os.environ.get("MEMORY_SERVER_DATA_ROOT") or None,
-        sqlite_url=settings.db_url,
-        vector_backend=settings.vector_backend,
-        lancedb_path=settings.lancedb_path,
-        graph_snapshot_path=settings.graph_snapshot_path,
-        qdrant_location=settings.qdrant_location,
-        vector_collection=settings.vector_collection,
-    ))
+    return resolve_storage_layout(
+        StorageResolutionInputs(
+            mode="standalone",
+            data_root=os.environ.get("MEMORY_SERVER_DATA_ROOT") or None,
+            sqlite_url=settings.db_url,
+            vector_backend=settings.vector_backend,
+            lancedb_path=settings.lancedb_path,
+            graph_snapshot_path=settings.graph_snapshot_path,
+            qdrant_location=settings.qdrant_location,
+            vector_collection=settings.vector_collection,
+        )
+    )
 
 
 def _get_storage_layout() -> StorageLayout:
@@ -593,12 +609,11 @@ async def get_context_tool(
     """
     collector = get_collector()
     with collector.tool_call("get_context") as _ctx:
-        provider = await _get_provider()
-        result = await get_context_fn(
-            provider,
-            task=task,
-            subject=subject if subject else None,
-            max_results=max_results,
+        app = _runtime_or_raise().app
+        if app is None:
+            raise RuntimeNotReadyError()
+        result = await app.retrieval.get_context(
+            ContextCommand(task=task, subject=subject or None, max_results=max_results),
         )
         return json.dumps(result)
 
@@ -700,10 +715,9 @@ def _serialize_route_result(result: dict) -> str:
     Python's JSON encoder cannot serialize dataclasses, so we convert
     ``all_results`` to plain dicts before calling ``json.dumps``.
     """
-    if isinstance(result, dict) and "all_results" in result:
-        result = dict(result)  # shallow copy — don't mutate caller's dict
-        result["all_results"] = [r.__dict__ for r in result["all_results"]]
-    return json.dumps(result)
+    from memory_server.router.hybrid_router import serialize_route_result
+
+    return serialize_route_result(result)
 
 
 @mcp.tool(name="semantic_search")
@@ -823,7 +837,7 @@ async def invalidate_tool(
     collector = get_collector()
     with collector.tool_call("invalidate") as _ctx:
         provider = await _get_provider()
-        router = await _get_graph_router()
+        graph = await _runtime_or_raise().get_optional_graph()
         result = await invalidate_fn(
             provider,
             memory_id=memory_id,
@@ -833,7 +847,7 @@ async def invalidate_tool(
             reason=reason,
             triggered_by="system",
             expected_version=expected_version or None,
-            graph=router.graph,
+            graph=graph,
         )
         return json.dumps(result)
 
@@ -868,6 +882,12 @@ async def route_tool(
         retired = set() if include_inactive else await load_retired(await _get_provider())
         result = rebuild_semantic_payload(result, retired, include_inactive)
         result = rebuild_route_payload(result, retired, include_inactive)
+        if isinstance(result, dict) and result.get("error") in {
+            "E_VALIDATION",
+            "E_FRAME",
+            "E_GRAPH_BACKEND",
+        }:
+            _ctx["status"] = "error"
         return _serialize_route_result(result)
 
 
@@ -994,6 +1014,7 @@ async def set_belief_tool(
 
         # Create the belief with evidence
         from memory_server.models.receipt import MemoryReceipt
+
         receipt = MemoryReceipt(
             id=belief.id,
             memory_type="belief",
@@ -1175,10 +1196,7 @@ async def resolve_conflict_tool(
                         memory_id=belief_a_id,
                         memory_type="belief",
                         to_state="contradicted",
-                        reason=(
-                            "Auto-resolved — needs manual review "
-                            "(confidences too close or both low)"
-                        ),
+                        reason=("Auto-resolved — needs manual review (confidences too close or both low)"),
                         triggered_by="system",
                         expected_version=belief_a.version,
                     ),
@@ -1186,10 +1204,7 @@ async def resolve_conflict_tool(
                         memory_id=belief_b_id,
                         memory_type="belief",
                         to_state="contradicted",
-                        reason=(
-                            "Auto-resolved — needs manual review "
-                            "(confidences too close or both low)"
-                        ),
+                        reason=("Auto-resolved — needs manual review (confidences too close or both low)"),
                         triggered_by="system",
                         expected_version=belief_b.version,
                     ),
@@ -1392,10 +1407,7 @@ async def resolve_conflict_tool(
                 ),
             ]
         else:
-            raise ValueError(
-                f"Unknown resolution: {resolution}. "
-                "Must be one of: keep_a, keep_b, merge, discard_both"
-            )
+            raise ValueError(f"Unknown resolution: {resolution}. Must be one of: keep_a, keep_b, merge, discard_both")
 
         if resolution == "merge" and merged is not None:
             events = merge_events or []
@@ -1463,13 +1475,19 @@ async def reflect_tool(
         provider = await _get_provider()
 
         valid_modes = {
-            "overview", "contradictions", "decay", "topics",
-            "evidence_audit", "confidence",
+            "overview",
+            "contradictions",
+            "decay",
+            "topics",
+            "evidence_audit",
+            "confidence",
         }
         if mode not in valid_modes:
-            return json.dumps({
-                "error": f"Invalid mode '{mode}'. Must be one of: {', '.join(sorted(valid_modes))}",
-            })
+            return json.dumps(
+                {
+                    "error": f"Invalid mode '{mode}'. Must be one of: {', '.join(sorted(valid_modes))}",
+                }
+            )
 
         engine = ReflectEngine(provider)
         topic_param = topic if topic else None

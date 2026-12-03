@@ -35,6 +35,7 @@ from memory_server.application.retrieval_service import RetrievalService
 
 if TYPE_CHECKING:
     from memory_server.application.memory_read_service import ReadResources
+    from memory_server.router.embedding_router import NativeSubmitter
 
 
 class MemoryApplication:
@@ -64,12 +65,14 @@ class MemoryApplication:
         audit_sqlite: Any | None = None,
         audit_vector_provider: Any | None = None,
         audit_state: Mapping[str, Any] | None = None,
+        context_native: NativeSubmitter | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._read_provider = retrieval_provider
         # Captured once here; MemoryService never re-reads it.
         self._policy = policy if policy is not None else MemoryPolicy.capture()
         self.memory = MemoryService(session_factory, policy=self._policy)
+        self._graph = GraphService(get_graph_router, policy=graph_policy) if get_graph_router is not None else None
         self._retrieval = None
         if retrieval_provider is not None or get_embedding_router is not None or get_hybrid_router is not None:
             self._retrieval = RetrievalService(
@@ -77,12 +80,9 @@ class MemoryApplication:
                 policy=retrieval_policy,
                 get_embedding_router=get_embedding_router,
                 get_hybrid_router=get_hybrid_router,
+                context_native=context_native,
+                context_graph=self._graph,
             )
-        self._graph = (
-            GraphService(get_graph_router, policy=graph_policy)
-            if get_graph_router is not None
-            else None
-        )
         self._beliefs = (
             BeliefService(belief_provider, policy=belief_policy, get_graph=get_graph)
             if belief_provider is not None
@@ -142,6 +142,7 @@ class MemoryApplication:
         audit_validator: Any | None = None,
         audit_confidence_engine: Any | None = None,
         audit_state: Mapping[str, Any] | None = None,
+        context_native: NativeSubmitter | None = None,
     ) -> MemoryApplication:
         """Build from any object exposing ``_session_factory`` (duck-typed)."""
         return cls(
@@ -164,6 +165,7 @@ class MemoryApplication:
             audit_confidence_engine=audit_confidence_engine,
             audit_sqlite=provider,
             audit_state=audit_state,
+            context_native=context_native,
         )
 
     def read_resources(self) -> ReadResources:

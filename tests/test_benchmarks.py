@@ -10,21 +10,26 @@ import asyncio
 import json
 import statistics
 import time
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from storage.outbox import OutboxRepository
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import TextContent
+from sqlalchemy import select
+from storage.outbox import OutboxEntryORM
 
-from memory_server import server as server_module
 from memory_server.api.learn import learn as learn_fn
+from memory_server.application.errors import InvalidCommandError
 from memory_server.evaluation.validator import Validator
 from memory_server.models import LifecycleState
+from memory_server.providers.embedding_provider import MockEmbeddingProvider
 from memory_server.providers.sqlite_provider import SQLiteProvider
 from memory_server.server import (
     _get_graph_router,
-    _get_outbox_worker,
     _get_provider,
-    _get_router,
     mcp,
 )
 
@@ -47,67 +52,25 @@ async def _call_tool(name: str, args: dict) -> dict:
     return json.loads(content_list[0].text)
 
 
-async def _reset_isolated_server(tmp_path, monkeypatch) -> None:
-    """Reset shared server singletons and point tests at a fresh backend."""
-    monkeypatch.setenv("MEMORY_SERVER_DB_URL", f"sqlite+aiosqlite:///{tmp_path / 'memory.db'}")
-    monkeypatch.setenv("MEMORY_VECTOR_BACKEND", "qdrant")
-
-    for attr in (
-        "_outbox_task",
-        "_outbox_worker",
-        "_router",
-        "_graph_router",
-        "_graph",
-        "_qdrant",
-        "_lancedb",
-        "_embedder",
-        "_provider",
-        "_hybrid_router",
-    ):
-        value = getattr(server_module, attr)
-        if attr == "_outbox_task" and value is not None and not value.done():
-            value.cancel()
-            try:
-                await value
-            except asyncio.CancelledError:
-                pass
-            continue
-        if hasattr(value, "close"):
-            try:
-                await value.close()
-            except Exception:
-                pass
-        setattr(server_module, attr, None)
-
-
-async def _drain_outbox(timeout_s: float = 30.0) -> dict:
-    """Process outbox entries until no pending rows remain."""
-    worker = await _get_outbox_worker()
-    deadline = time.monotonic() + timeout_s
-    total_processed = 0
-    total_failed = 0
-
-    while True:
-        summary = await worker.process_all_pending()
-        total_processed += summary.get("processed", 0)
-        total_failed += summary.get("failed", 0)
-
-        async with worker._session_factory() as session:
-            repo = OutboxRepository(session)
-            pending = await repo.get_pending_count()
-
-        if pending == 0:
-            return {
-                "processed": total_processed,
-                "failed": total_failed,
-                "pending": pending,
-            }
-
-        if time.monotonic() >= deadline:
-            raise AssertionError(
-                f"Timed out waiting for outbox drain: {pending} pending entries "
-                f"after processing {total_processed}"
-            )
+async def _wait_for_indexed_fact(provider, fact_id, timeout_s: float = 30.0) -> dict:
+    """Wait for the committed outbox row for this fact to complete indexing."""
+    async with asyncio.timeout(timeout_s):
+        while True:
+            async with provider._session_factory() as session:
+                result = await session.execute(
+                    select(OutboxEntryORM.status).where(
+                        OutboxEntryORM.record_type == "fact",
+                        OutboxEntryORM.record_id == fact_id,
+                        OutboxEntryORM.operation == "index_fact",
+                    )
+                )
+                statuses = list(result.scalars().all())
+            assert len(statuses) == 1, f"Expected one index_fact outbox row for {fact_id}, got {statuses}"
+            status = statuses[0]
+            if status == "completed":
+                return {"processed": len(statuses)}
+            assert status in {"pending", "processing"}, f"Unexpected outbox status for {fact_id}: {status}"
+            await asyncio.sleep(0.05)
 
 
 # =============================================================================
@@ -124,6 +87,33 @@ async def provider():
     await p.close()
 
 
+@pytest.fixture
+async def benchmark_runtime(seam02_composition):
+    """Run benchmarks through the real, isolated MCP lifespan and owners."""
+
+    def build_embedder(runtime):
+        return MockEmbeddingProvider(vector_size=runtime.config.vector_size)
+
+    async with seam02_composition(overrides={"embedder": build_embedder}) as composition:
+        runtime = composition.runtime
+        dependencies = runtime.dependencies
+        assert runtime is composition.factory.runtime
+        assert runtime.state == "READY"
+        assert runtime.lock is not None
+        assert composition.app is not None
+        assert isinstance(dependencies.sqlite, SQLiteProvider)
+        assert await _get_provider() is dependencies.sqlite
+        assert dependencies.graph is not None
+        assert dependencies.graph is (await _get_graph_router()).graph
+        assert "sqlite" in dependencies.owns_close and "graph" in dependencies.owns_close
+        assert composition.app._session_factory is dependencies.sqlite._session_factory
+        assert composition.worker_task is not None and not composition.worker_task.done()
+        yield composition
+    assert runtime.state == "CLOSED"
+    assert runtime.lock is None
+    assert composition.worker_task.done()
+
+
 # =============================================================================
 # ADEQUACY METRICS (P0 — CI Gate)
 # =============================================================================
@@ -136,7 +126,7 @@ class TestAdequacy:
     # Metric 1.1: remember() -> search() — Precision & Recall
     # ------------------------------------------------------------------
 
-    async def test_benchmark_remember_search_roundtrip(self):
+    async def test_benchmark_remember_search_roundtrip(self, benchmark_runtime):
         """Store 10 facts via remember(), verify search() finds ALL (precision=1.0, recall=1.0)."""
         stored = []
         n = 10
@@ -206,9 +196,8 @@ class TestAdequacy:
     # Metric 1.7: Auto-Indexing
     # ------------------------------------------------------------------
 
-    async def test_benchmark_auto_indexing(self, tmp_path, monkeypatch):
+    async def test_benchmark_auto_indexing(self, benchmark_runtime):
         """remember() -> verify fact visible in both semantic_search and graph_search."""
-        await _reset_isolated_server(tmp_path, monkeypatch)
         subj = "auto-index-target"
         pred = "has_feature"
         obj = "verified-indexing"
@@ -223,14 +212,8 @@ class TestAdequacy:
                 "source": "bench",
             },
         )
-        _ = result["fact"]["id"]  # noqa: F841
-
-        # Process outbox synchronously — in-process call_tool does NOT trigger
-        # the FastMCP lifespan handler, so the background outbox worker never
-        # starts. Initialize the vector/embedding infrastructure (needed by
-        # the outbox worker) and drain pending entries before searching.
-        await _get_router()  # initialize _qdrant/_lancedb + _embedder
-        summary = await _drain_outbox()
+        fact_id = result["fact"]["id"]
+        summary = await _wait_for_indexed_fact(benchmark_runtime.runtime.dependencies.sqlite, fact_id)
         assert summary["processed"] >= 1, f"Expected >=1 outbox entry processed, got {summary}"
 
         # Check semantic_search (Qdrant)
@@ -303,14 +286,13 @@ class TestAdequacy:
     # Metric 1.5: route() Fallthrough
     # ------------------------------------------------------------------
 
-    async def test_benchmark_route_fallthrough(self, tmp_path, monkeypatch):
+    async def test_benchmark_route_fallthrough(self, benchmark_runtime):
         """Rule query -> RulesEngine stage, unknown query -> LLM fallback.
 
         Per ADR-005: rules -> semantic -> graph -> LLM fallback.
         """
-        await _reset_isolated_server(tmp_path, monkeypatch)
         # Pre-populate: store a fact so semantic/graph stages have data
-        await _call_tool(
+        result = await _call_tool(
             "remember",
             {
                 "subject": "database-server",
@@ -321,11 +303,7 @@ class TestAdequacy:
             },
         )
 
-        # Process outbox synchronously — graph sync now happens in the
-        # outbox worker, not inline in remember(). Drain pending entries
-        # before checking graph entities.
-        await _get_router()  # initialize vector + embedder infrastructure
-        summary = await _drain_outbox()
+        summary = await _wait_for_indexed_fact(benchmark_runtime.runtime.dependencies.sqlite, result["fact"]["id"])
         assert summary["processed"] >= 1, f"Expected >=1 outbox entry processed, got {summary}"
 
         # (a) Query with known keyword from default rules -> stage 1
@@ -340,8 +318,6 @@ class TestAdequacy:
         # vectors, so the HybridRouter's semantic stage (2) always fires before
         # graph stage (3) can be reached. Verify graph routing works by calling
         # the GraphRouter directly.
-        from memory_server.server import _get_graph_router
-
         graph_router = await _get_graph_router()
         graph_result = graph_router.query("database-server")
         assert len(graph_result.get("entities", [])) >= 1, (
@@ -373,7 +349,7 @@ class TestAdequacy:
 class TestPerformance:
     """P1 metrics — run daily to detect regressions."""
 
-    async def test_benchmark_remember_latency(self):
+    async def test_benchmark_remember_latency(self, benchmark_runtime):
         """remember() latency: p50/p95 over 50 sequential stores.
 
         Expected baseline (mock embedding): p50 < 50ms, p95 < 100ms.
@@ -417,7 +393,7 @@ class TestPerformance:
         assert p50 < 2000, f"remember() p50 latency too high: {p50:.1f}ms (threshold: 2000ms)"
         assert p95 < 5000, f"remember() p95 latency too high: {p95:.1f}ms (threshold: 5000ms)"
 
-    async def test_benchmark_search_latency(self):
+    async def test_benchmark_search_latency(self, benchmark_runtime):
         """search() latency: p50 over 50 queries.
 
         Expected: p50 < 100ms for exact matches at low volume.
@@ -452,11 +428,39 @@ class TestPerformance:
         assert p50 < 500, f"search() p50 too high: {p50:.1f}ms (threshold: 500ms)"
         assert p95 < 2000, f"search() p95 too high: {p95:.1f}ms (threshold: 2000ms)"
 
-    async def test_benchmark_cold_start_time(self):
+    async def test_benchmark_cold_start_time(self, tmp_path):
         """Measure cold-start time to first ping response."""
+        from tests.synthetic_storage_env import assert_not_live
+        from tests.test_mcp_runtime_shutdown import _env, _python
+
+        root = tmp_path / "cold"
+        assert_not_live(root)
+        stdio_dir = root / "stdio"
+        stdio_dir.mkdir(parents=True)
+        child_env = _env(root)
+        hf_home = root / "home" / "hf"
+        xdg_cache = root / "home" / "cache"
+        hf_home.mkdir(parents=True, exist_ok=True)
+        xdg_cache.mkdir(parents=True, exist_ok=True)
+        child_env["HF_HOME"] = str(hf_home)
+        child_env["XDG_CACHE_HOME"] = str(xdg_cache)
+        assert not (root / "data" / "memory.db").exists()
+        assert not (stdio_dir / ".env").exists()
+        params = StdioServerParameters(
+            command=_python(),
+            args=["-m", "memory_server.cli", "serve"],
+            cwd=str(stdio_dir),
+            env=child_env,
+        )
         t0 = time.perf_counter()
-        result = await _call_tool("ping", {})
-        elapsed_ms = (time.perf_counter() - t0) * 1000
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=30)) as session:
+                await session.initialize()
+                response = await session.call_tool("ping", arguments={})
+                assert response.isError is False
+                assert response.content and isinstance(response.content[0], TextContent)
+                result = json.loads(response.content[0].text)
+                elapsed_ms = (time.perf_counter() - t0) * 1000
 
         assert result.get("status") == "ok", f"ping failed: {result}"
         print(f"\n  [cold start] first ping response: {elapsed_ms:.1f}ms")
@@ -472,7 +476,7 @@ class TestPerformance:
 class TestStability:
     """P1 metrics — daily stability regression checks."""
 
-    async def test_benchmark_error_recovery(self):
+    async def test_benchmark_error_recovery(self, benchmark_runtime):
         """Call remember() with missing required fields, verify graceful error."""
         # After errors, server should still work (ping)
         errors_raised = 0
@@ -488,7 +492,10 @@ class TestStability:
             args[field_name] = ""  # Empty string = missing required field
             try:
                 await _call_tool("remember", args)
-            except Exception:
+            except ToolError as exc:
+                cause = exc.__cause__
+                assert isinstance(cause, InvalidCommandError)
+                assert str(cause) == f"'{field_name}' is required and cannot be empty"
                 errors_raised += 1
 
         # All three should raise errors
@@ -498,9 +505,9 @@ class TestStability:
         result = await _call_tool("ping", {})
         assert result.get("status") == "ok", "Server not responsive after error recovery"
 
-    async def test_benchmark_data_integrity(self):
+    async def test_benchmark_data_integrity(self, benchmark_runtime):
         """10 remember+delete rounds, verify no orphaned graph nodes."""
-        provider = await _get_provider()
+        provider = benchmark_runtime.runtime.dependencies.sqlite
         graph_router = await _get_graph_router()
         graph = graph_router.graph
 
@@ -554,7 +561,7 @@ class TestStability:
             f"got {len(new_orphans)}: {[n.name for n in new_orphans]}"
         )
 
-    async def test_benchmark_long_session(self):
+    async def test_benchmark_long_session(self, benchmark_runtime):
         """20 rapid tool calls through rotating types, verify no crashes."""
         tool_cycle = [
             ("ping", {}),

@@ -247,9 +247,9 @@ async def test_invalidate_native_mcp_parity_and_defaults(database, monkeypatch, 
     monkeypatch.setattr(plugin, "_require_provider", lambda: database)
     monkeypatch.setattr(native, "_get_graph", AsyncMock(return_value=None))
     monkeypatch.setattr(mcp, "_get_provider", AsyncMock(return_value=database))
-    monkeypatch.setattr(mcp, "_get_graph_router", AsyncMock(return_value=SimpleNamespace(graph=None)))
     runtime = SimpleNamespace(admit=lambda: "token", release_admitted=lambda token: None)
-    monkeypatch.setattr(mcp, "_runtime_or_raise", lambda: SimpleNamespace(runtime=runtime))
+    composition = SimpleNamespace(runtime=runtime, get_optional_graph=AsyncMock(return_value=None))
+    monkeypatch.setattr(mcp, "_runtime_or_raise", lambda: composition)
     a = json.loads(await plugin._get_tool_handler("invalidate")(memory_id="native", reason="why"))
     b = json.loads(await mcp.invalidate_tool("mcp", "fact", "why"))
     assert set(a) == set(b) == {"memory", "event", "propagated", "superseded_by"}

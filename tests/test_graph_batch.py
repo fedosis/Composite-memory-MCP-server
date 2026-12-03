@@ -9,6 +9,7 @@ Covers:
 - S7: get_edge(..., relation=...) filter.
 """
 
+import logging
 import types
 
 import pytest  # noqa: F401  (kept for symmetry with sibling test modules)
@@ -183,13 +184,23 @@ class TestSyncFactsBatchValidation:
         assert graph.write_count == 0
 
     def test_rejected_entry_is_logged(self, tmp_path, caplog):
-        """The rejected entry appears in the warning log."""
+        """Warn on rejection without logging the rejected triple."""
         graph, router = self._graph_and_router(tmp_path)
-        rejected = {"subject": "   ", "predicate": "is", "object": "o"}
+        before = graph.to_dict()
+        rejected = {
+            "subject": "   ",
+            "predicate": "private-predicate-sentinel",
+            "object": "private-object-sentinel",
+        }
         with pytest.raises(ValueError):
             router.sync_facts_batch([rejected])
-        assert "rejected invalid triple" in caplog.text
-        assert "{'subject': '   '" in caplog.text
+        assert graph.to_dict() == before
+        assert graph.write_count == 0
+        assert (
+            "memory_server.router.graph_router", logging.WARNING, "sync_facts_batch rejected invalid triple"
+        ) in caplog.record_tuples
+        assert rejected["predicate"] not in caplog.text
+        assert rejected["object"] not in caplog.text
 
     def test_extra_keys_ignored(self):
         """Extra keys are allowed and ignored — batch succeeds, edges created."""

@@ -6,62 +6,99 @@ graph_search and the hybrid route() tool.
 """
 
 import json
+from contextlib import asynccontextmanager
 
 import pytest
+import pytest_asyncio
 
-# Import server globals so we can inject the test graph
-from memory_server import server as server_module
 from memory_server.api.learn import learn as learn_fn
 from memory_server.api.remember import remember as remember_fn
 from memory_server.providers.embedding_provider import MockEmbeddingProvider
 from memory_server.providers.graph_provider import SimpleGraph
 from memory_server.providers.qdrant_provider import QdrantProvider
 from memory_server.providers.sqlite_provider import SQLiteProvider
-from memory_server.router.graph_router import GraphRouter
 from memory_server.router.hybrid_router import HybridRouter
+from memory_server.transports import mcp_stdio
+
+
+@asynccontextmanager
+async def _local_hybrid_router(graph):
+    qdrant = QdrantProvider(location=":memory:", prefer_grpc=False)
+    try:
+        router = HybridRouter(
+            vector_provider=qdrant,
+            embedder=MockEmbeddingProvider(vector_size=384),
+            graph=graph,
+        )
+        assert router.fts_provider is None
+        assert router._graph_router.graph is graph
+        yield router
+    finally:
+        await qdrant.close()
 
 
 @pytest.mark.asyncio
 class TestGraphIntegration:
     """End-to-end tests: learn/remember → graph → search/route/pathfinding."""
 
-    @pytest.fixture
+    @pytest_asyncio.fixture(loop_scope="function")
     async def provider(self):
-        """Fresh in-memory SQLite provider."""
+        """Fresh in-memory SQLite provider for the explicit API calls."""
         p = SQLiteProvider(url="sqlite+aiosqlite:///:memory:")
-        await p.initialize()
-        yield p
-        await p.close()
+        try:
+            await p.initialize()
+            yield p
+        finally:
+            await p.close()
 
     @pytest.fixture
-    def graph(self):
-        """Fresh in-memory graph — also inject into server globals so
-        graph_search_fn and route_tool use the same instance."""
-        g = SimpleGraph()
-        # Inject into global singleton so server tool functions use it
-        server_module._graph = g
-        server_module._graph_router = GraphRouter(graph=g)
-        server_module._hybrid_router = None
-        return g
+    def graph(self, provider):
+        """Local graph for the standalone route control, without an MCP owner."""
+        assert mcp_stdio._active_composition is None
+        yield SimpleGraph()
+        assert mcp_stdio._active_composition is None
 
-    @pytest.fixture
-    def hybrid_router(self, graph):
-        """HybridRouter with MockEmbeddingProvider and the shared graph."""
-        qdrant = QdrantProvider(location=":memory:", prefer_grpc=False)
-        embedder = MockEmbeddingProvider(vector_size=384)
-        return HybridRouter(
-            vector_provider=qdrant,
-            embedder=embedder,
-            graph=graph,
-        )
+    @pytest_asyncio.fixture(loop_scope="function")
+    async def hybrid_router(self, graph):
+        async with _local_hybrid_router(graph) as router:
+            yield router
+
+    @pytest_asyncio.fixture(loop_scope="function")
+    async def owned_graph(self, provider, seam02_composition):
+        assert mcp_stdio._active_composition is None
+        async with seam02_composition() as composition:
+            runtime = composition.runtime
+            dependencies = runtime.dependencies
+            graph = dependencies.graph
+            worker_task = composition.worker_task
+            assert mcp_stdio._active_composition is composition
+            assert runtime is composition.factory.runtime
+            assert runtime.state == "READY"
+            assert runtime.lock is not None
+            assert composition.app is not None
+            assert isinstance(dependencies.sqlite, SQLiteProvider)
+            assert dependencies.sqlite is not provider
+            assert dependencies.sqlite.engine is not provider.engine
+            assert "sqlite" in dependencies.owns_close and "graph" in dependencies.owns_close
+            assert graph is not None
+            assert (await mcp_stdio._get_graph_router()).graph is graph
+            assert worker_task is not None and not worker_task.done()
+            yield graph
+        assert runtime.state == "CLOSED"
+        assert mcp_stdio._active_composition is None
+        assert runtime.lock is None
+        assert worker_task.done()
+
+    @pytest_asyncio.fixture(loop_scope="function")
+    async def owned_hybrid_router(self, owned_graph):
+        async with _local_hybrid_router(owned_graph) as router:
+            yield router
 
     # ----------------------------------------------------------------
     # Test 1: learn() → fact extracted → synced to graph → graph_search
     # ----------------------------------------------------------------
 
-    async def test_learn_syncs_facts_to_graph_and_graph_search_finds_them(
-        self, provider, graph, hybrid_router
-    ):
+    async def test_learn_syncs_facts_to_graph_and_graph_search_finds_them(self, provider, owned_hybrid_router):
         """learn() extracts facts, syncing to graph makes them visible to graph_search."""
         # Step 1: learn() extracts facts from text
         result = await learn_fn(
@@ -71,30 +108,25 @@ class TestGraphIntegration:
         )
 
         assert len(result["facts"]) >= 1
-        docker_facts = [
-            f for f in result["facts"]
-            if "Docker" in f["item"]["subject"]
-        ]
+        docker_facts = [f for f in result["facts"] if "Docker" in f["item"]["subject"]]
         assert len(docker_facts) >= 1
 
         # Step 2: Sync extracted facts to graph
         for f in result["facts"]:
             item = f["item"]
-            hybrid_router.sync_fact(
+            owned_hybrid_router.sync_fact(
                 subject=item["subject"],
                 predicate=item["predicate"],
                 object=item["object"],
             )
 
-        # Step 3: graph_search finds related entities (uses injected global graph)
+        # Step 3: graph_search finds related entities
         from memory_server.server import graph_search_fn
 
         search_result = json.loads(await graph_search_fn(query="Docker"))
         assert "nodes" in search_result
         node_names = {n["name"] for n in search_result["nodes"]}
-        assert "Docker" in node_names, (
-            f"Expected 'Docker' in graph nodes, got {node_names}"
-        )
+        assert "Docker" in node_names, f"Expected 'Docker' in graph nodes, got {node_names}"
         # Edges include the neighbor "container runtime"
         assert len(search_result["edges"]) >= 1
 
@@ -102,17 +134,12 @@ class TestGraphIntegration:
     # Test 2: learn() with Docker/Caddy → route() finds via graph
     # ----------------------------------------------------------------
 
-    async def test_learn_with_docker_caddy_and_route_finds_via_graph(
-        self, provider, graph, hybrid_router
-    ):
+    async def test_learn_with_docker_caddy_and_route_finds_via_graph(self, provider, graph, hybrid_router):
         """learn() Docker/Caddy text, sync to graph, then route() discovers entities."""
         # Step 1: learn() from text mentioning Docker and Caddy
         result = await learn_fn(
             provider=provider,
-            text=(
-                "Docker is a container runtime. "
-                "we decided to use Caddy for reverse proxy because simpler."
-            ),
+            text=("Docker is a container runtime. we decided to use Caddy for reverse proxy because simpler."),
             source="test-route",
         )
 
@@ -130,9 +157,7 @@ class TestGraphIntegration:
 
         # Sync decisions to graph — ensure Caddy entity node exists first
         # (sync_decision only links to existing nodes)
-        hybrid_router.sync_fact(
-            subject="Caddy", predicate="is", object="reverse proxy"
-        )
+        hybrid_router.sync_fact(subject="Caddy", predicate="is", object="reverse proxy")
 
         for d in result["decisions"]:
             item = d["item"]
@@ -165,9 +190,7 @@ class TestGraphIntegration:
     # Test 3: remember() → graph sync → pathfinding
     # ----------------------------------------------------------------
 
-    async def test_remember_fact_reflected_in_graph_and_pathfinding(
-        self, provider, graph, hybrid_router
-    ):
+    async def test_remember_fact_reflected_in_graph_and_pathfinding(self, provider, owned_hybrid_router):
         """remember() stores a fact; syncing to graph enables pathfinding."""
         # Step 1: remember() stores facts
         result_a = await remember_fn(
@@ -191,14 +214,10 @@ class TestGraphIntegration:
         assert result_b["receipt"].memory_type == "fact"
 
         # Step 2: Sync remembered facts to graph
-        hybrid_router.sync_fact(
-            subject="ServerAlpha", predicate="hosts", object="WebApp"
-        )
-        hybrid_router.sync_fact(
-            subject="WebApp", predicate="uses", object="PostgreSQL"
-        )
+        owned_hybrid_router.sync_fact(subject="ServerAlpha", predicate="hosts", object="WebApp")
+        owned_hybrid_router.sync_fact(subject="WebApp", predicate="uses", object="PostgreSQL")
 
-        # Step 3: Graph reflects the entities (uses injected global graph)
+        # Step 3: Graph reflects the entities
         from memory_server.server import graph_search_fn
 
         server_result = json.loads(await graph_search_fn(query="ServerAlpha"))
@@ -207,28 +226,20 @@ class TestGraphIntegration:
         assert "ServerAlpha" in server_names
 
         # Step 4: Pathfinding finds the path ServerAlpha → WebApp → PostgreSQL
-        path_result = json.loads(await graph_search_fn(
-            source_id="serveralpha", target_id="postgresql"
-        ))
+        path_result = json.loads(await graph_search_fn(source_id="serveralpha", target_id="postgresql"))
         assert "paths" in path_result
-        assert len(path_result["paths"]) >= 1, (
-            "Expected at least one path between ServerAlpha and PostgreSQL"
-        )
+        assert len(path_result["paths"]) >= 1, "Expected at least one path between ServerAlpha and PostgreSQL"
         first_path = path_result["paths"][0]
         path_names = [n["name"] for n in first_path]
         assert "ServerAlpha" in path_names
         assert "WebApp" in path_names
-        assert "PostgreSQL" in path_names, (
-            f"Expected path ServerAlpha → WebApp → PostgreSQL, got {path_names}"
-        )
+        assert "PostgreSQL" in path_names, f"Expected path ServerAlpha → WebApp → PostgreSQL, got {path_names}"
 
     # ----------------------------------------------------------------
     # Test 4: Full pipeline — learn, sync, route, graph_search round-trip
     # ----------------------------------------------------------------
 
-    async def test_full_pipeline_learn_sync_route_graph_search(
-        self, provider, graph, hybrid_router
-    ):
+    async def test_full_pipeline_learn_sync_route_graph_search(self, provider, owned_hybrid_router):
         """Complete round-trip: learn → sync → route → graph_search."""
         # Learn with technical infrastructure text
         result = await learn_fn(
@@ -242,20 +253,19 @@ class TestGraphIntegration:
         # Sync all facts
         for f in result["facts"]:
             item = f["item"]
-            hybrid_router.sync_fact(
+            owned_hybrid_router.sync_fact(
                 subject=item["subject"],
                 predicate=item["predicate"],
                 object=item["object"],
             )
 
         # route() discovers via graph
-        route_omv8 = await hybrid_router.route("Tell me about Docker")
+        route_omv8 = await owned_hybrid_router.route("Tell me about Docker")
         assert route_omv8.get("stage") == 3, (
-            f"Expected graph stage for Docker, got stage "
-            f"{route_omv8.get('stage')} — {route_omv8.get('route')}"
+            f"Expected graph stage for Docker, got stage {route_omv8.get('stage')} — {route_omv8.get('route')}"
         )
 
-        # graph_search finds entities (uses injected global graph)
+        # graph_search finds entities
         from memory_server.server import graph_search_fn
 
         search_result = json.loads(await graph_search_fn(query="Docker"))

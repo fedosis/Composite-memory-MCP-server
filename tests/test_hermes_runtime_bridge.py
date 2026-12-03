@@ -257,11 +257,20 @@ def test_factory_injects_seams_through_bridge_not_provider(tmp_path, monkeypatch
 def test_worker_parent_kind_is_hermes_worker_parent(tmp_path, monkeypatch):
     provider = _init_file_provider(tmp_path, monkeypatch)
     try:
-        _, records, _ = provider._bridge.runtime.owned_snapshot()
-        assert any(rec.kind == "hermes-worker-parent" for rec in records)
-        assert provider._outbox_task is provider._bridge.hooks.worker_task
+        bridge = provider._bridge
+        assert bridge is not None
+        runtime = bridge.runtime
+        assert runtime is not None and bridge.factory is not None and bridge.factory.runtime is runtime
+        _, records, _ = runtime.owned_snapshot()
+        (parent,) = [rec for rec in records if rec.kind == "hermes-worker-parent"]
+        task = parent.task
+        assert parent.state == "ATTACHED" and task is not None and not task.done()
+        assert provider._outbox_task is bridge.worker_task is task
+        assert bridge.manager is not None and task.get_loop() is bridge.manager._loop is _get_loop()
     finally:
         provider.shutdown()
+    assert task.done() and provider._outbox_task is None
+    assert runtime.state == "CLOSED" and runtime.lock is None
 
 
 def test_prefetch_spawn_owned_kind_and_generation_is_not_termination(tmp_path, monkeypatch):

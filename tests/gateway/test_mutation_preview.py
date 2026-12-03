@@ -1459,3 +1459,238 @@ async def test_s17_preview_does_not_authorize_mutation(inspection_http, monkeypa
         assert crossed and all(op == "memories.transition" for op in crossed), (
             "S17_STALE_PREVIEW real MutationExecutor.run boundary"
         )
+
+
+async def test_quality_named_synthetic_preview(inspection_http, offline_embedder):
+    import json
+
+    from sqlalchemy import text
+    from storage.dedup import fact_dedup_key
+    from storage.models.fact import FactORM
+    from storage.models.receipt import MemoryReceiptORM
+
+    from memory_server.api.invalidate import invalidate
+    from memory_server.projection_rebuild import deterministic_vector_id
+    from memory_server.router.graph_router import GraphRouter
+
+    state = inspection_http
+    ids = {
+        "fixture": "00000000-0000-4000-8000-00000000c101",
+        "loadtest": "00000000-0000-4000-8000-00000000c102",
+        "old_user": "00000000-0000-4000-8000-00000000c103",
+        "successor": "00000000-0000-4000-8000-00000000c104",
+    }
+    rows_by_id = {}
+    for key, ident in ids.items():
+        rows_by_id[ident] = {
+            "id": ident,
+            "subject": f"quality preview record {key}",
+            "predicate": "describes",
+            "object": f"unique claim {key}",
+            "source": "loadtest" if key == "loadtest" else "user",
+        }
+    task = "quality preview record"
+
+    async with state.deps.leases.acquire(context(state)) as scope:
+        runtime = scope.runtime
+        resources = scope.application.read_resources()
+        async with resources.session_factory() as session, session.begin():
+            for fact in rows_by_id.values():
+                session.add(
+                    FactORM(
+                        **fact,
+                        dedup_key=fact_dedup_key(fact["subject"], fact["predicate"], fact["object"]),
+                        confidence=0.83,
+                        creator="I1 synthetic fixture",
+                        created_at=T0,
+                        updated_at=T0,
+                        verification_status="candidate",
+                        lifecycle_state="active",
+                        version="1",
+                    )
+                )
+                session.add(
+                    MemoryReceiptORM(
+                        id=fact["id"],
+                        memory_type="fact",
+                        source=fact["source"],
+                        created_by="I1 synthetic fixture",
+                        timestamp=T0,
+                        confidence=0.83,
+                        verification_status="candidate",
+                        history="[]",
+                        lifecycle_state="active",
+                        version="1",
+                    )
+                )
+
+        graph = runtime.dependencies.graph
+        GraphRouter(graph).sync_facts_batch(list(rows_by_id.values()))
+
+        vector = runtime.dependencies.vector
+        embedder = runtime.dependencies.embedder
+        collection = runtime.config.vector_collection
+        embedding = embedder.embed(task)
+        points = [
+            {
+                "id": deterministic_vector_id("fact", ident),
+                "vector": embedding,
+                "payload": {
+                    "memory_type": "fact",
+                    "subject": fact["subject"],
+                    "predicate": fact["predicate"],
+                    "object": fact["object"],
+                    "source": fact["source"],
+                    "confidence": 0.99,
+                },
+            }
+            for ident, fact in rows_by_id.items()
+        ]
+        assert await vector.upsert_batch(points, collection=collection)
+        raw_hits = await vector.search(collection=collection, vector=embedding, limit=100)
+        raw_point_ids = {hit["id"] for hit in raw_hits}
+        assert {point["id"] for point in points} <= raw_point_ids
+        raw_graph = graph.get_all_nodes()
+        raw_names = {node.name for node in raw_graph}
+        for key in ("fixture", "old_user"):
+            fact = rows_by_id[ids[key]]
+            assert fact["subject"] in raw_names and fact["object"] in raw_names
+            source = next(node for node in raw_graph if node.name == fact["subject"])
+            target = next(node for node in raw_graph if node.name == fact["object"])
+            assert graph.get_edge(source.id, target.id, relation=fact["predicate"]) is not None
+
+    before_preview = await domain_snapshot(state)
+    discarded = await preview(
+        state,
+        payload("transition", to_state="discarded"),
+        ident=ids["fixture"],
+    )
+    superseded = await preview(
+        state,
+        payload("transition", to_state="superseded"),
+        ident=ids["old_user"],
+    )
+    assert discarded.status == superseded.status == 200
+    for ident, result, target_state in (
+        (ids["fixture"], discarded, "discarded"),
+        (ids["old_user"], superseded, "superseded"),
+    ):
+        assert result.json["preview_only"] is True
+        assert result.json["memory_id"] == ident
+        assert result.json["affected_ids"] == [ident]
+        assert result.json["observed_versions"] == {ident: 1}
+        assert target_state in result.json["allowed_actions"]
+        assert result.json["projections"] == {
+            "vector": "unknown",
+            "graph": "unknown",
+            "outbox": "unknown",
+        }
+    assert await domain_snapshot(state) == before_preview
+
+    async with state.deps.leases.acquire(context(state)) as scope:
+        graph = scope.runtime.dependencies.graph
+        fixture_result = await invalidate(
+            scope.runtime.dependencies.sqlite,
+            ids["fixture"],
+            memory_type="fact",
+            reason="I1 synthetic lifecycle preview execution",
+            to_state="discarded",
+            expected_version="1",
+        )
+        old_result = await invalidate(
+            scope.runtime.dependencies.sqlite,
+            ids["old_user"],
+            memory_type="fact",
+            reason="I1 synthetic lifecycle preview execution",
+            to_state="superseded",
+            superseded_by=ids["successor"],
+            expected_version="1",
+        )
+        assert fixture_result["memory"]["lifecycle_state"] == "discarded"
+        assert old_result["memory"]["lifecycle_state"] == "superseded"
+        async with resources.session_factory() as session:
+            states = (
+                await session.execute(
+                    text(
+                        "SELECT id,lifecycle_state,version,verification_status FROM facts "
+                        "WHERE id IN (:fixture,:old,:loadtest,:successor) ORDER BY id"
+                    ),
+                    {
+                        "fixture": ids["fixture"],
+                        "old": ids["old_user"],
+                        "loadtest": ids["loadtest"],
+                        "successor": ids["successor"],
+                    },
+                )
+            ).all()
+            receipts = (
+                await session.execute(
+                    text("SELECT id,lifecycle_state FROM receipts WHERE id IN (:fixture,:old) ORDER BY id"),
+                    {"fixture": ids["fixture"], "old": ids["old_user"]},
+                )
+            ).all()
+            events = (
+                await session.execute(
+                    text(
+                        "SELECT memory_id,from_state,to_state FROM lifecycle_events "
+                        "WHERE memory_id IN (:fixture,:old) ORDER BY memory_id"
+                    ),
+                    {"fixture": ids["fixture"], "old": ids["old_user"]},
+                )
+            ).all()
+            successor_relations = (
+                await session.execute(
+                    text(
+                        "SELECT source_id,target_id,relation_type FROM claim_relations "
+                        "WHERE source_id=:old AND target_id=:successor AND relation_type='superseded_by'"
+                    ),
+                    {"old": ids["old_user"], "successor": ids["successor"]},
+                )
+            ).all()
+        state_by_id = {row[0]: (row[1], row[2], row[3]) for row in states}
+        assert state_by_id == {
+            ids["fixture"]: ("discarded", "2", "candidate"),
+            ids["loadtest"]: ("active", "1", "candidate"),
+            ids["old_user"]: ("superseded", "2", "candidate"),
+            ids["successor"]: ("active", "1", "candidate"),
+        }
+        assert len(receipts) == 2 and {row[0] for row in receipts} == {ids["fixture"], ids["old_user"]}
+        assert len(events) == 2 and {row[0] for row in events} == {ids["fixture"], ids["old_user"]}
+        assert {row[2] for row in events} == {"discarded", "superseded"}
+        assert successor_relations == [(ids["old_user"], ids["successor"], "superseded_by")]
+
+        stale_hits = await vector.search(collection=collection, vector=embedding, limit=100)
+        stale_point_ids = {hit["id"] for hit in stale_hits}
+        assert {deterministic_vector_id("fact", ids[key]) for key in ("fixture", "old_user")} <= stale_point_ids
+        stale_names = {node.name for node in graph.get_all_nodes()}
+        for key in ("fixture", "old_user"):
+            fact = rows_by_id[ids[key]]
+            assert fact["subject"] in stale_names and fact["object"] in stale_names
+
+    strict = await request(
+        state.app,
+        "/api/v1/profiles/alpha/search",
+        method="POST",
+        bearer=state.bearer,
+        body=json.dumps({"query": task, "mode": "keyword", "filters": {"source": None, "min_confidence": None}}).encode(
+            "utf-8"
+        ),
+        headers=(("Content-Type", "application/json"),),
+    )
+    context_result = await request(
+        state.app,
+        "/api/v1/profiles/alpha/context",
+        method="POST",
+        bearer=state.bearer,
+        body=json.dumps(
+            {"task": task, "subject": None, "max_results": 10, "include_inactive": False, "trace": False}
+        ).encode("utf-8"),
+        headers=(("Content-Type", "application/json"),),
+    )
+    assert strict.status == context_result.status == 200
+    strict_ids = {item["memory"]["id"] for item in strict.json["results"]}
+    context_ids = {item["id"] for item in context_result.json["package"]["facts"]}
+    survivors = {ids["loadtest"], ids["successor"]}
+    retired = {ids["fixture"], ids["old_user"]}
+    assert retired.isdisjoint(strict_ids) and survivors <= strict_ids
+    assert retired.isdisjoint(context_ids) and survivors <= context_ids

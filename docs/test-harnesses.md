@@ -40,3 +40,18 @@ invented here.
 To keep test artifacts outside a checkout, set `PYTHONDONTWRITEBYTECODE=1`,
 set `TMPDIR` to disposable storage, disable pytest's cache with
 `-p no:cacheprovider`, and set `--basetemp` under that same disposable storage.
+
+## Synthetic profile isolation and lifecycle preview
+
+`tests/test_runtime_profile_isolation.py::test_quality_named_isolation_all_writes`
+checks application and real Hermes-provider writes in separate scratch-owned
+profiles, including the turn queue and native observation enqueue path. The
+test validates resolved store paths before opening providers and compares the
+untouched control profile's canonical and projection inventory after writes.
+`tests/gateway/test_mutation_preview.py::test_quality_named_synthetic_preview`
+uses literal fixture-only IDs in the real preview and invalidation APIs. It
+compares durable state around the two previews, then confirms that stale
+synthetic vector/graph projections remain visible while strict search and
+hybrid context filter the retired canonical records. Run these named tests
+with the repository's isolated scratch runner and its disposable pytest
+`--basetemp`; they are not evidence about any installed profile or live store.

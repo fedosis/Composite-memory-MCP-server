@@ -43,8 +43,8 @@ def _isolated_settings_environment(monkeypatch, tmp_path):
 
 # ---------------------------------------------------------------------------
 # Frozen inventory — amended per plan_review (+embedding_provider,
-# +openai_embedding_vector_size). Asserted set-equal to Settings.model_fields
-# so a silently added/missing field fails the suite.
+# +openai_embedding_vector_size) and S11b bounded retrieval traces.
+# Exact set equality catches silently added or missing fields.
 # ---------------------------------------------------------------------------
 
 EXPECTED_FIELDS = frozenset({
@@ -87,6 +87,10 @@ EXPECTED_FIELDS = frozenset({
     "max_contradiction_pairs",
     "reflect_belief_cap",
     "graph_max_path_depth",
+    "trace_ttl_seconds",
+    "trace_max_per_profile",
+    "trace_max_payload_bytes",
+    "trace_max_contributions",
     "ttl_days",
     "decay_archive_threshold",
     "decay_stale_ratio",
@@ -157,6 +161,10 @@ DEFAULTS: dict[str, object] = {
     "max_contradiction_pairs": 100_000,
     "reflect_belief_cap": 10000,
     "graph_max_path_depth": 4,
+    "trace_ttl_seconds": 900,
+    "trace_max_per_profile": 200,
+    "trace_max_payload_bytes": 65536,
+    "trace_max_contributions": 100,
     "ttl_days": {
         "fact": 90.0,
         "decision": 180.0,
@@ -225,6 +233,16 @@ class TestInventoryAndDefaults:
     def test_default_byte_for_byte(self, field):
         """Every default equals today's hardcoded value."""
         assert getattr(get_settings(), field) == DEFAULTS[field]
+
+    @pytest.mark.parametrize("field", (
+        "trace_ttl_seconds",
+        "trace_max_per_profile",
+        "trace_max_payload_bytes",
+        "trace_max_contributions",
+    ))
+    def test_trace_settings_are_integers(self, field):
+        assert Settings.model_fields[field].annotation is int
+        assert type(getattr(get_settings(), field)) is int
 
     def test_cache_isolation(self):
         """Same instance across calls; cache_clear() forces a re-read."""
@@ -955,22 +973,28 @@ class TestToolDefaults:
 class TestDirectApiBoundary:
     async def test_search_none_resolves_from_settings(self, monkeypatch):
         from memory_server.api.search import search
+        from memory_server.providers.sqlite_provider import SQLiteProvider
 
         calls: dict[str, object] = {}
 
-        class RecorderProvider:
-            async def search_facts(self, **kwargs):
+        class RecorderProvider(SQLiteProvider):
+            async def search_facts(self, *args, **kwargs):
                 calls.update(kwargs)
-                return []
+                return await super().search_facts(*args, **kwargs)
 
         monkeypatch.setenv("MEMORY_SERVER_SEARCH_DEFAULT_LIMIT", "3")
         get_settings.cache_clear()
 
-        await search(RecorderProvider(), query="x", limit=None)
-        assert calls["limit"] == 3
+        provider = RecorderProvider(url="sqlite+aiosqlite:///:memory:")
+        try:
+            await provider.initialize()
+            await search(provider, query="x", limit=None)
+            assert calls["limit"] == 3
 
-        await search(RecorderProvider(), query="x", limit=9)
-        assert calls["limit"] == 9
+            await search(provider, query="x", limit=9)
+            assert calls["limit"] == 9
+        finally:
+            await provider.close()
 
     async def test_get_context_none_resolves_from_settings(self, monkeypatch):
         from memory_server.api.get_context import get_context

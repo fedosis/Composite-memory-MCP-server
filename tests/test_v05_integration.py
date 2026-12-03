@@ -10,6 +10,8 @@ Covers:
 
 import asyncio
 import json
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -194,12 +196,39 @@ class TestConfidenceLifecycle:
 
 @pytest.fixture
 def server_params(tmp_path: Path) -> StdioServerParameters:
-    """Return isolated server params — each test gets a unique DB file in tmp_path."""
+    project = Path(__file__).resolve().parents[1]
+    data = tmp_path / "data"
+    home, hermes, temp, hf = (tmp_path / name for name in ("home", "hermes", "tmp", "hf"))
+    for path in (data, home, hermes, temp, hf):
+        path.mkdir()
+    env = {
+        "HOME": str(home),
+        "HERMES_HOME": str(hermes),
+        "TMPDIR": str(temp),
+        "HF_HOME": str(hf),
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "PYTHONPATH": os.pathsep.join(map(str, (project, project / "src"))),
+        "MEMORY_SERVER_DATA_ROOT": str(tmp_path),
+        "MEMORY_SERVER_DB_URL": f"sqlite+aiosqlite:///{data / 'memory.db'}",
+        "MEMORY_SERVER_GRAPH_SNAPSHOT_PATH": str(data / "graph.json"),
+        "MEMORY_SERVER_VECTOR_BACKEND": "qdrant",
+        "MEMORY_SERVER_QDRANT_LOCATION": ":memory:",
+        "MEMORY_SERVER_EMBEDDING_PROVIDER": "sentence-transformers",
+        "MEMORY_SERVER_EMBEDDING_DEVICE": "cpu",
+    }
+    model = os.environ.get("CMMS_TEST_EMBEDDING_MODEL")
+    if model is not None:
+        path = Path(model).resolve()
+        assert model and path.is_dir() and (path / "modules.json").is_file(), (
+            "CMMS_TEST_EMBEDDING_MODEL must name a local SentenceTransformer directory"
+        )
+        env["MEMORY_SERVER_EMBEDDING_MODEL"] = str(path)
     return StdioServerParameters(
-        command="memory-server",
-        args=["serve"],
-        cwd=str(tmp_path),
-        env={"MEMORY_SERVER_DB_URL": f"sqlite+aiosqlite:///{tmp_path / 'memory.db'}"},
+        command=sys.executable,
+        args=["-B", "-s", "-m", "memory_server.cli", "serve"],
+        cwd=tmp_path,
+        env=env,
     )
 
 

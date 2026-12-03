@@ -6,8 +6,13 @@ Clock vs time.monotonic split (F4).
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 from storage.outbox_worker import OutboxWorker
@@ -16,6 +21,8 @@ from memory_server.plugins.hermes import provider as provider_mod
 from memory_server.plugins.hermes.provider import HermesProvider
 from memory_server.providers.embedding_provider import MockEmbeddingProvider
 from memory_server.runtime import runtime as runtime_module
+from memory_server.runtime.errors import RuntimeClosingError
+from memory_server.transports import hermes as adapter
 from memory_server.transports.hermes import HermesRuntimeBridge, _get_loop, _run_async
 from tests.test_runtime_factory import isolated  # noqa: F401
 from tests.test_runtime_lifecycle import Clock, held, pump
@@ -83,9 +90,10 @@ def test_hermes_s1_deadlines_match_mcp_offsets(tmp_path, monkeypatch):
         runtime = provider._bridge.runtime
         assert provider._bridge.clock is None and runtime._clock is time.monotonic
         report = _run_async(provider._bridge.close(), timeout=30.0)
-        t0 = report.phases["closing"]
-        assert tuple(round(d - t0) for d in report.phases["deadlines"]) == (10, 15, 25, 30)
-        assert len(report.phases["deadlines"]) == 4
+        (runtime_phases,) = report.phases["runtime"].values()
+        t0 = runtime_phases["closing"]
+        assert tuple(round(d - t0) for d in runtime_phases["deadlines"]) == (10, 15, 25, 30)
+        assert len(runtime_phases["deadlines"]) == 4
         assert report.lock_retained is False
     finally:
         try:
@@ -117,7 +125,9 @@ def test_hermes_s1_phase_order_stop_pause_drain_cancel_settle_flush_close(tmp_pa
         _spy(events, hooks, "invalidate_prefetch_generation")
         _spy(events, hooks, "pause_writer")
         _spy(events, worker, "stop", "worker.stop")
-        _spy(events, hooks, "drain_producers")
+        bridge = provider._bridge
+        assert bridge is not None and bridge._entry is not None
+        _spy(events, bridge._entry.hooks, "drain_producers")
         _spy(events, hooks, "settle_writer")
         _spy(events, hooks, "flush_final")
         _spy(events, deps.vector, "close", "vector")
@@ -145,7 +155,168 @@ def test_hermes_s1_phase_order_stop_pause_drain_cancel_settle_flush_close(tmp_pa
             pass
 
 
-def test_settle_writer_translates_unknown_in_flight_only(tmp_path, monkeypatch):
+@pytest.mark.parametrize("terminal_error", [True, False], ids=["terminal-error", "cancelled-observer"])
+def test_hermes_producer_drain_preserves_terminal_and_live_custody(tmp_path, monkeypatch, terminal_error):
+    entered, release, observing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    failure = RuntimeClosingError()
+
+    async def gated_compaction(self):
+        entered.set()
+        await release.wait()
+        if terminal_error:
+            raise failure
+
+    # Fault the actual owned worker in run(), outside the poll exception handler.
+    monkeypatch.setattr(OutboxWorker, "_maybe_compact", gated_compaction)
+    provider = _init_cutover_provider(tmp_path, monkeypatch)
+    bridge = provider._bridge
+    assert bridge is not None
+
+    async def exercise_close():
+        entry = bridge._entry
+        assert entry is not None
+        runtime = bridge.runtime
+        assert runtime is not None
+        key = adapter._key(entry.descriptor)
+        producer = entry.worker_task
+        assert producer is not None and bridge.worker_task is producer
+        assert runtime.dependencies.hooks is entry.hooks
+        drain = entry.hooks.drain_producers
+        observer = None
+        returned = False
+
+        async def watch(deadline):
+            nonlocal observer, returned
+            observer = asyncio.current_task()
+            observing.set()
+            await drain(deadline)
+            returned = True
+
+        monkeypatch.setattr(entry.hooks, "drain_producers", watch)
+        closer = None
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            assert not producer.done()
+            assert any(r.task is producer and r.kind == "hermes-worker-parent" for r in runtime.owned_snapshot()[1])
+            lock = runtime.lock
+            assert lock is not None
+            if terminal_error:
+                release.set()
+                await asyncio.wait_for(asyncio.wait([producer]), 5)
+                assert producer.done() and not producer.cancelled()
+            closer = asyncio.create_task(bridge.close())
+            if not terminal_error:
+                await asyncio.wait_for(observing.wait(), 5)
+                assert observer is not None and not observer.done()
+                observer.cancel()
+                await asyncio.wait_for(asyncio.wait([observer]), 5)
+                assert observer.cancelled()
+                assert not producer.done() and producer.cancelling() == 0
+                assert entry.worker_task is producer and bridge.worker_task is producer
+                assert any(r.task is producer for r in runtime.owned_snapshot()[1])
+                assert not closer.done() and runtime.lock is lock
+                assert bridge._held and entry.leases == 1 and adapter._SHARED[key] is entry
+        finally:
+            release.set()
+            # Join the real close even on a failing observation, without dropping custody.
+            report = await (closer if closer is not None else bridge.close())
+
+        if terminal_error:
+            assert producer.exception() is failure
+            assert returned, "a verified terminal producer exception escaped the drain hook"
+        else:
+            assert producer.done() and not producer.cancelled()
+        assert report.code is None and not report.retained_resources and report.unsettled == 0
+        assert report.lock_retained is False and runtime.state == "CLOSED" and runtime.lock is None
+        assert not bridge._held and entry.leases == 0 and key not in adapter._SHARED
+
+    try:
+        _run_async(exercise_close(), timeout=30.0)
+    finally:
+        provider.shutdown()
+
+
+def _run_negative_custody_child(tmp_path, request, selector):
+    """Return True in the parent after verifying the isolated pytest child."""
+    assert request.node.nodeid == selector
+    here = Path(__file__).resolve()
+    repo = request.config.rootpath.resolve()
+    source, name = selector.split("::")
+    assert here == repo / source, "wrong custody test source"
+    scratch = Path(os.environ["TMPDIR"])
+    assert scratch.is_absolute()
+    scratch, tmp_path = scratch.resolve(strict=True).parent, tmp_path.resolve(strict=True)
+    assert tmp_path.is_relative_to(scratch), "custody fixture outside runner scratch"
+    marker = "CMMS_NEGATIVE_CUSTODY_CHILD"
+    if marker in os.environ:
+        assert os.environ[marker] == selector
+        for module, path in (
+            (adapter, "src/memory_server/transports/hermes.py"),
+            (provider_mod, "src/memory_server/plugins/hermes/provider.py"),
+            (runtime_module, "src/memory_server/runtime/runtime.py"),
+            (sys.modules[OutboxWorker.__module__], "storage/outbox_worker.py"),
+        ):
+            origin = getattr(module, "__file__", None)
+            assert origin and Path(origin).resolve() == repo / path, "wrong child module origin"
+        return False
+
+    work = tmp_path / "negative-custody"
+    work.mkdir(mode=0o700)
+    home, tmproot, data = (work / part for part in ("home", "tmp", "data"))
+    for path in (home / ".hermes", tmproot, data):
+        path.mkdir(parents=True)
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "OMP_NUM_THREADS", "MKL_NUM_THREADS") if key in os.environ}
+    env.update({marker: selector, "HOME": str(home), "HERMES_HOME": str(home / ".hermes"), "TMPDIR": str(tmproot),
+                "HF_HOME": str(work / "hf"), "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+                "PYTHONPATH": os.pathsep.join((str(repo / "src"), str(repo))),
+                "MEMORY_SERVER_DATA_ROOT": str(data),
+                "MEMORY_SERVER_DB_URL": f"sqlite+aiosqlite:///{data / 'memory.db'}",
+                "MEMORY_SERVER_LANCEDB_PATH": str(data / "lancedb"),
+                "MEMORY_SERVER_GRAPH_SNAPSHOT_PATH": str(data / "graph.json")})
+    xml, evidence = work / "child.xml", work.relative_to(scratch)
+    with adapter._loop_lock:
+        assert not bool(adapter._SHARED), "parent registry not empty before custody child"
+    try:
+        with (work / "child.log").open("xb") as log:
+            result = subprocess.run(
+                [sys.executable, "-B", "-s", "-m", "pytest", "-p", "no:cacheprovider", "-p", "no:randomly",
+                 "-o", "pythonpath=src", "--basetemp", str(tmproot / "pytest"), "--junitxml", str(xml), selector],
+                cwd=repo, env=env, timeout=90, check=False,
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            )
+    except subprocess.TimeoutExpired:
+        (work / "child.exit").write_text("timeout\n", encoding="ascii")
+        pytest.fail(f"custody child timed out: {evidence}", pytrace=False)
+    except OSError:
+        pytest.fail(f"custody child launch or log failed: {evidence}", pytrace=False)
+    finally:
+        with adapter._loop_lock:
+            assert not bool(adapter._SHARED), f"parent registry not empty after custody child: {evidence}"
+    (work / "child.exit").write_text(f"{result.returncode}\n", encoding="ascii")
+    assert result.returncode == 0, f"custody child exit {result.returncode}: {evidence}"
+    try:
+        report = ElementTree.parse(xml).getroot()
+    except (OSError, ElementTree.ParseError):
+        pytest.fail(f"missing or malformed custody child JUnit: {evidence}", pytrace=False)
+    suites, cases = list(report.iter("testsuite")), list(report.iter("testcase"))
+    assert report.tag == "testsuites" and len(suites) == len(cases) == 1, f"wrong custody child JUnit count: {evidence}"
+    suite, case = suites[0], cases[0]
+    classname = source.removesuffix(".py").replace("/", ".")
+    if case not in suite or (case.get("classname"), case.get("name")) != (classname, name):
+        pytest.fail(f"wrong custody child testcase: {evidence}", pytrace=False)
+    totals = ("tests", "errors", "failures", "skipped")
+    if (tuple(suite.get(key) for key in totals) != ("1", "0", "0", "0")
+            or any(node.tag in {"failure", "error", "skipped"} for node in report.iter())):
+        pytest.fail(f"custody child JUnit did not report one pass: {evidence}", pytrace=False)
+    return True
+
+
+def test_settle_writer_translates_unknown_in_flight_only(tmp_path, monkeypatch, request):
+    if _run_negative_custody_child(
+        tmp_path, request,
+        "tests/test_hermes_shutdown_equivalence.py::test_settle_writer_translates_unknown_in_flight_only",
+    ):
+        return
     provider = _init_cutover_provider(tmp_path, monkeypatch)
     try:
         runtime = provider._bridge.runtime
@@ -181,7 +352,12 @@ def test_settle_writer_translates_unknown_in_flight_only(tmp_path, monkeypatch):
             pass
 
 
-def test_settle_writer_mismatch_blocks_with_nonzero_unsettled(tmp_path, monkeypatch):
+def test_settle_writer_mismatch_blocks_with_nonzero_unsettled(tmp_path, monkeypatch, request):
+    if _run_negative_custody_child(
+        tmp_path, request,
+        "tests/test_hermes_shutdown_equivalence.py::test_settle_writer_mismatch_blocks_with_nonzero_unsettled",
+    ):
+        return
     provider = _init_cutover_provider(tmp_path, monkeypatch)
     try:
         runtime = provider._bridge.runtime

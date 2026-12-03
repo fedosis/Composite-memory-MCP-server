@@ -2,19 +2,55 @@
 
 from __future__ import annotations
 
-from typing import Any, Awaitable, Callable
+import logging
+from typing import Any, Awaitable, Callable, TypeVar
 
 from memory_server.api.get_context import get_context
 from memory_server.api.search import search
 from memory_server.application.contracts import (
     ContextCommand,
+    GraphSearchCommand,
     RetrievalPolicy,
     RouteCommand,
     SearchCommand,
     SemanticSearchCommand,
 )
 from memory_server.application.errors import UnknownDependencyError
+from memory_server.application.graph_service import GraphOutcome, GraphService, retrieval_graph_budget
 from memory_server.router.embedding_router import NativeSubmitter, SourceOutcome
+
+logger = logging.getLogger(__name__)
+_ContextOutcome = TypeVar("_ContextOutcome", SourceOutcome, GraphOutcome)
+
+_MISSING_PROJECTION_MESSAGES = frozenset(
+    {
+        "E_PROJECTION_UNAVAILABLE: vector",
+        "E_PROJECTION_UNAVAILABLE: embedder",
+        "E_PROJECTION_UNAVAILABLE: graph_router",
+        "E_PROJECTION_UNAVAILABLE: graph requires migration",
+        "E_PROJECTION_UNAVAILABLE: graph is not bound",
+        "E_PROJECTION_UNAVAILABLE: vector requires migration",
+        "E_PROJECTION_UNAVAILABLE: vector is not bound",
+        "E_PROJECTION_UNAVAILABLE: embedder is not bound",
+    }
+)
+
+
+async def _context_outcome(work: Awaitable[_ContextOutcome]) -> _ContextOutcome | None:
+    try:
+        outcome = await work
+    except UnknownDependencyError:
+        return None
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        if code in ("E_CAPABILITY_UNAVAILABLE", "E_PROJECTION_UNAVAILABLE") or (
+            type(exc) is RuntimeError and code is None and str(exc) in _MISSING_PROJECTION_MESSAGES
+        ):
+            return None
+        raise
+    if outcome.state == "failed":
+        logger.warning("%s", outcome.code)
+    return outcome
 
 
 class RetrievalService:
@@ -27,11 +63,15 @@ class RetrievalService:
         policy: RetrievalPolicy | None = None,
         get_embedding_router: Callable[[], Awaitable[Any]] | None = None,
         get_hybrid_router: Callable[[], Awaitable[Any]] | None = None,
+        context_native: NativeSubmitter | None = None,
+        context_graph: GraphService | None = None,
     ) -> None:
         self._provider = provider
         self._policy = policy if policy is not None else RetrievalPolicy.capture()
         self._get_embedding_router = get_embedding_router
         self._get_hybrid_router = get_hybrid_router
+        self._context_native = context_native
+        self._context_graph = context_graph
 
     @property
     def policy(self) -> RetrievalPolicy:
@@ -52,13 +92,8 @@ class RetrievalService:
             include_inactive=command.include_inactive,
         )
 
-
     async def get_context(self, command: ContextCommand) -> dict:
-        max_results = (
-            self._policy.context_default_limit
-            if command.max_results is None
-            else command.max_results
-        )
+        max_results = self._policy.context_default_limit if command.max_results is None else command.max_results
 
         return await get_context(
             self._provider,
@@ -67,8 +102,28 @@ class RetrievalService:
             max_results=max_results,
             include_inactive=command.include_inactive,
             overfetch_factor=self._policy.context_dedup_overfetch_factor,
+            context_sources=self.context_sources if self._context_native is not None else None,
         )
 
+    async def context_sources(self, task: str, limit: int) -> tuple[SourceOutcome | None, GraphOutcome | None]:
+        native = self._context_native
+        if native is None:
+            return None, None
+        semantic = await _context_outcome(
+            self.gateway_semantic(SemanticSearchCommand(query=task, top_k=limit, score_threshold=None), native=native)
+        )
+        graph = None
+        if self._context_graph is not None:
+            graph = await _context_outcome(
+                self._context_graph.query_bounded(
+                    GraphSearchCommand(query=task),
+                    native=native,
+                    budget=retrieval_graph_budget(limit),
+                    partial=True,
+                    relation_limit=limit,
+                )
+            )
+        return semantic, graph
 
     async def semantic_search(self, command: SemanticSearchCommand) -> dict:
         if self._get_embedding_router is None:
@@ -76,9 +131,7 @@ class RetrievalService:
         router = await self._get_embedding_router()
         top_k = self._policy.semantic_top_k if command.top_k is None else command.top_k
         score_threshold = (
-            self._policy.semantic_score_threshold
-            if command.score_threshold is None
-            else command.score_threshold
+            self._policy.semantic_score_threshold if command.score_threshold is None else command.score_threshold
         )
 
         return await router.route(
@@ -86,7 +139,6 @@ class RetrievalService:
             top_k=top_k,
             score_threshold=score_threshold,
         )
-
 
     async def gateway_semantic_available(self) -> bool:
         if self._get_embedding_router is None:
@@ -98,7 +150,10 @@ class RetrievalService:
         return router is not None
 
     async def gateway_semantic(
-        self, command: SemanticSearchCommand, *, native: NativeSubmitter,
+        self,
+        command: SemanticSearchCommand,
+        *,
+        native: NativeSubmitter,
     ) -> SourceOutcome:
         if self._get_embedding_router is None:
             raise UnknownDependencyError("embedding router")
@@ -111,8 +166,9 @@ class RetrievalService:
         return await router.search_outcome(
             command.query,
             top_k=self._policy.semantic_top_k if command.top_k is None else command.top_k,
-            score_threshold=(self._policy.semantic_score_threshold
-                             if command.score_threshold is None else command.score_threshold),
+            score_threshold=(
+                self._policy.semantic_score_threshold if command.score_threshold is None else command.score_threshold
+            ),
             native=native,
         )
 
@@ -122,9 +178,7 @@ class RetrievalService:
         router = await self._get_hybrid_router()
         top_k = self._policy.semantic_top_k if command.top_k is None else command.top_k
         score_threshold = (
-            self._policy.semantic_score_threshold
-            if command.score_threshold is None
-            else command.score_threshold
+            self._policy.semantic_score_threshold if command.score_threshold is None else command.score_threshold
         )
 
         return await router.route(

@@ -11,6 +11,7 @@ import uuid
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from importlib.metadata import version
 from time import monotonic
 from types import SimpleNamespace
 
@@ -19,9 +20,14 @@ from sqlalchemy import event, text
 from storage.models.fact import FactORM
 from storage.repositories.fact_repo import FactRepository
 
+from memory_server.application.contracts import ContextCommand
 from memory_server.gateway_contracts import dto as d
 from memory_server.gateway_contracts.ports import HttpConfig, RequestContext
+from memory_server.projection_rebuild import deterministic_vector_id
 from memory_server.providers.embedding_provider import MockEmbeddingProvider
+from memory_server.providers.graph_provider import SimpleGraph
+from memory_server.providers.lancedb_provider import LanceDBProvider
+from memory_server.router.graph_router import GraphRouter
 from memory_server.runtime import runtime_factory
 from memory_server.runtime.daemon_cli import run_daemon
 from memory_server.transports.http.app import create_http_app
@@ -33,6 +39,7 @@ from tests.gateway.test_slice_runtime import (
     seed_fact,
     wait_started,
 )
+from tests.test_get_context import emit_quality_observation, quality_cases, quality_corpus, seed_quality_facts
 
 
 @pytest.fixture(autouse=True)
@@ -1869,3 +1876,167 @@ async def test_retrieval_strict_validation_and_durable_audit(tmp_path, caplog, m
                     ).fetchall()
                 assert rows == ([] if stage == "begin" else [("intent",)])
         assert "CANARY" not in caplog.text
+
+
+class QualityEmbeddingProvider(SimilarityEmbeddingProvider):
+    def embed(self, text):
+        return self._basis(0, self.vector_size) if text else super().embed(text)
+
+
+def _quality_graph_fixture(graph, fixtures, case):
+    GraphRouter(graph).sync_facts_batch(fixtures)
+    # Match a query name on an entity whose ID happens to equal an unrelated fact ID.
+    decoy_id = fixtures[-1]["id"]
+    query_subject = next(row["subject"] for row in fixtures if row["id"] == case["mandatory_ids"][0])
+    with graph.suspend_persistence():
+        graph.add_node(decoy_id, "entity", query_subject)
+        graph.add_node("cqa-decoy-target", "entity", "Synthetic decoy target")
+        graph.add_edge(decoy_id, "cqa-decoy-target", "decoy relation")
+        graph.save_snapshot()
+    return decoy_id
+
+
+def _quality_vector_point(row, vector, *, point_id=None, memory_type="fact"):
+    return {
+        "id": point_id or deterministic_vector_id("fact", row["id"]),
+        "vector": vector,
+        "payload": {
+            **{key: row[key] for key in ("subject", "predicate", "object", "source")},
+            "memory_type": memory_type,
+            "confidence": 1.0,
+        },
+    }
+
+
+def _quality_count(numerator, denominator):
+    return {
+        "numerator": numerator,
+        "denominator": denominator,
+        "value": numerator / denominator if denominator else None,
+    }
+
+
+def _quality_http_observation(case, digest, package, memories, *, budget, track="http-context", **details):
+    ordered = [(item["memory_type"], item["id"]) for item in memories]
+    returned = set(ordered)
+    relevant = {("fact", ident) for ident in case["relevant_ids"]}
+    hits = len(returned & relevant)
+    emit_quality_observation(
+        case,
+        digest,
+        track,
+        "POST /api/v1/profiles/alpha/context",
+        ordered_typed_ids=ordered,
+        unique_typed_ids=sorted(returned),
+        max_results=budget,
+        total=package["total"],
+        facts_count=len(package["facts"]),
+        decisions_count=len(package["decisions"]),
+        precision=_quality_count(hits, len(returned)),
+        recall=_quality_count(hits, len(relevant)),
+        lancedb_version=version("lancedb"),
+        **details,
+    )
+    return ordered
+
+
+@pytest.mark.parametrize("case", quality_cases())
+async def test_quality_context_hybrid_corpus(tmp_path, monkeypatch, case):
+    corpus, digest = quality_corpus()
+    budget = corpus["max_results"]
+    rows = {row["id"]: row for row in corpus["fixtures"]}
+    banned = set(corpus["banned_ids_default_active"])
+    monkeypatch.setitem(
+        runtime_factory._DEFAULT_RECIPES,
+        "embedder",
+        lambda runtime: QualityEmbeddingProvider(vector_size=runtime.config.vector_size),
+    )
+    registry, roots = await build_registry(tmp_path)
+    # Write the synthetic snapshot before daemon admission captures its identity.
+    graph = SimpleGraph(snapshot_path=roots["alpha"] / "graph.json")
+    decoy_id = _quality_graph_fixture(graph, corpus["fixtures"], case)
+
+    async with live_server(tmp_path, registry=registry) as (holder, port, auth):
+        async with await read_scope(holder, auth) as scope:
+            provider = scope.application.read_resources().provider
+            await seed_quality_facts(provider, corpus)
+            graph_router = await scope.application.graph._get_graph_router()
+            loaded_graph = graph_router.graph
+            assert isinstance(loaded_graph, SimpleGraph)
+            by_name = {node.name: node for node in loaded_graph.get_all_nodes() if node.id != decoy_id}
+            graph_retired = []
+            for ident in sorted(banned):
+                row = rows[ident]
+                source, target = by_name[row["subject"]], by_name[row["object"]]
+                edge = loaded_graph.get_edge(source.id, target.id, relation=row["predicate"])
+                assert edge is not None, f"missing retired graph projection: {ident}"
+                graph_retired.append((source.name, edge.relation, target.name))
+            assert loaded_graph.get_edge(decoy_id, "cqa-decoy-target", relation="decoy relation") is not None
+
+            router = await scope.application.retrieval._get_embedding_router()
+            vector, collection = router._vector_provider, router._collection
+            assert isinstance(vector, LanceDBProvider)
+            unit = router._embedder.embed(case["task"])
+            points = [_quality_vector_point(rows[ident], unit) for ident in case["vector_ids"]]
+            assert await vector.upsert_batch(points, collection=collection)
+            vector_hits = await vector.search(collection=collection, vector=unit, limit=100)
+            vector_payloads = {hit["id"]: hit["payload"] for hit in vector_hits}
+            assert vector_payloads == {point["id"]: point["payload"] for point in points}
+            naked = await scope.application.retrieval.get_context(ContextCommand(task=case["task"], max_results=budget))
+
+        status, body = await post(port, auth, "context", task=case["task"], max_results=budget)
+        assert status == 200, body
+        package, memories = body["package"], body["memories"]
+        ordered = _quality_http_observation(
+            case,
+            digest,
+            package,
+            memories,
+            budget=budget,
+            status=status,
+            naked_fact_ids=[item["id"] for item in naked["facts"]],
+            retired_graph_triples=graph_retired,
+            vector_points=vector_payloads,
+        )
+
+        vector_only_ids = set(case["vector_ids"]) - banned
+        for ident in sorted(vector_only_ids):
+            canonical_point = deterministic_vector_id("fact", ident)
+            async with await read_scope(holder, auth):
+                assert await vector.delete(collection=collection, point_id=canonical_point)
+            bad_points = (("wrong-id", deterministic_vector_id("fact", decoy_id)), ("wrong-type", canonical_point))
+            for kind, point_id in bad_points:
+                point = _quality_vector_point(
+                    rows[ident], unit, point_id=point_id, memory_type="belief" if kind == "wrong-type" else "fact"
+                )
+                async with await read_scope(holder, auth):
+                    assert await vector.upsert_batch([point], collection=collection)
+                    hits = await vector.search(collection=collection, vector=unit, limit=100)
+                    assert {hit["id"]: hit["payload"] for hit in hits} == {
+                        **{key: value for key, value in vector_payloads.items() if key != canonical_point},
+                        point_id: point["payload"],
+                    }
+                probe_status, probe = await post(port, auth, "context", task=case["task"], max_results=budget)
+                assert probe_status == 200, probe
+                probed = _quality_http_observation(
+                    case, digest, probe["package"], probe["memories"], budget=budget, track=f"http-{kind}"
+                )
+                assert ("fact", ident) not in probed, f"{kind} point supplied a vector-only fact"
+                async with await read_scope(holder, auth):
+                    assert await vector.delete(collection=collection, point_id=point_id)
+
+    expected_order = [("fact", item["id"]) for item in package["facts"]] + [
+        ("decision", item["id"]) for item in package["decisions"]
+    ]
+    assert ordered == expected_order
+    assert set(ordered) == {("fact", item["id"]) for item in naked["facts"]} | {
+        ("decision", item["id"]) for item in naked["decisions"]
+    }
+    assert len(package["facts"]) <= budget and len(package["decisions"]) <= budget
+    assert package["total"] == len(ordered) == len(set(ordered)) <= 2 * budget
+    returned_facts = {ident for kind, ident in ordered if kind == "fact"}
+    assert returned_facts.isdisjoint(banned | {decoy_id})
+    assert set(case["mandatory_ids"]) <= returned_facts, "HTTP context lost mandatory active facts"
+    for memory in memories:
+        if memory["memory_type"] == "fact" and memory["id"] in vector_only_ids:
+            assert memory["confidence"] == rows[memory["id"]]["confidence"]

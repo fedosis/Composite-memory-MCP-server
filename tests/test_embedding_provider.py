@@ -1,5 +1,8 @@
 """Tests for embedding provider (Card 009)."""
 
+import os
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -98,8 +101,17 @@ class TestSentenceTransformerEmbeddingProvider:
     """
 
     @pytest.fixture
-    def provider(self):
-        return SentenceTransformerEmbeddingProvider()
+    def local_model(self):
+        value = os.environ.get("CMMS_TEST_EMBEDDING_MODEL")
+        if value is None:
+            return None
+        path = Path(value)
+        assert value and path.is_dir(), "CMMS_TEST_EMBEDDING_MODEL must name a local directory"
+        return str(path.resolve(strict=True))
+
+    @pytest.fixture
+    def provider(self, local_model):
+        return SentenceTransformerEmbeddingProvider(model_name=local_model)
 
     def test_embed_returns_list(self, provider):
         result = provider.embed("hello world")
@@ -140,7 +152,7 @@ class TestSentenceTransformerEmbeddingProvider:
 
         assert sim_ab > sim_ac, "Similar texts should have higher similarity"
 
-    def test_model_name_configurable(self):
-        provider = SentenceTransformerEmbeddingProvider(model_name="all-MiniLM-L6-v2")
+    def test_model_name_configurable(self, local_model):
+        provider = SentenceTransformerEmbeddingProvider(model_name=local_model or "all-MiniLM-L6-v2")
         result = provider.embed("test")
         assert len(result) == 384

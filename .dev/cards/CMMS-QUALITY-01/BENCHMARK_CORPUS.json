@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "base_revision": "009a38fccf805c11508920b2111a5c24e51341f6",
+  "provenance": "Invented fixture data only; baseline expectations are not observed measurements.",
+  "created_at": "2020-01-02T03:04:05Z",
+  "updated_at": "2020-01-02T03:04:05Z",
+  "verification_status": "candidate",
+  "max_results": 5,
+  "fixtures": [
+    {"id": "cqa-en-lex", "subject": "QuartzRelay", "predicate": "tracks", "object": "telemetry cobalt", "source": "user", "confidence": 0.86},
+    {"id": "cqa-en-graph", "subject": "QuartzRelay Ledger", "predicate": "monitors", "object": "AzurePlot", "source": "user", "confidence": 0.92},
+    {"id": "cqa-en-vector", "subject": "IvoryCircuit", "predicate": "owns", "object": "MarbleSpool", "source": "user", "confidence": 0.81},
+    {"id": "cqa-en-real-labeled", "subject": "QuartzRelay", "predicate": "keeps", "object": "telemetry opal", "source": "loadtest", "confidence": 0.84},
+    {"id": "cqa-en-retired", "subject": "QuartzRelay", "predicate": "holds", "object": "retired telemetry bronze", "source": "user", "confidence": 0.98},
+    {"id": "cqa-en-superseded", "subject": "QuartzRelay", "predicate": "reports", "object": "old telemetry silver", "source": "user", "confidence": 0.99},
+    {"id": "cqa-en-testonly", "subject": "QuartzRelay", "predicate": "emits", "object": "fixture telemetry slate", "source": "loadtest", "confidence": 0.99},
+    {"id": "cqa-ru-lex", "subject": "ЛунныйШлюз", "predicate": "учитывает", "object": "питания кобальт", "source": "user", "confidence": 0.86},
+    {"id": "cqa-ru-graph", "subject": "ЛунныйШлюз Журнал", "predicate": "наблюдает", "object": "ЛазурныйКонтур", "source": "user", "confidence": 0.92},
+    {"id": "cqa-ru-vector", "subject": "ЯнтарнаяКатушка", "predicate": "хранит", "object": "СтекляннаяЛента", "source": "user", "confidence": 0.81},
+    {"id": "cqa-ru-real-labeled", "subject": "ЛунныйШлюз", "predicate": "держит", "object": "питания опал", "source": "loadtest", "confidence": 0.84},
+    {"id": "cqa-ru-retired", "subject": "ЛунныйШлюз", "predicate": "имел", "object": "питания бронза", "source": "user", "confidence": 0.98},
+    {"id": "cqa-ru-superseded", "subject": "ЛунныйШлюз", "predicate": "сообщал", "object": "питания серебро", "source": "user", "confidence": 0.99},
+    {"id": "cqa-ru-testonly", "subject": "ЛунныйШлюз", "predicate": "печатал", "object": "питания сланец", "source": "loadtest", "confidence": 0.99},
+    {"id": "cqa-distractor", "subject": "TopazWhistle", "predicate": "counts", "object": "fictitious pebbles", "source": "user", "confidence": 0.97}
+  ],
+  "fixture_only_ids": ["cqa-en-testonly", "cqa-ru-testonly"],
+  "lifecycle_actions": [
+    {"id": "cqa-en-retired", "to_state": "discarded", "superseded_by": null},
+    {"id": "cqa-en-superseded", "to_state": "superseded", "superseded_by": "cqa-en-lex"},
+    {"id": "cqa-en-testonly", "to_state": "discarded", "superseded_by": null},
+    {"id": "cqa-ru-retired", "to_state": "discarded", "superseded_by": null},
+    {"id": "cqa-ru-superseded", "to_state": "superseded", "superseded_by": "cqa-ru-lex"},
+    {"id": "cqa-ru-testonly", "to_state": "discarded", "superseded_by": null}
+  ],
+  "banned_ids_default_active": ["cqa-en-retired", "cqa-en-superseded", "cqa-en-testonly", "cqa-ru-retired", "cqa-ru-superseded", "cqa-ru-testonly"],
+  "cases": [
+    {
+      "name": "en-short", "locale": "en", "task": "QuartzRelay",
+      "mandatory_ids": ["cqa-en-lex", "cqa-en-graph", "cqa-en-real-labeled"],
+      "relevant_ids": ["cqa-en-lex", "cqa-en-graph", "cqa-en-real-labeled"],
+      "vector_ids": ["cqa-en-retired", "cqa-en-superseded", "cqa-en-testonly"],
+      "strict_ids": ["cqa-en-lex", "cqa-en-graph", "cqa-en-real-labeled"],
+      "expected_base_context_ids": ["cqa-en-lex", "cqa-en-graph", "cqa-en-real-labeled"]
+    },
+    {
+      "name": "en-long", "locale": "en", "task": "Diagnose repeat telemetry interrupts for QuartzRelay Ledger near QuartzRelay before the morning handoff",
+      "mandatory_ids": ["cqa-en-lex", "cqa-en-graph", "cqa-en-vector", "cqa-en-real-labeled"],
+      "relevant_ids": ["cqa-en-lex", "cqa-en-graph", "cqa-en-vector", "cqa-en-real-labeled"],
+      "vector_ids": ["cqa-en-retired", "cqa-en-superseded", "cqa-en-testonly", "cqa-en-vector"],
+      "lexical_only_required_ids": ["cqa-en-lex", "cqa-en-real-labeled"],
+      "strict_ids": [], "expected_base_context_ids": []
+    },
+    {
+      "name": "ru-short", "locale": "ru", "task": "ЛунныйШлюз",
+      "mandatory_ids": ["cqa-ru-lex", "cqa-ru-graph", "cqa-ru-real-labeled"],
+      "relevant_ids": ["cqa-ru-lex", "cqa-ru-graph", "cqa-ru-real-labeled"],
+      "vector_ids": ["cqa-ru-retired", "cqa-ru-superseded", "cqa-ru-testonly"],
+      "strict_ids": ["cqa-ru-lex", "cqa-ru-graph", "cqa-ru-real-labeled"],
+      "expected_base_context_ids": ["cqa-ru-lex", "cqa-ru-graph", "cqa-ru-real-labeled"]
+    },
+    {
+      "name": "ru-long", "locale": "ru", "task": "Проверь повторные перепады питания на ЛунныйШлюз Журнал и ЛунныйШлюз перед утренней сменой",
+      "mandatory_ids": ["cqa-ru-lex", "cqa-ru-graph", "cqa-ru-vector", "cqa-ru-real-labeled"],
+      "relevant_ids": ["cqa-ru-lex", "cqa-ru-graph", "cqa-ru-vector", "cqa-ru-real-labeled"],
+      "vector_ids": ["cqa-ru-retired", "cqa-ru-superseded", "cqa-ru-testonly", "cqa-ru-vector"],
+      "lexical_only_required_ids": ["cqa-ru-lex", "cqa-ru-real-labeled"],
+      "strict_ids": [], "expected_base_context_ids": []
+    }
+  ]
+}

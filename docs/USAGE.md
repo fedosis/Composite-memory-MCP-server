@@ -105,7 +105,11 @@ Extract knowledge from raw text. Runs all extractors, stores results, and queues
 ```
 
 ### get_context
-Retrieve relevant context for a task. Searches facts + graph.
+Retrieve active facts and decisions for a task. The configured runtime can use
+vector and graph matches to find additional facts, but returns only claims verified
+in SQLite. If the full task and exact-subject searches find no facts, context
+can try up to four words from the task. The separate `search` tool still uses
+its strict matching rules.
 
 | Param | Type | Required |
 |-------|------|----------|
@@ -115,7 +119,7 @@ Retrieve relevant context for a task. Searches facts + graph.
 
 ```
 → get_context(task="deploy database")
-← {"facts": [...], "decisions": [...], "entities": [...], "warnings": []}
+← {"facts": [...], "decisions": [...], "total": 7}
 ```
 
 ### graph_search
@@ -139,17 +143,44 @@ Entity lookup, neighbor traversal, and pathfinding.
 ```
 
 ### route
-Hybrid 4-stage router: RulesEngine → SemanticRouter → GraphRouter → LLM fallback.
+Hybrid route accepts `query` and optional `top_k` (an integer from 1 through 100; default 10).
+It merges keyword, semantic, and graph candidates into at most `top_k` ranked rows.
+The response includes both `all_results` and `ranked_results` as identical ordered
+row arrays; `sources` counts the rows retained in that response. When `top_k` is
+at least 3, the router first tries to retain a row from each available source,
+then fills remaining slots by rank.
 
 | Param | Type | Required |
 |-------|------|----------|
 | query | str | yes |
+| top_k | int | no (1–100; default 10) |
 
 ```
-→ route(query="deploy PostgreSQL")
-← {"stage": "graph_router", "result": {...}, "confidence": 0.75, 
-    "fallthrough_path": ["rules", "semantic", "graph"]}
+→ route(query="deploy PostgreSQL", top_k=3)
+← {"stage": 1, "route": "fts", "all_results": [...], "ranked_results": [...],
+    "sources": {"fts": 1, "semantic": 1, "graph": 1}, "total": 3}
 ```
+
+Route graph lookup is a bounded prefix of the loaded graph: at most 500 node
+visits and `4 * min(100, 2 * top_k)` edge/bucket visits, with path expansion
+disabled. A large graph may therefore omit a matching node or relation beyond
+the sampled prefix. This partial degradation applies only to route; strict
+`graph_search` and strict `search` retain their existing behavior. The encoded
+route tool-result JSON is capped at 65,536 UTF-8 bytes, counting both aliases.
+If no complete row fits, route returns `{"error":"E_FRAME"}` rather than
+truncating a claim. Invalid `top_k` returns `{"error":"E_VALIDATION"}`; a
+graph backend failure returns `{"error":"E_GRAPH_BACKEND"}`. Empty results
+without a rule match retain the existing LLM-fallback response.
+
+Each ranked row's `score` is retrieval relevance; `confidence` is a separate
+claim-confidence value, not a ranking score. Route sets confidence to `null`
+when the source has no explicit valid value; high relevance (including `1.0`)
+does not imply high or verified claim confidence. Confidence does not establish
+verification or lifecycle state: those remain distinct claim fields and
+processes. Canonical FTS confidence is retained when available, while graph
+projections without a canonical claim confidence remain unknown. This change
+does not alter standalone `semantic_search`, which continues to return its raw
+backend scores and payloads.
 
 ### audit
 Memory health report.

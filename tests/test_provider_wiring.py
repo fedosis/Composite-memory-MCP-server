@@ -1829,7 +1829,7 @@ async def test_s3_07_server_remember_normal_path_keeps_graph_sync(seam02_composi
     "tool_name,args,dependency",
     [
         ("add_relation_tool", {"source_id": "a", "target_id": "b", "relation_type": "supports"}, "graph_router"),
-        ("invalidate_tool", {"memory_id": "m", "memory_type": "fact", "reason": "test"}, "lifecycle"),
+        ("invalidate_tool", {"memory_id": "sql-fact", "memory_type": "fact", "reason": "test"}, "optional_graph"),
         ("route_tool", {"query": "x"}, "hybrid_router"),
         ("audit_tool", {}, "audit"),
         ("set_belief_tool", {"proposition": "x"}, "sqlite"),
@@ -1840,9 +1840,29 @@ async def test_s3_07_server_remember_normal_path_keeps_graph_sync(seam02_composi
 async def test_s3_07_server_projection_tool_returns_stable_error(
     seam02_composition, tool_name, args, dependency, monkeypatch
 ):
+    from memory_server.models import Fact
     from memory_server.transports import mcp_stdio
 
-    async with seam02_composition(overrides=_composition_overrides()) as composition:
+    overrides = _composition_overrides()
+    if dependency == "optional_graph":
+        overrides = {**overrides, "graph": lambda runtime: None}
+    async with seam02_composition(overrides=overrides) as composition:
+        if dependency == "optional_graph":
+            assert composition.runtime.dependencies.graph is None
+            provider = composition.runtime.dependencies.sqlite
+            fact = await provider.create_fact(
+                Fact(id=args["memory_id"], subject="SQLite", predicate="stores", object="facts")
+            )
+            result = json.loads(await mcp_stdio.invalidate_tool(**args))
+            assert result["memory"]["id"] == fact.id
+            assert result["memory"]["lifecycle_state"] == "discarded"
+            assert result["event"]["from_state"] == "active"
+            assert result["event"]["to_state"] == "discarded"
+            retired = await provider.get_fact(fact.id)
+            assert retired is not None and retired.lifecycle_state == "discarded"
+            assert retired.version == fact.version + 1
+            return
+
         failure = _projection_failure()
         if dependency == "graph_router":
             def unavailable_node(*args, **kwargs):
@@ -1853,8 +1873,6 @@ async def test_s3_07_server_projection_tool_returns_stable_error(
         elif dependency == "hybrid_router":
             router = await composition.get_hybrid_router()
             monkeypatch.setattr(router, "route", failure)
-        elif dependency == "lifecycle":
-            monkeypatch.setattr(composition.app.lifecycle, "transition", failure)
         elif dependency == "audit":
             monkeypatch.setattr(composition.app.audit, "audit", failure)
         else:

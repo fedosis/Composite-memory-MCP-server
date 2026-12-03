@@ -2851,7 +2851,7 @@ async def test_relation_b_counts_and_frozen_boundaries(relations):
     }
     assert {spec.operation for spec in state.mutation_specs} == writes, marker
     assert set(state.deps.ports) == {spec.operation for spec in state.specs} | writes | {"jobs.get"}, marker
-    base = "2896fae938feb904cdb70f7461a1b9fcc26cf6f5"
+    base = "009a38fccf805c11508920b2111a5c24e51341f6"
     paths = {
         "storage/outbox_worker.py": (
             "_blocking",
@@ -2861,6 +2861,7 @@ async def test_relation_b_counts_and_frozen_boundaries(relations):
             "_process_index_skill",
             "_process_index_belief",
             "_poll_once",
+            "_process_entry",
         ),
         "src/memory_server/providers/graph_provider.py": (
             "get_edge",
@@ -2874,24 +2875,18 @@ async def test_relation_b_counts_and_frozen_boundaries(relations):
         ),
     }
     for path, names in paths.items():
-        original = subprocess.check_output(["git", "show", f"{base}:{path}"], cwd=ROOT, text=True)
-        current = (ROOT / path).read_text()
+        original = ast.parse(subprocess.check_output(["git", "show", f"{base}:{path}"], cwd=ROOT))
+        current = ast.parse((ROOT / path).read_bytes())
         for name in names:
-
-            def source(value):
-                node = next(
+            def function(tree):
+                (node,) = (
                     n
-                    for n in ast.walk(ast.parse(value))
+                    for n in ast.walk(tree)
                     if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name
                 )
-                return "".join(value.splitlines(keepends=True)[node.lineno - 1 : node.end_lineno])
+                return ast.dump(node, include_attributes=False)
 
-            assert source(original) == source(current), (marker, path, name)
-    worker = (ROOT / "storage/outbox_worker.py").read_text()
-    frozen = subprocess.check_output(
-        ["git", "show", f"{base}:storage/outbox_worker.py"], cwd=ROOT, text=True
-    ).splitlines(keepends=True)[428:450]
-    assert "".join(frozen) in worker, marker
+            assert function(original) == function(current), (marker, path, name)
 
 
 async def _s16b_receipt_rounds(state, monkeypatch, *, live, rounds):

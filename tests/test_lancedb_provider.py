@@ -647,6 +647,75 @@ def _make_validation_store(path: Path, rows, dimension=3, table="memories"):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["describe", "validate", "staged_ids"], ids=["describe", "validate", "staged_ids"])
+async def test_b2_real_read_does_not_drain_writers(tmp_path, monkeypatch, reader):
+    import lancedb.table
+
+    from memory_server.projection_rebuild import _staged_ids
+
+    path = tmp_path / "db"
+    _make_validation_store(path, _validation_rows(["b", "a"]))
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append(True)
+        raise AssertionError("read attempted a writer drain")
+
+    for name in ("close_lsm_writers", "close_memwal_writers", "close_rte_writers"):
+        monkeypatch.setattr(lancedb.table.LanceTable, name, forbidden, raising=False)
+
+    digest = "7e18f737311b2dc3b2f269dd78396b0351f14fb66efa879f768cb23181883c78"
+    if reader == "describe":
+        result = await LanceDBProvider(
+            db_path=str(path), table="memories", metric="euclidean"
+        ).describe_collection()
+        assert (result.table, result.vector_size, result.row_count, result.metric, result.ids_digest) == (
+            "memories", 3, 2, "l2", digest
+        )
+    elif reader == "validate":
+        result = await LanceDBProvider(db_path=str(path), table="memories").validate_collection(
+            expected_ids={"a", "b"}, expected_vector_size=3
+        )
+        assert result.valid
+        assert result.duplicate_ids == () and result.errors == ()
+        assert result.ids_digest == digest
+    else:
+        assert await _staged_ids(path) == {"a", "b"}
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["describe", "validate"], ids=["describe", "validate"])
+async def test_b2_opened_read_preserves_failure(tmp_path, monkeypatch, reader):
+    import lancedb.table
+
+    from memory_server.providers.lancedb_provider import LanceValidation
+
+    path = tmp_path / "db"
+    _make_validation_store(path, _validation_rows(["b", "a"]))
+    failure = RuntimeError("b2 injected Arrow read failure")
+    calls = []
+
+    def fail_read(self, *args, **kwargs):
+        calls.append(True)
+        raise failure
+
+    monkeypatch.setattr(lancedb.table.LanceTable, "to_arrow", fail_read)
+    provider = LanceDBProvider(db_path=str(path), table="memories")
+    if reader == "describe":
+        with pytest.raises(RuntimeError) as raised:
+            await provider.describe_collection()
+        assert raised.value is failure
+    else:
+        result = await provider.validate_collection(expected_ids={"a", "b"}, expected_vector_size=3)
+        assert isinstance(result, LanceValidation)
+        assert result.valid is False
+        assert result.duplicate_ids == () and result.ids_digest == ""
+        assert result.errors == ("unreadable store: b2 injected Arrow read failure",)
+    assert calls == [True]
+
+
+@pytest.mark.asyncio
 async def test_s302_missing_store_refuses_without_creation(tmp_path):
     path = tmp_path / "missing"
     before = sorted(path.parent.iterdir())
@@ -722,9 +791,28 @@ async def test_s302_real_store_validation_cases(tmp_path, case):
             "subject": 3, "predicate": "p", "object": "o", "source": "test", "memory_type": "fact"
         })
     if case == "corrupt":
-        _make_validation_store(path, rows)
-        for manifest in (path / "memories.lance" / "_versions").glob("*.manifest"):
-            manifest.unlink()
+        from urllib.parse import unquote, urlsplit
+
+        table = _make_validation_store(path, rows)
+        uri = table.uri
+        del table
+        if uri.startswith("/"):
+            target = Path(uri)
+        else:
+            parts = urlsplit(uri)
+            assert parts.scheme == "file" and not (parts.netloc or parts.query or parts.fragment)
+            target = Path(unquote(parts.path, errors="strict"))
+        assert target.is_absolute() and target.resolve(strict=True) == target
+        assert target.is_dir() and target.is_relative_to(path.resolve()) and target != path.resolve()
+
+        manifests = sorted(target.rglob("*.manifest"))
+        assert manifests
+        assert all(
+            manifest.is_file() and manifest.resolve(strict=True) == manifest and manifest.stat().st_nlink == 1
+            for manifest in manifests
+        )
+        for manifest in manifests:
+            manifest.write_bytes(b"not-a-lance-manifest")
     else:
         _make_validation_store(path, rows, dimension=2 if case == "dimension" else 3)
     result = await LanceDBProvider(db_path=str(path), table="memories").validate_collection(
@@ -914,17 +1002,71 @@ class _RecHandle:
 @pytest.mark.asyncio
 async def test_runtime_submitter_is_used_for_connect_table_list_create_open(tmp_path, monkeypatch):
     import asyncio
-    calls, to_thread_calls, original = [], [], asyncio.to_thread
+    import sys
+
+    import lancedb
+    from lancedb.db import AsyncConnection, LanceDBConnection
+    from lancedb.table import sanitize_create_table
+
+    original = asyncio.to_thread
+    blocking_code = LanceDBProvider._blocking.__code__
+    vendor_create_code = AsyncConnection.create_table.__code__
+    calls = []
+    events = []
+
     async def submitter(fn, /, *args, kind, **kwargs):
-        calls.append((kind, getattr(fn, "__name__", None)))
-        return _RecHandle(fn(*args, **kwargs))
-    async def wrapped(fn, *args, **kwargs):
-        to_thread_calls.append(getattr(fn, "__name__", str(fn)))
-        return await original(fn, *args, **kwargs)
+        calls.append((kind, fn))
+        events.append(("submit", kind))
+        result = fn(*args, **kwargs)
+        events.append(("return", kind))
+        return _RecHandle(result)
+
+    async def wrapped(fn, /, *args, **kwargs):
+        caller = sys._getframe(1)
+        code, line = caller.f_code, caller.f_lineno
+        del caller
+        if code is blocking_code and line == 382:
+            events.append(("fallback",))
+            raise AssertionError("CMMS _blocking fallback used with a submitter")
+        pinned_vendor_call = code is vendor_create_code and 2713 <= line <= 2720 and fn is sanitize_create_table
+        events.append(("offload", pinned_vendor_call))
+        result = await original(fn, *args, **kwargs)
+        events.append(("offload-return", pinned_vendor_call))
+        return result
+
     monkeypatch.setattr(asyncio, "to_thread", wrapped)
-    await LanceDBProvider(db_path=str(tmp_path / "ldb"), table="memories", native_submitter=submitter)._get_table()
-    names = {kind for kind, _ in calls}
-    assert {"lancedb-connect", "lancedb-table_names", "lancedb-open_table"} <= names and to_thread_calls == []
+    provider = LanceDBProvider(db_path=str(tmp_path / "ldb"), table="memories", native_submitter=submitter)
+    table = await provider._get_table()
+    kinds = [
+        "lancedb-connect",
+        "lancedb-table_names",
+        "lancedb-create_table",
+        "lancedb-table_names",
+        "lancedb-open_table",
+    ]
+    assert [kind for kind, _ in calls] == kinds
+    assert calls[0][1] is lancedb.connect
+    db = provider._db
+    assert type(db) is LanceDBConnection
+    for (_, fn), method in zip(
+        calls[1:],
+        (
+            LanceDBConnection.table_names,
+            LanceDBConnection.create_table,
+            LanceDBConnection.table_names,
+            LanceDBConnection.open_table,
+        ),
+        strict=True,
+    ):
+        assert fn.__self__ is db and fn.__func__ is method
+    assert table.name == "memories"
+    expected_events = []
+    for kind in kinds:
+        expected_events.append(("submit", kind))
+        if kind == "lancedb-create_table":
+            expected_events.extend([("offload", True), ("offload-return", True)])
+        expected_events.append(("return", kind))
+    assert events == expected_events
 @pytest.mark.asyncio
 async def test_runtime_submitter_is_used_for_upsert_search_delete_describe_validate_optimize(tmp_path):
     calls = []

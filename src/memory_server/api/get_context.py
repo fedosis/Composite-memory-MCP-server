@@ -4,22 +4,114 @@ Scans facts and decisions for relevant information about the given task
 or subject and returns structured context to the agent.
 """
 
-from typing import Optional
+from __future__ import annotations
 
+import re
+from collections.abc import Awaitable, Callable
+from itertools import zip_longest
+from typing import TYPE_CHECKING, Any
+
+from sqlalchemy import text
 from storage.dedup import ACTIVE_LIFECYCLE_STATES, decision_dedup_key
 
-from memory_server.models import Decision
-from memory_server.providers.sqlite_provider import SQLiteProvider
+from memory_server.models import Decision, Fact
+from memory_server.router.ranking import RankMerger, RankResult
+
+if TYPE_CHECKING:
+    from memory_server.application.graph_service import GraphOutcome
+    from memory_server.providers.sqlite_provider import SQLiteProvider
+    from memory_server.router.embedding_router import SourceOutcome
+
+
+def _words(task: str) -> list[str]:
+    words = {}
+    for match in re.finditer(r"[^\W_]+", task, re.UNICODE):
+        word = match.group()
+        if 3 <= len(word) <= 48:
+            words.setdefault(word.casefold(), word)
+            if len(words) == 4:
+                break
+    return list(words.values())
+
+
+async def _lexical(repo, task, subject, *, limit, include_inactive, active_intent):
+    filters: dict[str, Any] = {"lifecycle_state": None if include_inactive else "active"}
+    if not include_inactive and task:
+        filters["context_order"] = True
+    facts = await repo.search(text=task or None, subject=subject, limit=limit, **filters)
+    if task and not subject:
+        facts += await repo.search(subject=task, limit=limit, **filters)
+    if not facts and active_intent:
+        words = _words(task)
+        if len(words) >= 2:
+            lanes = [await repo.search(text=word, subject=subject, limit=(limit + 3) // 4, **filters) for word in words]
+            facts = [fact for group in zip_longest(*lanes) for fact in group if fact is not None]
+    unique = {}
+    for fact in facts:
+        if subject is None or fact.subject == subject:
+            unique.setdefault(fact.id, fact)
+            if len(unique) == limit:
+                break
+    return list(unique.values())
+
+
+async def _canonical_facts(provider, session, facts, outcomes, *, subject, limit, candidates):
+    from memory_server.application.retrieval_candidates import hydrate_candidates, resolve_graph, resolve_semantic
+
+    lexical = {fact.id: fact for fact in facts}
+    expected = dict(lexical)
+
+    def eligible(state, confidence):
+        return state in ACTIVE_LIFECYCLE_STATES
+
+    semantic, graph = outcomes
+    batches = {"fts": [(f.id, rank.score) for f, rank in zip(facts, RankMerger.fts_from_facts(facts), strict=True)]}
+    for source, resolve, outcome in (("semantic", resolve_semantic, semantic), ("graph", resolve_graph, graph)):
+        batch = await resolve(
+            provider,
+            session,
+            outcome,
+            expected,
+            limit=candidates,
+            include_inactive=False,
+            eligible=eligible,
+            active_indexed=True,
+        )
+        batches[source] = sorted(
+            ((ident, score) for ident, score in batch if subject is None or expected[ident].subject == subject),
+            key=lambda hit: (-hit[1], hit[0]),
+        )
+    records = await hydrate_candidates(provider, session, batches, expected)
+    ranked_batches = [
+        [
+            RankResult(
+                content=f"fact:{ident}",
+                score=score,
+                source=source,
+                confidence=records[ident].memory["confidence"],
+                metadata={"id": ident},
+            )
+            for ident, score in batch
+            if records[ident].memory["lifecycle_state"] in ACTIVE_LIFECYCLE_STATES
+        ]
+        for source, batch in batches.items()
+    ]
+    ranked = RankMerger().merge(*ranked_batches)[:limit]
+    return [
+        lexical[ident] if ident in lexical else Fact.model_validate(records[ident].memory)
+        for ident in (result.metadata["id"] for result in ranked)
+    ]
 
 
 async def get_context(
     provider: SQLiteProvider,
     task: str,
-    subject: Optional[str] = None,
+    subject: str | None = None,
     max_results: int | None = None,
     include_inactive: bool = False,
     *,
     overfetch_factor: int | None = None,
+    context_sources: Callable[[str, int], Awaitable[tuple[SourceOutcome | None, GraphOutcome | None]]] | None = None,
 ) -> dict:
     """Retrieve structured context for a task.
 
@@ -41,7 +133,49 @@ async def get_context(
             max_results = settings.context_default_limit
         if overfetch_factor is None:
             overfetch_factor = settings.context_dedup_overfetch_factor
-    # Search facts by text (task) and optionally by subject
+    if type(max_results) is not int or not 1 <= max_results <= 100:
+        raise ValueError("E_VALIDATION")
+    decision_limit = max_results * min(max(overfetch_factor, 1), 4)
+    task = task if include_inactive else task[:4096]
+    if not callable(getattr(provider, "_get_session", None)):
+        if context_sources is not None:
+            from memory_server.application.errors import UnknownDependencyError
+
+            raise UnknownDependencyError("context SQLite session")
+        facts, decisions = await _legacy_reads(provider, task, subject, max_results, decision_limit, include_inactive)
+    else:
+        active_intent = not include_inactive and any(char.isalnum() for char in task)
+        candidates = min(100, 2 * max_results)
+        outcomes = await context_sources(task, candidates) if active_intent and context_sources else (None, None)
+        async with await provider._get_session() as session, session.begin():
+            # SQLAlchemy's logical begin alone does not establish SQLite read custody.
+            await session.execute(text("BEGIN"))
+            fact_repo = await provider._get_fact_repo(session)
+            decision_repo = await provider._get_decision_repo(session)
+            facts = await _lexical(
+                fact_repo,
+                task,
+                subject,
+                limit=candidates if active_intent else max_results,
+                include_inactive=include_inactive,
+                active_intent=active_intent,
+            )
+            if active_intent:
+                facts = await _canonical_facts(
+                    provider,
+                    session,
+                    facts,
+                    outcomes,
+                    subject=subject,
+                    limit=max_results,
+                    candidates=candidates,
+                )
+            decisions = await decision_repo.search(text=task or None, limit=decision_limit)
+    return _package(facts, decisions, max_results, include_inactive)
+
+
+async def _legacy_reads(provider, task, subject, max_results, decision_limit, include_inactive):
+    """Compatibility for non-SQLite callers without projection custody."""
     facts = await provider.search_facts(
         text=task if task else None,
         subject=subject,
@@ -62,14 +196,14 @@ async def get_context(
             if f.id not in existing_ids:
                 facts.append(f)
 
-    # Decisions: search by context text (Decision model has no subject field).
-    # Over-fetch so dedup below can still fill the budget: duplicate decisions
-    # (same context/choice ingested across turns) are collapsed to the most
-    # recent row instead of flooding the injected context block.
     decisions = await provider.search_decisions(
         text=task if task else None,
-        limit=max_results * overfetch_factor,
+        limit=decision_limit,
     )
+    return facts, decisions
+
+
+def _package(facts: list[Fact], decisions: list[Decision], max_results: int, include_inactive: bool) -> dict:
     if not include_inactive:
         decisions = [d for d in decisions if d.lifecycle_state in ACTIVE_LIFECYCLE_STATES]
     # Dedup by the NORMALIZED (context, choice) key — (context.strip(),

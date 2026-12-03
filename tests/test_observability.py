@@ -78,7 +78,7 @@ def test_error_counter_increments_on_exception():
     registry = prometheus_client.CollectorRegistry()
     collector = MetricsCollector(registry=registry)
     with pytest.raises(ValueError):
-        with collector.tool_call("search") as ctx:
+        with collector.tool_call("search") as _ctx:
             raise ValueError("test error")
 
     output = collector.generate_latest().decode("utf-8")
@@ -150,9 +150,9 @@ def test_generate_latest_prometheus_format():
     registry = prometheus_client.CollectorRegistry()
     collector = MetricsCollector(registry=registry)
     # Trigger some metrics
-    with collector.tool_call("search") as ctx:
+    with collector.tool_call("search") as _ctx:
         pass
-    with collector.tool_call("remember") as ctx:
+    with collector.tool_call("remember") as _ctx:
         with pytest.raises(ValueError):
             raise ValueError("error")
     collector.update_drift(3.0)
@@ -173,7 +173,7 @@ def test_generate_latest_prometheus_format():
     assert "sqlite_busy_events_total" in output
 
     # Verify # HELP lines exist
-    help_lines = [l for l in lines if l.startswith("# HELP")]
+    help_lines = [line for line in lines if line.startswith("# HELP")]
     assert len(help_lines) >= 3, f"Expected at least 3 HELP lines, got {len(help_lines)}"
 
 
@@ -181,7 +181,7 @@ def test_prometheus_format_parseable():
     """Prometheus output is parseable."""
     registry = prometheus_client.CollectorRegistry()
     collector = MetricsCollector(registry=registry)
-    with collector.tool_call("ping") as ctx:
+    with collector.tool_call("ping") as _ctx:
         pass
 
     output = collector.generate_latest().decode("utf-8")
@@ -212,7 +212,7 @@ def test_error_counter_no_increment_on_success():
     """Error counter is not incremented on successful tool calls."""
     registry = prometheus_client.CollectorRegistry()
     collector = MetricsCollector(registry=registry)
-    with collector.tool_call("search") as ctx:
+    with collector.tool_call("search") as _ctx:
         pass
 
     output = collector.generate_latest().decode("utf-8")
@@ -230,11 +230,11 @@ def test_latency_routed_to_correct_histogram():
     registry = prometheus_client.CollectorRegistry()
     collector = MetricsCollector(registry=registry)
 
-    with collector.tool_call("search") as ctx:
+    with collector.tool_call("search") as _ctx:
         pass
-    with collector.tool_call("remember") as ctx:
+    with collector.tool_call("remember") as _ctx:
         pass
-    with collector.tool_call("semantic_search") as ctx:
+    with collector.tool_call("semantic_search") as _ctx:
         pass
 
     output = collector.generate_latest().decode("utf-8")
@@ -245,9 +245,81 @@ def test_latency_routed_to_correct_histogram():
     assert "semantic_search_latency_ms_bucket" in output
 
     # Non-latency tool should NOT create a latency entry
-    with collector.tool_call("ping") as ctx:
+    with collector.tool_call("ping") as _ctx:
         pass
     output2 = collector.generate_latest().decode("utf-8")
     # There should be no histogram for ping
     # (it just goes through counter, not histogram)
     assert "search_latency_ms_bucket" in output2
+
+
+def test_quality_manual_error_counts_once(monkeypatch):
+    """Manual errors, raised errors, and cancellation finalize exactly once."""
+    import asyncio
+
+    from memory_server.evaluation import metrics
+
+    registry = prometheus_client.CollectorRegistry()
+    collector = MetricsCollector(registry=registry)
+    ticks = iter(value for _ in range(8) for value in (1.0, 1.025))
+    monkeypatch.setattr(metrics.time, "perf_counter", lambda: next(ticks))
+
+    with collector.tool_call("search"):
+        pass
+    with collector.tool_call("search") as ctx:
+        ctx["status"] = "error"
+    with pytest.raises(ValueError, match="known failure"):
+        with collector.tool_call("search") as ctx:
+            ctx["status"] = "error"
+            raise ValueError("known failure")
+    with pytest.raises(asyncio.CancelledError):
+        with collector.tool_call("search"):
+            raise asyncio.CancelledError("mcp cancellation")
+    with pytest.raises(asyncio.CancelledError):
+        with collector.tool_call("search") as ctx:
+            ctx["status"] = "error"
+            raise asyncio.CancelledError("explicit mcp error")
+
+    labels_success = {"tool": "search", "status": "success"}
+    labels_error = {"tool": "search", "status": "error"}
+    assert registry.get_sample_value("tool_calls_total", labels_success) == 2
+    assert registry.get_sample_value("tool_calls_total", labels_error) == 3
+    assert registry.get_sample_value("tool_error_total", {"tool": "search"}) == 3
+    assert registry.get_sample_value("search_latency_ms_count") == 5
+    assert registry.get_sample_value("search_latency_ms_sum") == pytest.approx(125.0)
+    mcp_output = collector.generate_latest().decode("utf-8")
+    for family in (
+        "native_tool_calls_total",
+        "native_tool_error_total",
+        "native_tool_latency_ms",
+        "native_writer_live_pending",
+        "native_writer_terminal_failed",
+        "native_writer_retry_waiting",
+        "native_writer_in_flight",
+    ):
+        assert family not in mcp_output
+
+    native_registry = prometheus_client.CollectorRegistry()
+    native = MetricsCollector(registry=native_registry)
+    with pytest.raises(asyncio.CancelledError):
+        with native.tool_call("search", transport="native_owner"):
+            raise asyncio.CancelledError("owner cancellation")
+    assert (
+        native_registry.get_sample_value(
+            "native_tool_calls_total",
+            {"transport": "native_owner", "operation": "search", "status": "error"},
+        )
+        == 1
+    )
+    assert (
+        native_registry.get_sample_value(
+            "native_tool_error_total", {"transport": "native_owner", "operation": "search"}
+        )
+        == 1
+    )
+    assert (
+        native_registry.get_sample_value(
+            "native_tool_latency_ms_count", {"transport": "native_owner", "operation": "search", "status": "error"}
+        )
+        == 1
+    )

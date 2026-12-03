@@ -2851,14 +2851,17 @@ def _s204_old_writer(database: str, ready, release) -> None:
     connection.close()
 
 
-def _s204_late_writer(database: str, delay: float) -> None:
-    time.sleep(delay)
-    for _ in range(3):
-        connection = sqlite3.connect(database)
+def _s204_late_writer(database: str, ready, release, committed) -> None:
+    ready.set()
+    if not release.wait(12):
+        raise TimeoutError("quiet-window writer was not released")
+    connection = sqlite3.connect(database)
+    try:
         connection.execute("insert into facts(id) values ('late')")
         connection.commit()
+    finally:
         connection.close()
-        time.sleep(1.0)
+    committed.set()
 
 
 def test_s204_missing_attestation_is_refused_by_every_entrypoint_independently(
@@ -2976,7 +2979,7 @@ def test_s204_apply_rejects_a_real_graph_active_writer_after_root_lock_success(
 
 
 def test_s204_apply_detects_a_source_written_during_the_quiet_interval(
-    tmp_path: Path, synthetic_storage_env
+    tmp_path: Path, synthetic_storage_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import multiprocessing
 
@@ -2985,16 +2988,54 @@ def test_s204_apply_detects_a_source_written_during_the_quiet_interval(
     home = tmp_path / "home"
     db_path = _seed_source_sql(home)
     request, plan = _s204_planned_request(home, db_path)
-    proc = multiprocessing.Process(target=_s204_late_writer, args=(str(db_path), 1.5))
+    ready = multiprocessing.Event()
+    release = multiprocessing.Event()
+    committed = multiprocessing.Event()
+    proc = multiprocessing.Process(target=_s204_late_writer, args=(str(db_path), ready, release, committed))
+    original_sleep = time.sleep
+    quiet_code = profile_migration._observe_across_quiet_interval.__code__
+    boundary_visits = 0
+    commit_witness = False
+
+    class QuietTime:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(time, name)
+
+        def sleep(self, interval: float) -> None:
+            nonlocal boundary_visits, commit_witness
+            caller = sys._getframe(1)
+            if caller.f_code is not quiet_code or caller.f_lineno != 2781:
+                original_sleep(interval)
+                return
+            boundary_visits += 1
+            assert boundary_visits == 1
+            assert ready.is_set() and not release.is_set() and not committed.is_set()
+            release.set()
+            original_sleep(interval)
+            commit_witness = committed.wait(8)
+            assert commit_witness, "quiet-window writer did not commit and close before the second sample"
+
     proc.start()
     try:
-        with pytest.raises(ValueError, match="E_SOURCE_CHANGED"):
-            apply_profile_migration(plan)
+        assert ready.wait(8), "quiet-window writer did not become ready"
+        with monkeypatch.context() as quiet_patch:
+            quiet_patch.setattr(profile_migration, "time", QuietTime())
+            with pytest.raises(ValueError, match="E_SOURCE_CHANGED"):
+                apply_profile_migration(plan)
+        assert boundary_visits == 1
+        assert commit_witness
     finally:
-        proc.join(12)
+        proc.join(2)
         if proc.is_alive():
             proc.terminate()
-    assert proc.exitcode == 0
+            proc.join(2)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(2)
+        assert not proc.is_alive(), "quiet-window writer was not reaped"
+        exitcode = proc.exitcode
+        proc.close()
+    assert exitcode == 0
 
 
 def test_s204_every_entrypoint_replans_independently_without_inherited_state(
@@ -4456,8 +4497,9 @@ def test_s206_the_engine_primitives_are_not_wired_into_the_public_entrypoints(
             profile_migration, name, _recorder(name, getattr(profile_migration, name))
         )
 
-    with pytest.raises(ValueError, match="E_SQLITE_SCHEMA"):
-        _s306_apply(plan, embedder=_s306_embedder())
+    with _s306_controlled_proc(tmp_path, monkeypatch):
+        with pytest.raises(ValueError, match="E_SQLITE_SCHEMA"):
+            _s306_apply(plan, embedder=_s306_embedder())
 
     assert "create_run_backup" in reached, "the public apply never reached the backup stage"
     assert "advance_manifest_checkpoint" in reached, "the forward state machine was never driven"
@@ -7939,6 +7981,30 @@ def _s306_accepts(name: str, parameter: str) -> bool:
     return parameter in inspect.signature(getattr(profile_migration, name)).parameters
 
 
+def _s306_controlled_proc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from contextlib import contextmanager
+
+    from tests.test_storage_lock import _s204_fake_proc, _s204_own_namespace
+
+    @contextmanager
+    def controlled():
+        proc = tmp_path / "s306-proc"
+        pid = 4243 if os.getpid() == 4242 else 4242
+        _s204_fake_proc(proc, pid, {3: "socket:[1]"}, namespace=_s204_own_namespace(), uid=os.getuid())
+        (proc / "locks").write_text("")
+        writer_inventory = profile_migration._writer_inventory
+
+        def inventory(plan, *, proc_root=profile_migration.DEFAULT_PROC_ROOT, exclude_pids=()):
+            root = proc if proc_root == profile_migration.DEFAULT_PROC_ROOT else proc_root
+            return writer_inventory(plan, proc_root=root, exclude_pids=exclude_pids)
+
+        with monkeypatch.context() as inventory_patch:
+            inventory_patch.setattr(profile_migration, "_writer_inventory", inventory)
+            yield
+
+    return controlled()
+
+
 def _s306_apply(plan: Any, *, embedder: Any = None) -> Any:
     """Call the PUBLIC apply, passing the embedder only if the signature takes one."""
     if _s306_accepts("apply_profile_migration", "embedder"):
@@ -8196,7 +8262,7 @@ def _s306_state(
 
 
 def test_s306_apply_reaches_complete_only_through_the_real_rebuilt_projections(
-    tmp_path: Path, synthetic_storage_env
+    tmp_path: Path, synthetic_storage_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Acceptance 1: snapshot -> backup -> staging -> rebuild -> verify -> publish -> reopen -> complete.
 
@@ -8211,7 +8277,8 @@ def test_s306_apply_reaches_complete_only_through_the_real_rebuilt_projections(
     legacy_vector = state["vector_prestate"]
     legacy_graph = state["graph_path"].read_bytes()
 
-    manifest = _s306_apply(plan, embedder=_s306_embedder())
+    with _s306_controlled_proc(tmp_path, monkeypatch):
+        manifest = _s306_apply(plan, embedder=_s306_embedder())
 
     assert manifest.checkpoint == "complete", manifest.failure
     assert manifest.status == "complete"
@@ -8784,12 +8851,10 @@ def _s306_crash_inside_publication(
     produced by the shipped primitive -- never a synthesised one.
     """
     state = _s306_state(tmp_path, monkeypatch, symlinked=symlinked)
-    _s306_fail_event(monkeypatch, "vector", event)
-    with pytest.raises(ValueError, match=S306_INJECTED):
-        _s306_apply(state["plan"], embedder=_s306_embedder())
-    # The crash state is produced; the injection is WITHDRAWN so that everything
-    # below runs against the shipped code and not against the fault injector.
-    monkeypatch.undo()
+    with monkeypatch.context() as fault_patch:
+        _s306_fail_event(fault_patch, "vector", event)
+        with pytest.raises(ValueError, match=S306_INJECTED):
+            _s306_apply(state["plan"], embedder=_s306_embedder())
     state["crashed_manifest"] = load_manifest(state["live"])
     assert state["crashed_manifest"].status == "failed"
     assert state["crashed_manifest"].checkpoint == "publishing"
@@ -8862,36 +8927,53 @@ def test_s306_rollback_after_a_crashed_publication_restores_the_exact_prestate(
     """
     env = synthetic_storage_env
     env.assert_injection()
-    state = _s306_crash_inside_publication(
-        tmp_path, monkeypatch, symlinked=symlinked, event="staging_published"
-    )
-    before_tree = state["vector_prestate"]
-    referent = None if state["external"] is None else _s208_tree(state["external"])
+    with monkeypatch.context() as inventory_patch:
+        if symlinked is False:
+            from tests.test_storage_lock import _s204_fake_proc, _s204_own_namespace
 
-    # DETAIL 10.5: the run's chain says "quarantined", the disk holds a published
-    # entry and no staged entry -- two readings, so only rollback may proceed.
-    # For the SYMLINKED layout the swap also consumed the final symlink, so the
-    # config-digest precondition fires FIRST (see the node below, which pins that
-    # limitation and names its owner); either way the run may not be resumed.
-    expected = "E_RESUME_CONFIG_CHANGED" if symlinked else "E_PUBLICATION_AMBIGUOUS"
-    with pytest.raises(ValueError, match=expected):
-        _s306_resume(state["live"], state["request"], embedder=_s306_embedder())
-    assert _s208_tree(state["vector_path"]) != before_tree, "the fixture did not actually publish"
+            # Controlled scanner input for this publication oracle, not host coverage.
+            proc = tmp_path / "s306-proc"
+            pid = 4243 if os.getpid() == 4242 else 4242
+            _s204_fake_proc(proc, pid, {3: "socket:[1]"}, namespace=_s204_own_namespace(), uid=os.getuid())
+            (proc / "locks").write_text("")
+            writer_inventory = profile_migration._writer_inventory
 
-    rollback = getattr(profile_migration, "rollback_profile_migration")
-    rolled = rollback(state["live"], state["request"])
+            def inventory(plan, *, proc_root=profile_migration.DEFAULT_PROC_ROOT, exclude_pids=()):
+                root = proc if proc_root == profile_migration.DEFAULT_PROC_ROOT else proc_root
+                return writer_inventory(plan, proc_root=root, exclude_pids=exclude_pids)
 
-    assert rolled is not None
-    assert load_manifest(state["live"]).status == "rolled_back"
-    assert _s208_tree(state["vector_path"]) == before_tree, "the restored pre-state is not byte-exact"
-    assert _s208_tree(state["graph_path"]) == state["graph_prestate"]
-    if symlinked:
-        assert os.path.islink(state["vector_path"])
-        assert os.readlink(state["vector_path"]) == str(state["external"])
-        assert _s208_tree(state["external"]) == referent
-    else:
-        assert not os.path.islink(state["vector_path"])
-    assert hashlib.sha256(state["db_path"].read_bytes()).hexdigest() == state["source_sha"]
+            inventory_patch.setattr(profile_migration, "_writer_inventory", inventory)
+
+        state = _s306_crash_inside_publication(
+            tmp_path, monkeypatch, symlinked=symlinked, event="staging_published"
+        )
+        before_tree = state["vector_prestate"]
+        referent = None if state["external"] is None else _s208_tree(state["external"])
+
+        # DETAIL 10.5: the run's chain says "quarantined", the disk holds a published
+        # entry and no staged entry -- two readings, so only rollback may proceed.
+        # For the SYMLINKED layout the swap also consumed the final symlink, so the
+        # config-digest precondition fires FIRST (see the node below, which pins that
+        # limitation and names its owner); either way the run may not be resumed.
+        expected = "E_RESUME_CONFIG_CHANGED" if symlinked else "E_PUBLICATION_AMBIGUOUS"
+        with pytest.raises(ValueError, match=expected):
+            _s306_resume(state["live"], state["request"], embedder=_s306_embedder())
+        assert _s208_tree(state["vector_path"]) != before_tree, "the fixture did not actually publish"
+
+        rollback = getattr(profile_migration, "rollback_profile_migration")
+        rolled = rollback(state["live"], state["request"])
+
+        assert rolled is not None
+        assert load_manifest(state["live"]).status == "rolled_back"
+        assert _s208_tree(state["vector_path"]) == before_tree, "the restored pre-state is not byte-exact"
+        assert _s208_tree(state["graph_path"]) == state["graph_prestate"]
+        if symlinked:
+            assert os.path.islink(state["vector_path"])
+            assert os.readlink(state["vector_path"]) == str(state["external"])
+            assert _s208_tree(state["external"]) == referent
+        else:
+            assert not os.path.islink(state["vector_path"])
+        assert hashlib.sha256(state["db_path"].read_bytes()).hexdigest() == state["source_sha"]
 
 
 def test_s306_a_post_swap_replan_of_a_consumed_final_symlink_is_refused_by_the_config_digest(

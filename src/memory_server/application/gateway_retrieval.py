@@ -13,7 +13,6 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Protocol
-from uuid import NAMESPACE_DNS, uuid5
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -21,6 +20,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from memory_server.application.contracts import ContextCommand, GraphSearchCommand, SemanticSearchCommand
 from memory_server.application.errors import UnknownDependencyError
 from memory_server.application.memory_read_service import project_for_caller
+from memory_server.application.retrieval_candidates import (
+    CandidateReadError,
+    hydrate_candidates,
+    resolve_graph,
+    resolve_semantic,
+)
+from memory_server.application.retrieval_candidates import finite_number as _finite_number
 from memory_server.application.retrieval_trace import _contribution, _ObserverTap, _safe_id
 from memory_server.gateway_contracts import dto as d
 from memory_server.gateway_contracts.ports import ProfileSession, RetrievalPort, TracePort
@@ -31,15 +37,6 @@ from memory_server.transports.http.errors import HttpError, error_code
 
 _SAFE_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)*")
 _ACTIVE = frozenset(("candidate", "validated", "active"))
-
-
-def _finite_number(value):
-    if type(value) not in (int, float):
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
 
 
 def _masked(value):
@@ -257,7 +254,13 @@ class GatewayRetrievalPort(RetrievalPort):
                 raise HttpError("E_RUNTIME_NOT_READY")
             if command.operation == "search":
                 return await self._search(ctx, command.payload, resources, observer)
-            return await self._context(ctx, command.payload, retrieval, resources, observer)
+            try:
+                async with asyncio.timeout_at(ctx.deadline):
+                    return await self._context(ctx, command.payload, retrieval, resources, observer)
+            except TimeoutError:
+                raise HttpError("E_TIMEOUT") from None
+            except CandidateReadError as exc:
+                raise HttpError(exc.code) from None
 
     async def _search(self, ctx, query, resources, observer=None):
         if query.filters.memory_types and "fact" not in query.filters.memory_types:
@@ -399,104 +402,39 @@ class GatewayRetrievalPort(RetrievalPort):
             and (filters.min_confidence is None or confidence >= filters.min_confidence)
         )
 
-    async def _resolve_rows(self, query, provider, session, triples, expected):
-        rows = await provider.resolve_fact_rows(session, triples, include_inactive=query.include_inactive)
-        seen, groups = set(), {triple: [] for triple in triples}
-        for row in rows:
-            triple = (row.subject, row.predicate, row.object)
-            if (
-                triple not in groups
-                or type(row.id) is not str
-                or not row.id
-                or row.id in seen
-                or not _finite_number(row.confidence)
-                or not isinstance(row.created_at, datetime)
-            ):
-                raise HttpError("E_INTERNAL")
-            seen.add(row.id)
-            prior = expected.get(row.id)
-            fields = ("subject", "predicate", "object", "lifecycle_state", "confidence")
-            if prior is not None and any(getattr(prior, field) != getattr(row, field) for field in fields):
-                raise HttpError("E_INTERNAL")
-            expected[row.id] = row
-            groups[triple].append(row)
-        return groups
-
     async def _resolve_semantic(self, query, provider, session, outcome, expected):
-        if outcome is None or outcome.state != "ok":
-            return []
-        valid = []
-        for hit in outcome.results:
-            if type(hit) is not dict or type(hit.get("payload")) is not dict:
-                continue
-            payload, ident, score = hit["payload"], hit.get("id"), hit.get("score")
-            triple = tuple(payload.get(field) for field in ("subject", "predicate", "object"))
-            if (
-                payload.get("memory_type") != "fact"
-                or type(ident) is not str
-                or not ident
-                or any(type(value) is not str or not value for value in triple)
-                or not _finite_number(score)
-            ):
-                continue
-            valid.append((ident, float(score), triple))
-        triples = tuple(dict.fromkeys(item[2] for item in valid))
-        groups = await self._resolve_rows(query, provider, session, triples, expected)
-        candidates = {}
-        for ident, score, triple in valid:
-            matched = [row for row in groups[triple] if str(uuid5(NAMESPACE_DNS, f"fact:{row.id}")) == ident]
-            if len(matched) > 1:
-                raise HttpError("E_INTERNAL")
-            if matched:
-                row = matched[0]
-                if self._eligible_fact(query, row.lifecycle_state, row.confidence):
-                    candidates[row.id] = max(score, candidates.get(row.id, -math.inf))
-        return list(candidates.items())[: query.limit]
+        try:
+            return await resolve_semantic(
+                provider,
+                session,
+                outcome,
+                expected,
+                limit=query.limit,
+                include_inactive=query.include_inactive,
+                eligible=lambda state, confidence: self._eligible_fact(query, state, confidence),
+            )
+        except CandidateReadError as exc:
+            raise HttpError(exc.code) from None
 
     async def _resolve_graph(self, query, provider, session, outcome, expected):
-        if outcome is None or outcome.state != "ok":
-            return []
-        triples = []
-        seen = set()
-        for relation in outcome.relations:
-            if type(relation) is not dict:
-                continue
-            triple = tuple(relation.get(field) for field in ("source_name", "relation", "target_name"))
-            if any(type(value) is not str or not value for value in triple) or triple in seen:
-                continue
-            seen.add(triple)
-            if len(triples) < query.limit:
-                triples.append(triple)
-        groups = await self._resolve_rows(query, provider, session, tuple(triples), expected)
-        candidates = {}
-        for triple in triples:
-            for row in groups[triple]:
-                if self._eligible_fact(query, row.lifecycle_state, row.confidence):
-                    candidates.setdefault(row.id, 0.8)
-        return list(candidates.items())[: query.limit]
+        try:
+            return await resolve_graph(
+                provider,
+                session,
+                outcome,
+                expected,
+                limit=query.limit,
+                include_inactive=query.include_inactive,
+                eligible=lambda state, confidence: self._eligible_fact(query, state, confidence),
+            )
+        except CandidateReadError as exc:
+            raise HttpError(exc.code) from None
 
     async def _hydrate_candidates(self, query, provider, session, batches, expected):
-        ids = tuple(dict.fromkeys(ident for batch in batches.values() for ident, _ in batch))
-        if len(ids) > 300:
-            raise HttpError("E_INTERNAL")
-        records = {}
-        for start in range(0, len(ids), 100):
-            chunk = ids[start : start + 100]
-            hydrated = await provider.read_fact_records(session, chunk)
-            for record in hydrated:
-                key = (record.memory_type, record.memory["id"])
-                if key[0] != "fact" or key[1] not in chunk or key[1] in records:
-                    raise HttpError("E_INTERNAL")
-                row = expected[key[1]]
-                if any(
-                    record.memory[field] != getattr(row, field)
-                    for field in ("subject", "predicate", "object", "lifecycle_state", "confidence")
-                ):
-                    raise HttpError("E_INTERNAL")
-                records[key[1]] = record
-            if any(ident not in records for ident in chunk):
-                raise HttpError("E_STORAGE")
-        return records
+        try:
+            return await hydrate_candidates(provider, session, batches, expected)
+        except CandidateReadError as exc:
+            raise HttpError(exc.code) from None
 
     async def _search_sources(self, ctx, query, resources, retrieval, scope, custody, observer=None, outcomes=None):
         self._deadline(ctx)

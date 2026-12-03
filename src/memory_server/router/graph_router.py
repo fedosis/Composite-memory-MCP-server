@@ -26,8 +26,7 @@ def _valid_triple(t) -> bool:
     ``"\\u2003"``). Extra keys are allowed and ignored.
     """
     return isinstance(t, dict) and all(
-        isinstance(v, str) and v.strip()
-        for v in (t.get("subject"), t.get("predicate"), t.get("object"))
+        isinstance(v, str) and v.strip() for v in (t.get("subject"), t.get("predicate"), t.get("object"))
     )
 
 
@@ -70,12 +69,14 @@ class GraphRouter:
         matched: list[dict[str, Any]] = []
         for node in self._graph.get_all_nodes():
             if node.name.lower() in text_lower or node.id.lower() in text_lower:
-                matched.append({
-                    "id": node.id,
-                    "name": node.name,
-                    "type": node.type,
-                    "attributes": node.attributes,
-                })
+                matched.append(
+                    {
+                        "id": node.id,
+                        "name": node.name,
+                        "type": node.type,
+                        "attributes": node.attributes,
+                    }
+                )
         return matched
 
     # --- Query ---
@@ -113,14 +114,16 @@ class GraphRouter:
                 rel_key = f"{edge.source_id}:{edge.target_id}:{edge.relation}"
                 if rel_key not in seen_rel:
                     seen_rel.add(rel_key)
-                    relations.append({
-                        "source_id": edge.source_id,
-                        "source_name": entity["name"],
-                        "relation": edge.relation,
-                        "target_id": neighbor_node.id,
-                        "target_name": neighbor_node.name,
-                        "target_type": neighbor_node.type,
-                    })
+                    relations.append(
+                        {
+                            "source_id": edge.source_id,
+                            "source_name": entity["name"],
+                            "relation": edge.relation,
+                            "target_id": neighbor_node.id,
+                            "target_name": neighbor_node.name,
+                            "target_type": neighbor_node.type,
+                        }
+                    )
 
         # Pathfinding when multiple entities are mentioned
         paths: list[list[dict[str, Any]]] = []
@@ -133,10 +136,7 @@ class GraphRouter:
                         max_depth=self._max_path_depth,
                     )
                     for p in found_paths:
-                        paths.append([
-                            {"id": n.id, "name": n.name, "type": n.type}
-                            for n in p
-                        ])
+                        paths.append([{"id": n.id, "name": n.name, "type": n.type} for n in p])
 
         return {
             "entities": entities,
@@ -152,6 +152,7 @@ class GraphRouter:
         max_edges: int,
         max_pairs: int,
         max_depth: int,
+        partial: bool = False,
     ) -> dict[str, Any]:
         """Run the opt-in cumulative-budget graph traversal."""
         limits = (
@@ -166,20 +167,23 @@ class GraphRouter:
             if value > hard_cap:
                 raise GraphBudgetExceeded(dimension, hard_cap, value)
 
-        with _graph_provider._bounded_traversal(
-            max_nodes, max_edges, max_pairs, max_depth
-        ):
-            entities = self._extract_entities_bounded(text)
+        with _graph_provider._bounded_traversal(max_nodes, max_edges, max_pairs, max_depth):
+            entities = self._extract_entities_bounded(text, partial=partial)
             relations: list[dict[str, Any]] = []
             seen_rel: set[str] = set()
             for entity in entities:
+                if partial and _graph_provider._remaining("edges") == 0:
+                    break
                 neighbors = self._graph.get_neighbors(
                     entity["id"],
                     edge_limit=_graph_provider._remaining("edges"),
+                    partial=partial,
                 )
                 for neighbor_node, edge in neighbors:
-                    if not all(type(getattr(edge, field, None)) is str and getattr(edge, field)
-                               for field in ("source_id", "target_id", "relation")):
+                    if not all(
+                        type(getattr(edge, field, None)) is str and getattr(edge, field)
+                        for field in ("source_id", "target_id", "relation")
+                    ):
                         continue
                     rel_key = (edge.source_id, edge.target_id, edge.relation)
                     if rel_key in seen_rel:
@@ -187,49 +191,57 @@ class GraphRouter:
                     seen_rel.add(rel_key)
                     source_node = self._graph.get_node(edge.source_id)
                     target_node = self._graph.get_node(edge.target_id)
-                    relations.append({
-                        "source_id": edge.source_id,
-                        "source_name": source_node.name if source_node else edge.source_id,
-                        "relation": edge.relation,
-                        "target_id": edge.target_id,
-                        "target_name": target_node.name if target_node else edge.target_id,
-                        "target_type": target_node.type if target_node else "",
-                    })
+                    relations.append(
+                        {
+                            "source_id": edge.source_id,
+                            "source_name": source_node.name if source_node else edge.source_id,
+                            "relation": edge.relation,
+                            "target_id": edge.target_id,
+                            "target_name": target_node.name if target_node else edge.target_id,
+                            "target_type": target_node.type if target_node else "",
+                        }
+                    )
 
             paths: list[list[dict[str, Any]]] = []
-            for i in range(len(entities)):
-                for j in range(i + 1, len(entities)):
-                    _graph_provider._charge_pair()
-                    found_paths = self._graph.find_path(
-                        entities[i]["id"],
-                        entities[j]["id"],
-                        max_depth=max_depth,
-                        node_limit=_graph_provider._remaining("nodes"),
-                    )
-                    for path in found_paths:
-                        paths.append([
-                            {"id": node.id, "name": node.name, "type": node.type}
-                            for node in path
-                        ])
+            if not partial:
+                for i in range(len(entities)):
+                    for j in range(i + 1, len(entities)):
+                        _graph_provider._charge_pair()
+                        found_paths = self._graph.find_path(
+                            entities[i]["id"],
+                            entities[j]["id"],
+                            max_depth=max_depth,
+                            node_limit=_graph_provider._remaining("nodes"),
+                        )
+                        for path in found_paths:
+                            paths.append([{"id": node.id, "name": node.name, "type": node.type} for node in path])
 
             return {"entities": entities, "relations": relations, "paths": paths}
 
-    def _extract_entities_bounded(self, text: str) -> list[dict[str, Any]]:
+    def _extract_entities_bounded(self, text: str, *, partial: bool = False) -> list[dict[str, Any]]:
+        if partial and (not text or not text.strip()):
+            return []
         text_lower = text.lower().strip()
         matched: list[dict[str, Any]] = []
-        for node in self._graph.get_all_nodes(
-            scan_limit=_graph_provider._remaining("nodes")
-        ):
-            if (type(getattr(node, "name", None)) is not str or not node.name
-                    or type(getattr(node, "id", None)) is not str or not node.id):
+        for node in self._graph.get_all_nodes(scan_limit=_graph_provider._remaining("nodes"), partial=partial):
+            if (
+                type(getattr(node, "name", None)) is not str
+                or not node.name
+                or type(getattr(node, "id", None)) is not str
+                or not node.id
+            ):
+                continue
+            if partial and (len(node.name) > 8192 or len(node.id) > 8192):
                 continue
             if node.name.lower() in text_lower or node.id.lower() in text_lower:
-                matched.append({
-                    "id": node.id,
-                    "name": node.name,
-                    "type": node.type,
-                    "attributes": node.attributes,
-                })
+                matched.append(
+                    {
+                        "id": node.id,
+                        "name": node.name,
+                        "type": node.type,
+                        "attributes": node.attributes,
+                    }
+                )
         return matched
 
     # --- Fact sync ---
@@ -302,10 +314,7 @@ class GraphRouter:
         # an invalid batch is rejected as a whole with no partial writes
         # (Card 2, AC2). None / non-list containers raise ValueError.
         if not isinstance(triples, list):
-            raise ValueError(
-                "sync_facts_batch expects a list of triples, "
-                f"got {type(triples).__name__}"
-            )
+            raise ValueError(f"sync_facts_batch expects a list of triples, got {type(triples).__name__}")
         if not triples:
             return
 
@@ -338,10 +347,7 @@ class GraphRouter:
                 if key in seen:
                     continue
                 seen.add(key)
-                if (
-                    self._graph.get_edge(source_id, target_id, relation=relation)
-                    is None
-                ):
+                if self._graph.get_edge(source_id, target_id, relation=relation) is None:
                     self._graph.add_edge(
                         source_id=source_id,
                         target_id=target_id,

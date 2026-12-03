@@ -255,21 +255,25 @@ class TestRankMerger:
         """A non-string payload ``content`` (e.g. ``5``) must not crash the
         whole batch: the bad hit resolves to subject/predicate/object and the
         valid hits survive unchanged (ROUTE-4/6)."""
-        results = RankMerger.semantic_from_qdrant([
-            {
-                "id": "bad",
-                "payload": {
-                    "content": 5,
-                    "subject": "X", "predicate": "is", "object": "Y",
+        results = RankMerger.semantic_from_qdrant(
+            [
+                {
+                    "id": "bad",
+                    "payload": {
+                        "content": 5,
+                        "subject": "X",
+                        "predicate": "is",
+                        "object": "Y",
+                    },
+                    "score": 0.9,
                 },
-                "score": 0.9,
-            },
-            {
-                "id": "good",
-                "payload": {"content": "valid content"},
-                "score": 0.8,
-            },
-        ])
+                {
+                    "id": "good",
+                    "payload": {"content": "valid content"},
+                    "score": 0.8,
+                },
+            ]
+        )
         assert len(results) == 2
         by_id = {r.metadata["id"]: r for r in results}
         # Bad hit isolated via the structured fallback (no crash, no empty).
@@ -282,9 +286,11 @@ class TestRankMerger:
     def test_semantic_nonstring_content_without_spo_falls_back(self):
         """Non-string content with no subject/predicate/object degrades to the
         placeholder without raising."""
-        results = RankMerger.semantic_from_qdrant([
-            {"id": "only-num", "payload": {"content": 5}, "score": 0.7},
-        ])
+        results = RankMerger.semantic_from_qdrant(
+            [
+                {"id": "only-num", "payload": {"content": 5}, "score": 0.7},
+            ]
+        )
         assert len(results) == 1
         assert results[0].content == "No content"
 
@@ -292,6 +298,7 @@ class TestRankMerger:
         """fts_from_facts should convert fact list to RankResults."""
         # Use a simple sync approach since we need inline facts
         from memory_server.models import Fact
+
         facts = [
             Fact(id="t1", subject="Docker", predicate="runs_on", object="OMV8"),
             Fact(id="t2", subject="Caddy", predicate="uses", object="Port 443"),
@@ -346,9 +353,11 @@ class TestRankMerger:
             ],
             "relations": [
                 {
-                    "source_id": "docker", "source_name": "Docker",
+                    "source_id": "docker",
+                    "source_name": "Docker",
                     "relation": "runs_on",
-                    "target_id": "omv8", "target_name": "OMV8",
+                    "target_id": "omv8",
+                    "target_name": "OMV8",
                     "target_type": "server",
                 },
             ],
@@ -527,3 +536,62 @@ class TestFTS5RouteIntegration:
         if result["stage"] < 4:
             for r in result["ranked_results"]:
                 assert 0.0 <= r["score"] <= 1.0, f"Score {r['score']} out of range"
+
+
+def test_quality_rank_confidence():
+    from types import SimpleNamespace
+
+    vector_cases = [
+        ({}, None),
+        ({"confidence": None}, None),
+        ({"confidence": 0.0}, 0.0),
+        ({"confidence": 0.72}, 0.72),
+        ({"confidence": True}, None),
+        ({"confidence": "0.72"}, None),
+        ({"confidence": float("nan")}, None),
+        ({"confidence": -0.01}, None),
+        ({"confidence": 1.01}, None),
+        ({"confidence": 10**1000}, None),
+    ]
+    for payload, expected in vector_cases:
+        row = RankMerger.semantic_from_qdrant(
+            [{"id": "vector", "score": 1.0, "payload": {"content": "unchanged", **payload}}]
+        )[0]
+        assert row.confidence == expected
+        assert row.score == 1.0
+        assert row.content == "unchanged"
+        if "confidence" not in payload:
+            assert "confidence" not in row.metadata
+        elif isinstance(payload["confidence"], float) and payload["confidence"] != payload["confidence"]:
+            assert row.metadata["confidence"] != row.metadata["confidence"]
+        else:
+            assert row.metadata["confidence"] == payload["confidence"]
+
+    fact = Fact(
+        id="canonical-confidence",
+        subject="Canonical",
+        predicate="has",
+        object="confidence",
+        confidence=0.63,
+    )
+    fts = RankMerger.fts_from_facts(
+        [fact, SimpleNamespace(id="missing-confidence", subject="Unknown", predicate="is", object="unknown")]
+    )
+    assert fts[0].confidence == 0.63
+    assert fts[1].confidence is None
+    assert fts[0].score == 1.0 and fts[1].score == 0.75
+
+    entity, relation = RankMerger.graph_from_router(
+        {
+            "entities": [{"id": "entity", "name": "Entity", "type": "node"}],
+            "relations": [{"source_name": "Entity", "relation": "links", "target_name": "Other"}],
+        }
+    )
+    assert entity.confidence is None and entity.score == 1.0
+    assert relation.confidence is None and relation.score == 0.8
+    assert entity.metadata["id"] == "entity"
+    assert relation.metadata["relation"] == "links"
+
+    default = RankResult(content="unknown confidence", score=1.0)
+    assert default.confidence is None
+    assert default.__dict__["confidence"] is None

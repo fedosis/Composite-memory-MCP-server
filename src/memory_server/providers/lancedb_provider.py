@@ -820,38 +820,33 @@ class LanceDBProvider:
         store-attested metadata; an index's distance type is not inferred here.
         """
         table_name = collection or self._table_name
-        db = None
-        table = None
-        try:
-            if not Path(self._db_path).is_dir():
-                raise FileNotFoundError(f"LanceDB store is missing: {self._db_path}")
-            if not _has_lancedb_manifest(Path(self._db_path)):
-                raise ValueError("LanceDB store has no manifest")
-            import lancedb
-            import pyarrow as pa
+        # Connection and table references are local to this materialized read.
+        if not Path(self._db_path).is_dir():
+            raise FileNotFoundError(f"LanceDB store is missing: {self._db_path}")
+        if not _has_lancedb_manifest(Path(self._db_path)):
+            raise ValueError("LanceDB store has no manifest")
+        import lancedb
+        import pyarrow as pa
 
-            db = await self._run(lancedb.connect, self._db_path)
-            table_list = await self._run(db.list_tables)
-            table_names = getattr(table_list, "tables", table_list)
-            if table_name not in table_names:
-                raise ValueError(f"table '{table_name}' is missing")
-            table = await self._run(db.open_table, table_name)
-            schema = table.schema
-            vector_field = schema.field("vector")
-            if not pa.types.is_fixed_size_list(vector_field.type):
-                raise ValueError("vector field is not fixed-size")
-            arrow = await self._run(table.to_arrow)
-            ids = [str(value) for value in arrow.column("id").to_pylist()]
-            return LanceCollectionDescription(
-                table=table_name,
-                vector_size=vector_field.type.list_size,
-                row_count=arrow.num_rows,
-                metric=self._metric,
-                ids_digest=self._ids_digest(ids),
-            )
-        finally:
-            if table is not None:
-                table.close_lsm_writers()
+        db = await self._run(lancedb.connect, self._db_path)
+        table_list = await self._run(db.list_tables)
+        table_names = getattr(table_list, "tables", table_list)
+        if table_name not in table_names:
+            raise ValueError(f"table '{table_name}' is missing")
+        table = await self._run(db.open_table, table_name)
+        schema = table.schema
+        vector_field = schema.field("vector")
+        if not pa.types.is_fixed_size_list(vector_field.type):
+            raise ValueError("vector field is not fixed-size")
+        arrow = await self._run(table.to_arrow)
+        ids = [str(value) for value in arrow.column("id").to_pylist()]
+        return LanceCollectionDescription(
+            table=table_name,
+            vector_size=vector_field.type.list_size,
+            row_count=arrow.num_rows,
+            metric=self._metric,
+            ids_digest=self._ids_digest(ids),
+        )
 
     async def validate_collection(
         self, *, expected_ids: AbstractSet[str], expected_vector_size: int
@@ -872,7 +867,6 @@ class LanceDBProvider:
         not persisted by LanceDB 0.34.0, so validation reports the provider's
         normalized metric expectation rather than claiming store proof of it.
         """
-        table = None
         errors: list[str] = []
         duplicate_ids: tuple[str, ...] = ()
         ids_digest = ""
@@ -929,9 +923,7 @@ class LanceDBProvider:
             return LanceValidation(not errors, duplicate_ids, ids_digest, tuple(errors))
         except Exception as exc:
             return LanceValidation(False, duplicate_ids, ids_digest, (f"unreadable store: {exc}",))
-        finally:
-            if table is not None:
-                table.close_lsm_writers()
+
 
     @staticmethod
     def _ids_digest(ids) -> str:

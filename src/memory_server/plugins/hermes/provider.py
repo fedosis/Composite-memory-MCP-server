@@ -18,7 +18,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
 
 import prometheus_client
 from storage.outbox import OutboxRepository
@@ -43,14 +43,13 @@ from memory_server.plugins.hermes.writer import WriterBacklogError, WriterQueue
 from memory_server.settings import get_settings
 from memory_server.storage_lock import RuntimeStorageLock, open_directory_nofollow
 
+if TYPE_CHECKING:
+    from memory_server.application.retrieval_service import RetrievalService
+
 logger = logging.getLogger(__name__)
 
-_outbox_pending = prometheus_client.Gauge(
-    "cmms_outbox_pending", "Pending outbox entries", registry=metrics_registry
-)
-_outbox_failed = prometheus_client.Gauge(
-    "cmms_outbox_failed", "Failed outbox entries", registry=metrics_registry
-)
+_outbox_pending = prometheus_client.Gauge("cmms_outbox_pending", "Pending outbox entries", registry=metrics_registry)
+_outbox_failed = prometheus_client.Gauge("cmms_outbox_failed", "Failed outbox entries", registry=metrics_registry)
 
 
 async def _update_outbox_metrics(provider: "HermesProvider") -> None:
@@ -58,6 +57,7 @@ async def _update_outbox_metrics(provider: "HermesProvider") -> None:
         repository = OutboxRepository(session)
         _outbox_pending.set(await repository.get_pending_count())
         _outbox_failed.set(await repository.get_failed_count())
+
 
 PROJECTION_MIGRATION_HINT = "Run `memory-server migrate-profile-storage` to rebuild unavailable projections."
 
@@ -67,11 +67,14 @@ def _projection_error(exc: BaseException) -> str | None:
     message = str(exc)
     if not message.startswith("E_PROJECTION_UNAVAILABLE"):
         return None
-    return json.dumps({
-        "error": "E_PROJECTION_UNAVAILABLE",
-        "message": message,
-        "hint": PROJECTION_MIGRATION_HINT,
-    })
+    return json.dumps(
+        {
+            "error": "E_PROJECTION_UNAVAILABLE",
+            "message": message,
+            "hint": PROJECTION_MIGRATION_HINT,
+        }
+    )
+
 
 # ---------------------------------------------------------------------------
 # Default config
@@ -110,6 +113,7 @@ def _bind_adapter_symbols(
     # Bind each name only while it is still this module's placeholder/stub so a
     # pre-initialize monkeypatch of a provider global survives initialize().
     import memory_server.transports.hermes as hermes_transport
+
     g = globals()
     if g["_get_loop"] is _stub_get_loop:
         g["_get_loop"] = hermes_transport._get_loop
@@ -126,7 +130,10 @@ def _bind_adapter_symbols(
 
 
 def _resolve_cmms_data_path(
-    provider: "HermesProvider", relative_path: str, *, env_var: str | None = None,
+    provider: "HermesProvider",
+    relative_path: str,
+    *,
+    env_var: str | None = None,
 ) -> Path:
     """Deprecated lookup shim: only known frozen members, never a path join."""
     layout = provider._storage_layout
@@ -191,10 +198,9 @@ async def _get_embedder(provider: "HermesProvider"):
 
 def _serialize_route_result(result: dict[str, Any]) -> str:
     """Serialize route results, converting RankResult objects to plain dicts."""
-    if isinstance(result, dict) and "all_results" in result:
-        result = dict(result)
-        result["all_results"] = [r.__dict__ for r in result["all_results"]]
-    return json.dumps(result)
+    from memory_server.router.hybrid_router import serialize_route_result
+
+    return serialize_route_result(result)
 
 
 async def _build_auditor(provider: "HermesProvider"):
@@ -274,11 +280,11 @@ class HermesProvider:
         # (step 5; None = regex mode — a VALUE, never substituted). Invariant:
         # whenever self._provider is non-None, self._extractor_runtime is
         # non-None; self._llm_extractor may legitimately be None.
-        self._settings: Any | None = None            # THE one Settings instance (step 2)
+        self._settings: Any | None = None  # THE one Settings instance (step 2)
         self._extractor_runtime: ExtractorRuntimeConfig | None = None  # frozen resolver result (step 4)
         self._llm_extractor: LLMExtractorFn | None = None  # cached callable or None (step 5)
-        self._outbox_stop_failed: bool = False       # fail-closed marker AND poison flag (§3)
-        self._cleanup_failed: bool = False           # close-failure marker (§3.1/§3.4 — T15)
+        self._outbox_stop_failed: bool = False  # fail-closed marker AND poison flag (§3)
+        self._cleanup_failed: bool = False  # close-failure marker (§3.1/§3.4 — T15)
         self._hermes_home: str = ""
         self._session_id: str = ""
         self._context_cache: dict[str, Any] = {}
@@ -311,9 +317,9 @@ class HermesProvider:
 
         Does NOT perform DB or network I/O — only checks importability.
         """
-        if self._outbox_stop_failed:                  # T12 poison guard (NEW)
+        if self._outbox_stop_failed:  # T12 poison guard (NEW)
             return False
-        if self._cleanup_failed:                      # T15/T17 CLOSE_FAILED guard (NEW)
+        if self._cleanup_failed:  # T15/T17 CLOSE_FAILED guard (NEW)
             return False
         runtime = getattr(getattr(self, "_bridge", None), "runtime", None)
         if runtime is not None and runtime.state == "FAILED":
@@ -324,6 +330,7 @@ class HermesProvider:
             return False
         try:
             import memory_server  # noqa: F401
+
             return True
         except ImportError:
             return False
@@ -339,14 +346,10 @@ class HermesProvider:
         if self._initialized:
             logger.debug("HermesProvider already initialized for session %s", session_id)
             return
-        if self._outbox_stop_failed:                  # T11 poison guard
-            raise RuntimeError(
-                "cannot re-initialize while outbox stop failed / live task retained"
-            )
-        if self._cleanup_failed:                      # T17 close-failed guard
-            raise RuntimeError(
-                "cannot re-initialize while cleanup failed / resources retained"
-            )
+        if self._outbox_stop_failed:  # T11 poison guard
+            raise RuntimeError("cannot re-initialize while outbox stop failed / live task retained")
+        if self._cleanup_failed:  # T17 close-failed guard
+            raise RuntimeError("cannot re-initialize while cleanup failed / resources retained")
 
         # Allow re-initialization after a previous shutdown / failed init.
         self._shut_down = False
@@ -382,19 +385,12 @@ class HermesProvider:
             db_url = self._storage_layout.sqlite.effective_url
 
             # STEP 4 — resolver EXACTLY once; frozen result cached.
-            self._extractor_runtime = resolve_extractor_settings(
-                self._config, self._settings
-            )
+            self._extractor_runtime = resolve_extractor_settings(self._config, self._settings)
 
             # STEP 5 — factory AT MOST once; callable or None cached.
-            self._llm_extractor = build_llm_extractor_from_cfg(
-                self._extractor_runtime, hermes_home=self._hermes_home
-            )
+            self._llm_extractor = build_llm_extractor_from_cfg(self._extractor_runtime, hermes_home=self._hermes_home)
 
-            start_outbox = (
-                not self._storage_layout.unavailable_projections
-                and _supports_background_outbox(db_url)
-            )
+            start_outbox = not self._storage_layout.unavailable_projections and _supports_background_outbox(db_url)
             config = _hermes_runtime_config(self._storage_layout, self._settings)
             hooks = HermesRuntimeHooks()
             hooks.bind_generation(self._bump_prefetch_generation)
@@ -430,7 +426,8 @@ class HermesProvider:
                 logging.WARNING
                 if self._storage_layout.compatibility or self._storage_layout.mode == "shared"
                 else logging.INFO,
-                "cmms.storage_layout %s", report,
+                "cmms.storage_layout %s",
+                report,
             )
         except Exception:
             logger.exception("HermesProvider: initialization failed — rolling back")
@@ -455,14 +452,12 @@ class HermesProvider:
         """Return the initialized SQLite provider or fail fast."""
         if self._outbox_stop_failed or self._cleanup_failed:
             raise RuntimeError(
-                "HermesProvider cleanup failed (close-failed); "
-                "resources retained — call shutdown() to retry"
+                "HermesProvider cleanup failed (close-failed); resources retained — call shutdown() to retry"
             )
         runtime = getattr(getattr(self, "_bridge", None), "runtime", None)
         if runtime is not None and runtime.state == "FAILED":
             raise RuntimeError(
-                "HermesProvider cleanup failed (close-failed); "
-                "resources retained — call shutdown() to retry"
+                "HermesProvider cleanup failed (close-failed); resources retained — call shutdown() to retry"
             )
         if self._provider is None:
             raise RuntimeError("HermesProvider is not initialized")
@@ -482,9 +477,7 @@ class HermesProvider:
             raise
         runtime = getattr(getattr(self, "_bridge", None), "runtime", None)
         retained = report is not None and (
-            report.lock_retained
-            or report.retained_resources
-            or (report.code not in {None, "E_RUNTIME_FLUSH_FAILED"})
+            report.lock_retained or report.retained_resources or (report.code not in {None, "E_RUNTIME_FLUSH_FAILED"})
         )
         if retained or (runtime is not None and runtime.state == "FAILED"):
             self._cleanup_failed = True
@@ -537,7 +530,7 @@ class HermesProvider:
         """
         if not self._provider:
             return
-        if self._cleanup_failed:                      # CLOSE_FAILED fail-closed guard (NEW)
+        if self._cleanup_failed:  # CLOSE_FAILED fail-closed guard (NEW)
             return
         effective_session = session_id or self._session_id
         try:
@@ -548,7 +541,10 @@ class HermesProvider:
 
             def _factory():
                 return self._queue_prefetch_async(
-                    query, session=effective_session, gen=gen, seq=seq,
+                    query,
+                    session=effective_session,
+                    gen=gen,
+                    seq=seq,
                     max_results=self._max_facts(),
                 )
 
@@ -591,7 +587,7 @@ class HermesProvider:
         """
         if not self._provider:
             return ""
-        if self._cleanup_failed:                      # CLOSE_FAILED fail-closed guard (NEW)
+        if self._cleanup_failed:  # CLOSE_FAILED fail-closed guard (NEW)
             return ""
 
         effective_session = session_id or self._session_id
@@ -602,11 +598,7 @@ class HermesProvider:
         cached = self._context_cache.get("prefetch")
         if isinstance(cached, dict):
             entry_text = cached.get("text", "")
-            if (
-                entry_text
-                and cached.get("query") == query
-                and cached.get("session") == effective_session
-            ):
+            if entry_text and cached.get("query") == query and cached.get("session") == effective_session:
                 return entry_text
 
         # Fallback: sync load (first turn, no prior queue_prefetch, or the
@@ -654,9 +646,7 @@ class HermesProvider:
             )
             return
         except Exception:
-            logger.exception(
-                "HermesProvider: async prefetch failed for query %r", query
-            )
+            logger.exception("HermesProvider: async prefetch failed for query %r", query)
             return
         if not result:
             return
@@ -671,22 +661,16 @@ class HermesProvider:
             return
         if effective_session != self._session_id:
             logger.debug(
-                "HermesProvider: dropping prefetch for stale session %r "
-                "(current %r)",
+                "HermesProvider: dropping prefetch for stale session %r (current %r)",
                 effective_session,
                 self._session_id,
             )
             return
 
         entry = self._context_cache.get("prefetch")
-        if (
-            isinstance(entry, dict)
-            and entry.get("session") == effective_session
-            and entry.get("seq", -1) > seq
-        ):
+        if isinstance(entry, dict) and entry.get("session") == effective_session and entry.get("seq", -1) > seq:
             logger.debug(
-                "HermesProvider: dropping superseded prefetch load seq=%s "
-                "(newer seq=%s already published)",
+                "HermesProvider: dropping superseded prefetch load seq=%s (newer seq=%s already published)",
                 seq,
                 entry.get("seq"),
             )
@@ -699,21 +683,51 @@ class HermesProvider:
             "text": result,
         }
 
+    def _context_retrieval(self) -> RetrievalService:
+        from memory_server.application.contracts import RetrievalPolicy
+        from memory_server.application.graph_service import GraphService
+        from memory_server.application.retrieval_service import RetrievalService
+        from memory_server.router.embedding_router import EmbeddingRouter
+        from memory_server.router.graph_router import GraphRouter
+
+        provider = self._require_provider()
+        policy = RetrievalPolicy.capture(self._settings)
+        if self._bridge is None:
+            return RetrievalService(provider, policy=policy)
+        config = self._config
+        assert config is not None  # initialized alongside the bridge
+
+        async def embedding_router():
+            return EmbeddingRouter(
+                vector_provider=await _get_vector_provider(self),
+                embedder=await _get_embedder(self),
+                collection=config.vector_collection,
+            )
+
+        async def graph_router():
+            return GraphRouter(await _get_graph(self))
+
+        return RetrievalService(
+            provider,
+            policy=policy,
+            get_embedding_router=embedding_router,
+            context_native=self._bridge.runtime.submit_native,
+            context_graph=GraphService(graph_router),
+        )
+
     async def _prefetch_async(self, query: str, max_results: int = 5) -> str:
         """Async prefetch implementation.
 
-        Calls the get_context API and returns a formatted block.
+        Calls the borrowed context service and returns a formatted block.
         """
-        from memory_server.api.get_context import get_context as get_context_fn
+        from memory_server.application.contracts import ContextCommand
+        from memory_server.application.retrieval_candidates import finite_number
 
         if not query:
             return ""
 
-        context = await get_context_fn(
-            self._provider,
-            task=query,
-            subject=None,
-            max_results=max_results,
+        context = await self._context_retrieval().get_context(
+            ContextCommand(task=query, max_results=max_results),
         )
 
         if not context.get("facts") and not context.get("decisions"):
@@ -721,14 +735,13 @@ class HermesProvider:
 
         # Filter by minimum confidence
         min_confidence = 0.8
-        filtered_facts = [
-            f for f in context.get("facts", [])
-            if f.get("confidence", 1.0) >= min_confidence
-        ]
-        filtered_decisions = [
-            d for d in context.get("decisions", [])
-            if d.get("confidence", 1.0) >= min_confidence
-        ]
+
+        def qualifies(row):
+            confidence = row.get("confidence")
+            return finite_number(confidence) and confidence >= min_confidence
+
+        filtered_facts = [f for f in context.get("facts", []) if qualifies(f)]
+        filtered_decisions = [d for d in context.get("decisions", []) if qualifies(d)]
 
         if not filtered_facts and not filtered_decisions:
             return ""
@@ -740,7 +753,7 @@ class HermesProvider:
             lines.append(
                 f"  {fact.get('subject', '?')} {fact.get('predicate', '?')} "
                 f"{fact.get('object', '?')}"
-                f" (confidence: {fact.get('confidence', 1.0):.2f})"
+                f" (confidence: {fact['confidence']:.2f})"
             )
         if filtered_decisions:
             lines.append("  Decisions:")
@@ -864,7 +877,8 @@ class HermesProvider:
                         "memory_type": {"type": "string", "enum": ["fact", "belief"], "default": "fact"},
                         "reason": {"type": "string"},
                         "to_state": {
-                            "type": "string", "enum": ["discarded", "superseded", "stale"],
+                            "type": "string",
+                            "enum": ["discarded", "superseded", "stale"],
                             "default": "discarded",
                         },
                         "superseded_by": {"type": "string", "default": ""},
@@ -1221,8 +1235,12 @@ class HermesProvider:
                             "description": "Mode: overview, contradictions, decay, topics, audit, or confidence",
                             "default": "overview",
                             "enum": [
-                                "overview", "contradictions", "decay", "topics",
-                                "evidence_audit", "confidence",
+                                "overview",
+                                "contradictions",
+                                "decay",
+                                "topics",
+                                "evidence_audit",
+                                "confidence",
                             ],
                         },
                         "topic": {
@@ -1255,25 +1273,22 @@ class HermesProvider:
         """
         if not self._provider:
             return json.dumps({"error": "HermesProvider not initialized"})
-        if self._cleanup_failed:                      # CLOSE_FAILED fail-closed guard (NEW)
-            return json.dumps(
-                {
-                    "error": "HermesProvider cleanup failed (close-failed); "
-                    "resources retained"
-                }
-            )
+        if self._cleanup_failed:  # CLOSE_FAILED fail-closed guard (NEW)
+            return json.dumps({"error": "HermesProvider cleanup failed (close-failed); resources retained"})
 
         handler = self._get_tool_handler(tool_name)
         if handler is None:
             raise ValueError(f"Unknown CMMS tool: {tool_name}")
 
         try:
+
             async def _call():
                 token = self._bridge.runtime.admit()
                 try:
                     return await handler(**args)
                 finally:
                     self._bridge.runtime.release_admitted(token)
+
             result = _run_async(_call(), timeout=60.0)
             return result if isinstance(result, str) else json.dumps(result)
         except Exception as exc:
@@ -1323,9 +1338,14 @@ class HermesProvider:
         from memory_server.api.invalidate import invalidate
 
         result = await invalidate(
-            self._require_provider(), memory_id, memory_type=memory_type,
-            reason=reason, to_state=to_state, superseded_by=superseded_by,
-            expected_version=expected_version or None, triggered_by="agent",
+            self._require_provider(),
+            memory_id,
+            memory_type=memory_type,
+            reason=reason,
+            to_state=to_state,
+            superseded_by=superseded_by,
+            expected_version=expected_version or None,
+            triggered_by="agent",
             graph=await _get_graph(self),
         )
         return json.dumps(result)
@@ -1339,6 +1359,7 @@ class HermesProvider:
         include_inactive: bool = False,
     ) -> str:
         from memory_server.api.search import search as search_fn
+
         provider = self._require_provider()
         result = await search_fn(
             provider,
@@ -1359,6 +1380,7 @@ class HermesProvider:
         source: str = "user",
     ) -> str:
         from memory_server.api.remember import remember as remember_fn
+
         provider = self._require_provider()
         result = await remember_fn(
             provider,
@@ -1382,13 +1404,10 @@ class HermesProvider:
         subject: str = "",
         max_results: int = get_settings().context_default_limit,
     ) -> str:
-        from memory_server.api.get_context import get_context as get_context_fn
-        provider = self._require_provider()
-        result = await get_context_fn(
-            provider,
-            task=task,
-            subject=subject if subject else None,
-            max_results=max_results,
+        from memory_server.application.contracts import ContextCommand
+
+        result = await self._context_retrieval().get_context(
+            ContextCommand(task=task, subject=subject or None, max_results=max_results),
         )
         return json.dumps(result)
 
@@ -1400,6 +1419,7 @@ class HermesProvider:
         min_belief_confidence: float = get_settings().min_belief_confidence,
     ) -> str:
         from memory_server.api.learn import learn as learn_fn
+
         provider = self._require_provider()
         result = await learn_fn(
             provider=provider,
@@ -1464,26 +1484,32 @@ class HermesProvider:
         if entity_id:
             node = graph.get_node(entity_id)
             if node is not None:
-                nodes.append({
-                    "id": node.id,
-                    "name": node.name,
-                    "type": node.type,
-                    "attributes": node.attributes,
-                })
+                nodes.append(
+                    {
+                        "id": node.id,
+                        "name": node.name,
+                        "type": node.type,
+                        "attributes": node.attributes,
+                    }
+                )
                 neighbors = graph.get_neighbors(entity_id)
                 for neighbor_node, edge in neighbors:
-                    nodes.append({
-                        "id": neighbor_node.id,
-                        "name": neighbor_node.name,
-                        "type": neighbor_node.type,
-                        "attributes": neighbor_node.attributes,
-                    })
-                    edges.append({
-                        "source_id": edge.source_id,
-                        "target_id": edge.target_id,
-                        "relation": edge.relation,
-                        "attributes": edge.attributes,
-                    })
+                    nodes.append(
+                        {
+                            "id": neighbor_node.id,
+                            "name": neighbor_node.name,
+                            "type": neighbor_node.type,
+                            "attributes": neighbor_node.attributes,
+                        }
+                    )
+                    edges.append(
+                        {
+                            "source_id": edge.source_id,
+                            "target_id": edge.target_id,
+                            "relation": edge.relation,
+                            "attributes": edge.attributes,
+                        }
+                    )
         elif source_id and target_id:
             found_paths = graph.find_path(
                 source_id,
@@ -1491,21 +1517,20 @@ class HermesProvider:
                 max_depth=get_settings().graph_max_path_depth,
             )
             for p in found_paths:
-                paths.append([
-                    {"id": n.id, "name": n.name, "type": n.type}
-                    for n in p
-                ])
+                paths.append([{"id": n.id, "name": n.name, "type": n.type} for n in p])
         elif query:
             result = graph_router.query(query)
             nodes = result.get("entities", [])
             edges = result.get("relations", [])
             paths = result.get("paths", [])
 
-        return json.dumps({
-            "nodes": nodes,
-            "edges": edges,
-            "paths": paths,
-        })
+        return json.dumps(
+            {
+                "nodes": nodes,
+                "edges": edges,
+                "paths": paths,
+            }
+        )
 
     async def _handle_route(
         self,
@@ -1524,6 +1549,7 @@ class HermesProvider:
             vector_provider=vector_provider,
             embedder=embedder,
             graph=graph,
+            fts_provider=self._require_provider(),
         )
         result = await router.route(
             query=query,
@@ -1551,6 +1577,7 @@ class HermesProvider:
 
     async def _handle_metrics(self) -> str:
         from memory_server.evaluation.metrics import generate_latest
+
         await _update_outbox_metrics(self)
         return generate_latest().decode("utf-8")
 
@@ -1597,12 +1624,14 @@ class HermesProvider:
                 if reinforced is not None:
                     belief, receipt = reinforced
                     await session.commit()
-                    return json.dumps({
-                        "belief": belief.model_dump(mode="json"),
-                        "receipt": receipt.model_dump(mode="json"),
-                        "superseded": None,
-                        "reinforced": True,
-                    })
+                    return json.dumps(
+                        {
+                            "belief": belief.model_dump(mode="json"),
+                            "receipt": receipt.model_dump(mode="json"),
+                            "superseded": None,
+                            "reinforced": True,
+                        }
+                    )
 
                 belief_repo = BeliefRepository(session)
                 evidence_repo = EvidenceRepository(session)
@@ -1635,13 +1664,15 @@ class HermesProvider:
                         superseded = result.memory.model_dump(mode="json")
                 await belief_repo.create(belief)
                 for item in parsed_sources:
-                    await evidence_repo.create(Evidence(
-                        belief_id=belief.id,
-                        source_type=item.get("source_type", "observation"),
-                        source_id=item.get("source_id", ""),
-                        weight=item.get("weight", 0.5),
-                        contributor=source,
-                    ))
+                    await evidence_repo.create(
+                        Evidence(
+                            belief_id=belief.id,
+                            source_type=item.get("source_type", "observation"),
+                            source_id=item.get("source_id", ""),
+                            weight=item.get("weight", 0.5),
+                            contributor=source,
+                        )
+                    )
                 receipt = MemoryReceipt(
                     id=belief.id,
                     memory_type="belief",
@@ -1667,11 +1698,13 @@ class HermesProvider:
                 await session.rollback()
                 raise
 
-        return json.dumps({
-            "belief": belief.model_dump(mode="json"),
-            "receipt": receipt.model_dump(mode="json"),
-            "superseded": superseded,
-        })
+        return json.dumps(
+            {
+                "belief": belief.model_dump(mode="json"),
+                "receipt": receipt.model_dump(mode="json"),
+                "superseded": superseded,
+            }
+        )
 
     async def _handle_get_belief(
         self,
@@ -1774,10 +1807,7 @@ class HermesProvider:
                                 memory_id=lower_id,
                                 memory_type="belief",
                                 to_state="superseded",
-                                reason=(
-                                    f"Auto-resolved — confidence gap "
-                                    f"({higher_conf:.2f} vs {lower_conf:.2f})"
-                                ),
+                                reason=(f"Auto-resolved — confidence gap ({higher_conf:.2f} vs {lower_conf:.2f})"),
                                 triggered_by="system",
                                 expected_version=expected_version,
                             )
@@ -1788,10 +1818,7 @@ class HermesProvider:
                                 memory_id=belief_a_id,
                                 memory_type="belief",
                                 to_state="contradicted",
-                                reason=(
-                                    "Auto-resolved — needs manual review "
-                                    "(confidences too close or both low)"
-                                ),
+                                reason=("Auto-resolved — needs manual review (confidences too close or both low)"),
                                 triggered_by="system",
                                 expected_version=belief_a.version,
                             ),
@@ -1799,10 +1826,7 @@ class HermesProvider:
                                 memory_id=belief_b_id,
                                 memory_type="belief",
                                 to_state="contradicted",
-                                reason=(
-                                    "Auto-resolved — needs manual review "
-                                    "(confidences too close or both low)"
-                                ),
+                                reason=("Auto-resolved — needs manual review (confidences too close or both low)"),
                                 triggered_by="system",
                                 expected_version=belief_b.version,
                             ),
@@ -1831,9 +1855,7 @@ class HermesProvider:
                                 memory_id=belief_b_id,
                                 memory_type="belief",
                                 to_state="discarded",
-                                reason=(
-                                    f"Discarded in favor of {belief_a_id} via conflict resolution"
-                                ),
+                                reason=(f"Discarded in favor of {belief_a_id} via conflict resolution"),
                                 triggered_by="system",
                                 expected_version=belief_b.version,
                             )
@@ -1857,9 +1879,7 @@ class HermesProvider:
                                 memory_id=belief_a_id,
                                 memory_type="belief",
                                 to_state="discarded",
-                                reason=(
-                                    f"Discarded in favor of {belief_b_id} via conflict resolution"
-                                ),
+                                reason=(f"Discarded in favor of {belief_b_id} via conflict resolution"),
                                 triggered_by="system",
                                 expected_version=belief_a.version,
                             )
@@ -1992,8 +2012,7 @@ class HermesProvider:
                     ]
                 else:
                     raise ValueError(
-                        f"Unknown resolution: {resolution}. "
-                        "Must be one of: keep_a, keep_b, merge, discard_both"
+                        f"Unknown resolution: {resolution}. Must be one of: keep_a, keep_b, merge, discard_both"
                     )
 
                 receipt = MemoryReceipt(
@@ -2031,13 +2050,19 @@ class HermesProvider:
         from memory_server.api.reflect import ReflectEngine
 
         valid_modes = {
-            "overview", "contradictions", "decay", "topics",
-            "evidence_audit", "confidence",
+            "overview",
+            "contradictions",
+            "decay",
+            "topics",
+            "evidence_audit",
+            "confidence",
         }
         if mode not in valid_modes:
-            return json.dumps({
-                "error": f"Invalid mode '{mode}'. Must be one of: {', '.join(sorted(valid_modes))}",
-            })
+            return json.dumps(
+                {
+                    "error": f"Invalid mode '{mode}'. Must be one of: {', '.join(sorted(valid_modes))}",
+                }
+            )
 
         engine = ReflectEngine(self._provider)
         topic_param = topic if topic else None
@@ -2101,19 +2126,44 @@ class HermesProvider:
         handler = self._get_tool_handler(tool_name)
         if handler is None:
             raise ValueError(f"Unknown CMMS tool: {tool_name}")
+        from memory_server.evaluation.metrics import get_collector
+
+        collector = get_collector()
         try:
-            token = self._bridge.runtime.admit()
-            try:
-                result = await handler(**dict(args))
-            finally:
-                self._bridge.runtime.release_admitted(token)
-            return result if isinstance(result, str) else json.dumps(result)
-        except Exception as exc:
-            projection_error = _projection_error(exc)
-            if projection_error is not None:
-                return projection_error
-            logger.exception("HermesProvider: native tool call '%s' failed", tool_name)
-            return json.dumps({"error": str(exc), "tool": tool_name})
+            with collector.tool_call(tool_name, transport="native_owner") as ctx:
+                try:
+                    token = self._bridge.runtime.admit()
+                    try:
+                        if tool_name == "metrics":
+                            snapshot = self._writer.pending_snapshot() if self._writer is not None else None
+                            collector.update_native_writer_snapshot(snapshot)
+                        result = await handler(**dict(args))
+                    finally:
+                        self._bridge.runtime.release_admitted(token)
+                    if isinstance(result, str):
+                        serialized = result
+                        candidate = result.lstrip()
+                        if candidate.startswith("{"):
+                            try:
+                                parsed = json.loads(candidate)
+                            except json.JSONDecodeError:
+                                parsed = None
+                            if isinstance(parsed, dict) and parsed.get("error") is not None:
+                                ctx["status"] = "error"
+                    else:
+                        if isinstance(result, dict) and result.get("error") is not None:
+                            ctx["status"] = "error"
+                        serialized = json.dumps(result)
+                    return serialized
+                except Exception as exc:
+                    ctx["status"] = "error"
+                    projection_error = _projection_error(exc)
+                    if projection_error is not None:
+                        return projection_error
+                    logger.exception("HermesProvider: native tool call '%s' failed", tool_name)
+                    return json.dumps({"error": str(exc), "tool": tool_name})
+        except BaseException:
+            raise
 
     # ------------------------------------------------------------------
     # Writer queue batch handler
@@ -2156,9 +2206,7 @@ class HermesProvider:
                             llm_timeout_seconds=self._extractor_runtime.llm_timeout_seconds,
                             llm_max_input_chars=self._extractor_runtime.llm_max_input_chars,
                             llm_confidence_gate=self._extractor_runtime.llm_confidence_gate,
-                            native_submitter=(
-                                runtime.submit_native if runtime is not None else None
-                            ),
+                            native_submitter=(runtime.submit_native if runtime is not None else None),
                         )
                     ok = True
                 except Exception as exc:

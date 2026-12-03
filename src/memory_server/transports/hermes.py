@@ -117,8 +117,11 @@ class HermesRuntimeHooks:
             await self.writer.pause()
 
     async def drain_producers(self, deadline: float) -> None:
-        if self.worker_task is not None:
-            await self.worker_task
+        task = self.worker_task
+        if task is not None:
+            await asyncio.wait([task])
+            if task.done() and not task.cancelled():
+                task.exception()  # terminal metadata, not native or writer settlement
 
     async def settle_writer(self, deadline: float) -> dict[str, int]:
         if self.writer is None:
@@ -242,8 +245,12 @@ class _SharedHooks:
         await self._fanout("pause_writer")
 
     async def drain_producers(self, deadline):
-        if self.entry is not None and self.entry.worker_task is not None:
-            await self.entry.worker_task
+        entry = self.entry
+        task = entry.worker_task if entry is not None else None
+        if task is not None:
+            await asyncio.wait([task])
+            if task.done() and not task.cancelled():
+                task.exception()  # terminal metadata, not native or writer settlement
 
     async def settle_writer(self, deadline):
         await self._fanout("settle_writer", deadline)
@@ -538,18 +545,26 @@ class HermesRuntimeBridge:
 
     async def close(self) -> ShutdownReport:
         self._close_requested = True
-        if self._close_task is None or (
-            self._close_task.done() and self._held and self._entry is not None and not self._entry.poisoned
-        ):
-            self._close_task = asyncio.create_task(self._close())
+        with _loop_lock:
+            previous = self._close_task
+            entry = self._entry
+            if previous is None or (
+                previous.done() and self._held and entry is not None
+                and (not entry.poisoned or entry.leases == 1)
+            ):
+                self._close_task = asyncio.create_task(self._close(retry=previous is not None))
         return await _join_owned(self._close_task)
 
-    async def _close(self):
+    async def _close(self, *, retry):
         if self._start_task is not None and not self._start_task.done():
             try:
                 await _join_owned(self._start_task)
             except BaseException:
                 pass
+        # If startup already tried rollback, the first close observes that
+        # attempt rather than retrying it automatically (including on cancel).
+        if not retry and self._last_report is not None:
+            return self._last_report
         return await self._release()
 
     async def _remove_writer(self, entry, *, last):
@@ -601,7 +616,7 @@ class HermesRuntimeBridge:
                 entry = self._entry
                 if not self._held or entry is None:
                     return self._last_report or ShutdownReport()
-                if entry.poisoned and self._last_report is not None:
+                if entry.poisoned and entry.leases != 1 and self._last_report is not None:
                     return self._last_report
                 previous = entry.close_task
                 if previous is None or previous.done():
@@ -610,37 +625,53 @@ class HermesRuntimeBridge:
                     entry.close_task = asyncio.current_task()
                     break
             await _join_owned(previous)
-        report = await self._remove_writer(entry, last=last)
-        if report.lock_retained:
+        if not last:
+            report = await self._remove_writer(entry, last=False)
             with _loop_lock:
-                entry.poisoned = entry.poisoned or last
-                entry.closing = last
-                entry.close_task = None
-                self._last_report = report
-            return report
-        with _loop_lock:
-            entry.leases -= 1
-            self._held = False
-            self._published = False
-            if not last:
+                if not report.lock_retained:
+                    entry.leases -= 1
+                    self._held = False
+                    self._published = False
                 entry.closing = False
                 entry.close_task = None
                 self._last_report = report
-                return report
+            return report
+
+        # The canonical runtime clock owns last-writer pause, settlement and
+        # final flush. Keep the token and lease until that owner is terminal.
         try:
             result = await entry.manager.close_all()
             report = _manager_report(result, entry.hooks)
-            with _loop_lock:
-                if result.complete:
-                    _SHARED.pop(_key(entry.descriptor), None)
-                else:
-                    entry.poisoned = True
+            if result.complete:
+                runtime = entry.factory.runtime if entry.factory is not None else None
+                writer = self.writer
+                key = _key(entry.descriptor)
+                with _loop_lock:
+                    if (
+                        runtime is None or runtime.state != "CLOSED" or runtime.lock is not None
+                        or (writer is not None and (writer._task is not None or writer.pending_snapshot().live_pending))
+                        or _SHARED.get(key) is not entry
+                    ):
+                        raise RuntimeManagerError("E_RUNTIME_CLEANUP_FAILED")
+                    if self._token is not None:
+                        entry.hooks.unregister(self._token)
+                    self.hooks.writer = None
+                    self.hooks._invalidate_generation = None
+                    self.writer = None
+                    self.write_callback = None
+                    self._token = None
+                    entry.leases -= 1
+                    self._held = False
+                    self._published = False
+                    del _SHARED[key]
         except BaseException as exc:
             report = ShutdownReport(code="E_RUNTIME_CLOSE_ALL_FAILED", lock_retained=True,
                                     retained_resources=("runtime",), errors=(type(exc).__name__,))
-            with _loop_lock:
+        with _loop_lock:
+            if self._held:
                 entry.poisoned = True
-        self._last_report = report
+            entry.close_task = None
+            self._last_report = report
         return report
 
     def spawn_prefetch(self, coroutine_factory) -> asyncio.Task:

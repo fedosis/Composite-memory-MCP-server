@@ -21,6 +21,7 @@ from typing import Any, Awaitable, Callable, Literal, Optional, TypeVar
 from sqlalchemy import event, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from storage.base import Base
+from storage.dedup import fact_dedup_key
 from storage.models.decision import DecisionORM
 from storage.models.fact import FactORM
 from storage.models.receipt import MemoryReceiptORM
@@ -210,15 +211,11 @@ class SQLiteProvider:
         preserving correctness for fresh/migrated databases that need an initial
         backfill.
         """
-        source_has_rows = bool(
-            (await conn.exec_driver_sql(f"SELECT 1 FROM {source_table} LIMIT 1")).first()
-        )
+        source_has_rows = bool((await conn.exec_driver_sql(f"SELECT 1 FROM {source_table} LIMIT 1")).first())
         if not source_has_rows:
             return False
 
-        fts_has_rows = bool(
-            (await conn.exec_driver_sql(f"SELECT 1 FROM {fts_table} LIMIT 1")).first()
-        )
+        fts_has_rows = bool((await conn.exec_driver_sql(f"SELECT 1 FROM {fts_table} LIMIT 1")).first())
         return not fts_has_rows
 
     async def initialize(self):
@@ -232,7 +229,8 @@ class SQLiteProvider:
                 conn,
                 self._busy_timeout_ms,
                 context="SQLiteProvider",
-                allow_degraded_mode=self._url in {
+                allow_degraded_mode=self._url
+                in {
                     "sqlite+aiosqlite://",
                     "sqlite+aiosqlite:///:memory:",
                 },
@@ -269,9 +267,7 @@ class SQLiteProvider:
                 source_table="facts",
                 fts_table="facts_fts",
             ):
-                await conn.exec_driver_sql(
-                    "INSERT INTO facts_fts(facts_fts) VALUES ('rebuild')"
-                )
+                await conn.exec_driver_sql("INSERT INTO facts_fts(facts_fts) VALUES ('rebuild')")
             # Create beliefs FTS5 virtual table
             await conn.exec_driver_sql(
                 "CREATE VIRTUAL TABLE IF NOT EXISTS beliefs_fts "
@@ -301,9 +297,7 @@ class SQLiteProvider:
                 source_table="beliefs",
                 fts_table="beliefs_fts",
             ):
-                await conn.exec_driver_sql(
-                    "INSERT INTO beliefs_fts(beliefs_fts) VALUES ('rebuild')"
-                )
+                await conn.exec_driver_sql("INSERT INTO beliefs_fts(beliefs_fts) VALUES ('rebuild')")
 
         # Immutable for this provider lifetime; external migration requires reopen.
         async with self._engine.connect() as conn:
@@ -355,9 +349,7 @@ class SQLiteProvider:
     @staticmethod
     def _storage_bind(value: Any) -> str:
         """Convert a wire timestamp to SQLite DateTime's canonical UTC text."""
-        return datetime.fromisoformat(SQLiteProvider._utc(value)).replace(tzinfo=None).strftime(
-            "%Y-%m-%d %H:%M:%S.%f"
-        )
+        return datetime.fromisoformat(SQLiteProvider._utc(value)).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S.%f")
 
     async def _check_read_index_capability(self, conn) -> bool:
         """Check all four indexes and stream all timestamps once at startup.
@@ -369,17 +361,21 @@ class SQLiteProvider:
             table = f"{kind}s"
             name = f"ix_{table}_created_type_id"
             expected = f"CREATE INDEX {name} ON {table} (created_at, CAST('{kind}' AS TEXT), id)"
-            row = (await conn.exec_driver_sql(
-                "SELECT type, tbl_name, sql FROM sqlite_master WHERE name=?", (name,)
-            )).first()
+            row = (
+                await conn.exec_driver_sql("SELECT type, tbl_name, sql FROM sqlite_master WHERE name=?", (name,))
+            ).first()
             if row is None or row[0] != "index" or row[1] != table or row[2] is None:
                 return False
-            if (re.findall(r"'[^']*'", row[2]) != [f"'{kind}'"]
-                    or re.sub(r"\s+", "", row[2]).lower() != re.sub(r"\s+", "", expected).lower()):
+            if (
+                re.findall(r"'[^']*'", row[2]) != [f"'{kind}'"]
+                or re.sub(r"\s+", "", row[2]).lower() != re.sub(r"\s+", "", expected).lower()
+            ):
                 return False
             keys = (await conn.exec_driver_sql(f"PRAGMA index_xinfo('{name}')")).all()
             if [(r[0], r[2], r[3], r[4]) for r in keys if r[5]] != [
-                (0, "created_at", 0, "BINARY"), (1, None, 0, "BINARY"), (2, "id", 0, "BINARY")
+                (0, "created_at", 0, "BINARY"),
+                (1, None, 0, "BINARY"),
+                (2, "id", 0, "BINARY"),
             ]:
                 return False
         for table in ("facts", "beliefs", "decisions", "skills"):
@@ -424,16 +420,19 @@ class SQLiteProvider:
         receipt = await self.read_receipt_metadata(session, memory_id, kind)
         return ReadRecord(memory=memory, memory_type=kind, receipt=receipt)
 
-    def _key_clause(
-        self, prefix: str, key: Any, op: str, *, kind: str | None = None
-    ) -> tuple[str, dict[str, Any]]:
+    def _key_clause(self, prefix: str, key: Any, op: str, *, kind: str | None = None) -> tuple[str, dict[str, Any]]:
         if key is None:
             return "", {}
         memory_type = f"CAST('{kind}' AS TEXT)" if kind is not None else "memory_type"
         return (
             f" AND (created_at,{memory_type},id) {op} (:{prefix}created_at,:{prefix}memory_type,:{prefix}id)",
-            {f"{prefix}created_at": self._storage_bind(key.created_at) if self._read_index_capable else key.created_at,
-             f"{prefix}memory_type": key.memory_type, f"{prefix}id": key.id},
+            {
+                f"{prefix}created_at": self._storage_bind(key.created_at)
+                if self._read_index_capable
+                else key.created_at,
+                f"{prefix}memory_type": key.memory_type,
+                f"{prefix}id": key.id,
+            },
         )
 
     async def read_memory_page(self, session: AsyncSession, query: Any, *, after: Any = None, upper: Any = None):
@@ -458,13 +457,12 @@ class SQLiteProvider:
                 continue
             clauses = ["1=1"]
             if query.lifecycle_states:
-                placeholders = ','.join(':' + kind + '_ls' + str(i) for i in range(len(query.lifecycle_states)))
-                clauses.append(f'lifecycle_state IN ({placeholders})')
+                placeholders = ",".join(":" + kind + "_ls" + str(i) for i in range(len(query.lifecycle_states)))
+                clauses.append(f"lifecycle_state IN ({placeholders})")
                 params.update({f"{kind}_ls{i}": v for i, v in enumerate(query.lifecycle_states)})
             for field, op, value in (
                 ("confidence", ">=", query.min_confidence),
                 ("confidence", "<=", query.max_confidence),
-
                 ("created_at", ">=", query.created_from),
                 ("created_at", "<=", query.created_to),
                 ("updated_at", ">=", query.updated_from),
@@ -512,9 +510,9 @@ class SQLiteProvider:
                 for col in columns
             )
             memory_type = f"CAST('{kind}' AS TEXT)" if self._read_index_capable else f"'{kind}'"
-            selects.append((
-                kind, f"SELECT {fields}, {memory_type} AS memory_type FROM {table} WHERE {' AND '.join(clauses)}"
-            ))
+            selects.append(
+                (kind, f"SELECT {fields}, {memory_type} AS memory_type FROM {table} WHERE {' AND '.join(clauses)}")
+            )
 
         def build(bound):
             # Push both key predicates into EVERY arm, not just the last arm.
@@ -551,9 +549,7 @@ class SQLiteProvider:
             )
         ).all()
         page_rows = rows[: query.limit]
-        receipts = await self._read_receipt_metadata_batch(
-            session, tuple((r.id, r.memory_type) for r in page_rows)
-        )
+        receipts = await self._read_receipt_metadata_batch(session, tuple((r.id, r.memory_type) for r in page_rows))
         records = tuple(
             ReadRecord(self._record(r.memory_type, r), r.memory_type, receipts.get((r.id, r.memory_type)))
             for r in page_rows
@@ -575,7 +571,8 @@ class SQLiteProvider:
                 "SELECT id,memory_type,source,created_by,timestamp,confidence,"
                 "verification_status,lifecycle_state,version FROM receipts "
                 f"WHERE (id,memory_type) IN ({pairs}) LIMIT :receipt_limit"
-            ), params,
+            ),
+            params,
         )
         receipts = {}
         for row in rows:
@@ -585,17 +582,47 @@ class SQLiteProvider:
         return receipts
 
     async def resolve_fact_rows(
-        self, session: AsyncSession, triples: tuple[Triple, ...], *, include_inactive: bool,
+        self,
+        session: AsyncSession,
+        triples: tuple[Triple, ...],
+        *,
+        include_inactive: bool,
+        active_indexed: bool = False,
     ) -> tuple[FactRow, ...]:
-        if (type(triples) is not tuple or len(triples) > 100 or type(include_inactive) is not bool
-                or any(type(t) is not tuple or len(t) != 3
-                       or any(type(v) is not str or not v for v in t) for t in triples)):
+        if (
+            type(triples) is not tuple
+            or len(triples) > 100
+            or type(include_inactive) is not bool
+            or type(active_indexed) is not bool
+            or (active_indexed and include_inactive)
+            or any(type(t) is not tuple or len(t) != 3 or any(type(v) is not str or not v for v in t) for t in triples)
+        ):
             raise ValueError("invalid resolver input")
         triples = tuple(dict.fromkeys(triples))
         if not triples:
             return ()
-        params = {f"{name}{i}": value for i, triple in enumerate(triples)
-                  for name, value in zip(("s", "p", "o"), triple, strict=True)}
+        columns = "id, subject, predicate, object, lifecycle_state, confidence, created_at"
+        if active_indexed:
+            keys = dict.fromkeys(fact_dedup_key(*triple) for triple in triples)
+            params = {f"k{i}": key for i, key in enumerate(keys)}
+            binds = ", ".join(f":{name}" for name in params)
+            rows = (
+                await session.execute(
+                    text(
+                        f"SELECT {columns} FROM facts INDEXED BY uq_facts_spo_active "
+                        "WHERE lifecycle_state IN ('candidate', 'validated', 'active') "
+                        f"AND dedup_key IN ({binds}) ORDER BY created_at DESC, id ASC"
+                    ),
+                    params,
+                )
+            ).mappings()
+            exact = set(triples)
+            return tuple(self._resolver_row(row) for row in rows if (row.subject, row.predicate, row.object) in exact)
+        params = {
+            f"{name}{i}": value
+            for i, triple in enumerate(triples)
+            for name, value in zip(("s", "p", "o"), triple, strict=True)
+        }
 
         def terms(prefix):
             return " OR ".join(
@@ -603,7 +630,6 @@ class SQLiteProvider:
                 for i in range(len(triples))
             )
 
-        columns = "id, subject, predicate, object, lifecycle_state, confidence, created_at"
         active = "('candidate','validated','active')"
         a = f"SELECT {columns} FROM facts WHERE ({terms('')}) AND lifecycle_state IN {active}"
         rows = list((await session.execute(text(a + " ORDER BY created_at DESC, id ASC"), params)).mappings())
@@ -617,15 +643,22 @@ class SQLiteProvider:
                 ") WHERE rn <= :k ORDER BY created_at DESC, id ASC"
             )
             rows.extend((await session.execute(text(b), {**params, "k": RESOLVER_INACTIVE_PER_TRIPLE})).mappings())
-        result = [FactRow(
-            id=row["id"], subject=row["subject"], predicate=row["predicate"], object=row["object"],
-            lifecycle_state=row["lifecycle_state"], confidence=row["confidence"],
-            created_at=datetime.fromisoformat(self._utc(row["created_at"])),
-        ) for row in rows]
+        result = [self._resolver_row(row) for row in rows]
         # Stable global A union B order; identity and eligibility stay separate.
         result.sort(key=lambda row: row.id)
         result.sort(key=lambda row: row.created_at, reverse=True)
         return tuple(result)
+
+    def _resolver_row(self, row) -> FactRow:
+        return FactRow(
+            id=row["id"],
+            subject=row["subject"],
+            predicate=row["predicate"],
+            object=row["object"],
+            lifecycle_state=row["lifecycle_state"],
+            confidence=row["confidence"],
+            created_at=datetime.fromisoformat(self._utc(row["created_at"])),
+        )
 
     async def read_fact_records(self, session: AsyncSession, ids: tuple[str, ...]):
         """Hydrate a bounded ordered hit list in the caller's existing snapshot."""
@@ -637,10 +670,12 @@ class SQLiteProvider:
             return ()
         binds = ",".join(f":id{i}" for i in range(len(ids)))
         params = {f"id{i}": ident for i, ident in enumerate(ids)}
-        rows = (await session.execute(
-            text(f"SELECT * FROM facts WHERE id IN ({binds}) LIMIT :fact_limit"),
-            {**params, "fact_limit": len(ids)},
-        )).all()
+        rows = (
+            await session.execute(
+                text(f"SELECT * FROM facts WHERE id IN ({binds}) LIMIT :fact_limit"),
+                {**params, "fact_limit": len(ids)},
+            )
+        ).all()
         receipts = await self._read_receipt_metadata_batch(session, tuple((i, "fact") for i in ids))
         records = {r.id: ReadRecord(self._record("fact", r), "fact", receipts.get((r.id, "fact"))) for r in rows}
         return tuple(records[i] for i in ids if i in records)
@@ -689,16 +724,23 @@ class SQLiteProvider:
                     sql_text(
                         "SELECT f.* FROM facts_fts JOIN facts f ON facts_fts.rowid=f.rowid "
                         f"WHERE facts_fts MATCH :query AND {where} ORDER BY rank LIMIT :limit"
-                    ), params,
+                    ),
+                    params,
                 )
                 rows = result.mappings().all()
         except (OperationalError, sqlite3.OperationalError) as exc:
             # Same narrow failure classification as fact_repo; never log SQL/parameters.
             messages = (str(exc), str(getattr(exc, "orig", "")))
-            if not any(marker in message for message in messages for marker in (
-                "no such table: facts_fts", "malformed MATCH expression",
-                "unable to use function MATCH in the requested context", "no such module: fts5",
-            )):
+            if not any(
+                marker in message
+                for message in messages
+                for marker in (
+                    "no such table: facts_fts",
+                    "malformed MATCH expression",
+                    "unable to use function MATCH in the requested context",
+                    "no such module: fts5",
+                )
+            ):
                 raise
         if not rows:
             if not any(char.isalnum() for char in text):
@@ -712,7 +754,8 @@ class SQLiteProvider:
                     "OR f.predicate LIKE :like ESCAPE '\\' "
                     "OR f.object LIKE :like ESCAPE '\\') "
                     f"AND {where} ORDER BY f.created_at DESC LIMIT :limit"
-                ), params,
+                ),
+                params,
             )
             rows = result.mappings().all()
         return [Fact(**dict(row)) for row in rows]
@@ -724,8 +767,12 @@ class SQLiteProvider:
         if type(keys) is not tuple or len(keys) > 200:
             raise ValueError("invalid typed key batch")
         if any(
-            type(k) is not tuple or len(k) != 2 or type(k[0]) is not str
-            or k[0] not in ("fact", "decision") or type(k[1]) is not str or not k[1]
+            type(k) is not tuple
+            or len(k) != 2
+            or type(k[0]) is not str
+            or k[0] not in ("fact", "decision")
+            or type(k[1]) is not str
+            or not k[1]
             for k in keys
         ) or len(set(keys)) != len(keys):
             raise ValueError("invalid typed key")
@@ -931,10 +978,9 @@ class SQLiteProvider:
                 (r.memory_type='skill' AND EXISTS(SELECT 1 FROM skills c WHERE c.id=r.id)))"""
             params = {}
         elif check == "relation_endpoints" and table is None:
+
             def hits(column):
-                return " + ".join(
-                    f"(SELECT COUNT(*) FROM {name} WHERE id=cr.{column})" for name in _CANONICAL_TABLES
-                )
+                return " + ".join(f"(SELECT COUNT(*) FROM {name} WHERE id=cr.{column})" for name in _CANONICAL_TABLES)
 
             sql = f"SELECT COUNT(*) FROM claim_relations cr WHERE ({hits('source_id')})<>1 OR ({hits('target_id')})<>1"
             params = {}
@@ -984,9 +1030,7 @@ class SQLiteProvider:
         work.check()
         return AuditSnapshot(tuple(records), truncated)
 
-    async def diagnostics_unresolved_conflict_count(
-        self, session: AsyncSession, *, work: DiagnosticsReadWork
-    ) -> int:
+    async def diagnostics_unresolved_conflict_count(self, session: AsyncSession, *, work: DiagnosticsReadWork) -> int:
         self._diagnostics_require(session, work)
         result = await session.execute(
             text(
@@ -1040,9 +1084,7 @@ class SQLiteProvider:
         work.check()
         return BeliefWindow(tuple(beliefs), len(rows) > limit)
 
-    async def diagnostics_schema_revision(
-        self, session: AsyncSession, *, work: DiagnosticsReadWork
-    ) -> str | None:
+    async def diagnostics_schema_revision(self, session: AsyncSession, *, work: DiagnosticsReadWork) -> str | None:
         self._diagnostics_require(session, work)
         exists = await session.execute(
             text("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='alembic_version'")
@@ -1090,9 +1132,14 @@ class SQLiteProvider:
             if effective_state is None and not include_inactive:
                 effective_state = "active"
             return await repo.search(
-                subject=subject, predicate=predicate, object=object,
-                source=source, text=text, min_confidence=min_confidence,
-                max_confidence=max_confidence, lifecycle_state=effective_state,
+                subject=subject,
+                predicate=predicate,
+                object=object,
+                source=source,
+                text=text,
+                min_confidence=min_confidence,
+                max_confidence=max_confidence,
+                lifecycle_state=effective_state,
                 limit=limit,
             )
 
@@ -1147,8 +1194,9 @@ class SQLiteProvider:
     ) -> list[Decision]:
         async with await self._get_session() as session:
             repo = await self._get_decision_repo(session)
-            return await repo.search(context=context, choice=choice, reason=reason,
-                                     source=source, text=text, limit=limit)
+            return await repo.search(
+                context=context, choice=choice, reason=reason, source=source, text=text, limit=limit
+            )
 
     async def delete_decision(self, decision_id: str) -> bool:
         async with await self._get_session() as session:
@@ -1181,8 +1229,9 @@ class SQLiteProvider:
     ) -> list[Skill]:
         async with await self._get_session() as session:
             repo = await self._get_skill_repo(session)
-            return await repo.search(purpose=purpose, name=name, text=text,
-                                     min_success_rate=min_success_rate, limit=limit)
+            return await repo.search(
+                purpose=purpose, name=name, text=text, min_success_rate=min_success_rate, limit=limit
+            )
 
     async def delete_skill(self, skill_id: str) -> bool:
         async with await self._get_session() as session:
@@ -1214,8 +1263,7 @@ class SQLiteProvider:
     ) -> list[MemoryReceipt]:
         async with await self._get_session() as session:
             repo = await self._get_receipt_repo(session)
-            return await repo.search(memory_type=memory_type, source=source,
-                                     created_by=created_by, limit=limit)
+            return await repo.search(memory_type=memory_type, source=source, created_by=created_by, limit=limit)
 
     async def count_facts(self, include_inactive: bool = True) -> int:
         async with await self._get_session() as session:
@@ -1266,14 +1314,9 @@ class SQLiteProvider:
                 MemoryReceiptORM.memory_type,
             )
             if not include_inactive:
-                receipt_stmt = receipt_stmt.where(
-                    MemoryReceiptORM.lifecycle_state.in_(active_states)
-                )
+                receipt_stmt = receipt_stmt.where(MemoryReceiptORM.lifecycle_state.in_(active_states))
             receipt_rows = await session.execute(receipt_stmt)
-            receipt_map = {
-                receipt_id: memory_type
-                for receipt_id, memory_type in receipt_rows.all()
-            }
+            receipt_map = {receipt_id: memory_type for receipt_id, memory_type in receipt_rows.all()}
 
             def _normalize_rows(rows, memory_type: str) -> list[dict[str, Any]]:
                 normalized: list[dict[str, Any]] = []
@@ -1312,9 +1355,7 @@ class SQLiteProvider:
             )
             if not include_inactive:
                 fact_stmt = fact_stmt.where(FactORM.lifecycle_state.in_(active_states))
-                decision_stmt = decision_stmt.where(
-                    DecisionORM.lifecycle_state.in_(active_states)
-                )
+                decision_stmt = decision_stmt.where(DecisionORM.lifecycle_state.in_(active_states))
                 skill_stmt = skill_stmt.where(SkillORM.lifecycle_state.in_(active_states))
 
             fact_rows = (await session.execute(fact_stmt)).all()
@@ -1438,9 +1479,7 @@ class SQLiteProvider:
                 limit=limit,
             )
 
-    async def update_belief_confidence(
-        self, belief_id: str, new_confidence: float
-    ) -> Optional[Belief]:
+    async def update_belief_confidence(self, belief_id: str, new_confidence: float) -> Optional[Belief]:
         """Update the confidence of a belief."""
         async with await self._get_session() as session:
             repo = await self._get_belief_repo(session)

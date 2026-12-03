@@ -19,6 +19,31 @@ class GraphBudget:
     max_depth: int = 4
 
 
+def retrieval_graph_budget(candidate_limit: int) -> GraphBudget:
+    return GraphBudget(max_nodes=500, max_edges=4 * candidate_limit, max_pairs=1, max_depth=1)
+
+
+def _iterator_invalidated(exc: RuntimeError) -> bool:
+    from memory_server.providers.graph_provider import SimpleGraph
+
+    if str(exc) not in {"dictionary changed size during iteration", "dictionary keys changed during iteration"}:
+        return False
+    origin = exc.__traceback__
+    if origin is None:
+        return False
+    while origin.tb_next is not None:
+        origin = origin.tb_next
+    frame = origin.tb_frame
+    if frame.f_code is SimpleGraph.get_all_nodes.__code__:
+        return True  # next(islice(_nodes.values())) in the partial node scan
+    neighbors = SimpleGraph._get_neighbors_partial.__code__
+    return (
+        frame.f_code in neighbors.co_consts
+        and frame.f_code.co_name == "charged"
+        and type(frame.f_locals.get("iterator")) is type(iter({}.items()))
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class GraphOutcome:
     state: Literal["ok", "failed"]
@@ -72,38 +97,46 @@ class GraphService:
                         "type": target_node.type,
                         "attributes": target_node.attributes,
                     }
-                edges.append({
-                    "source_id": edge.source_id,
-                    "source_name": source_node.name if source_node is not None else edge.source_id,
-                    "target_id": edge.target_id,
-                    "target_name": target_node.name if target_node is not None else edge.target_id,
-                    "relation": edge.relation,
-                    "attributes": edge.attributes,
-                })
+                edges.append(
+                    {
+                        "source_id": edge.source_id,
+                        "source_name": source_node.name if source_node is not None else edge.source_id,
+                        "target_id": edge.target_id,
+                        "target_name": target_node.name if target_node is not None else edge.target_id,
+                        "relation": edge.relation,
+                        "attributes": edge.attributes,
+                    }
+                )
             nodes = list(seen_nodes.values())
         elif command.entity_id:
             node = graph.get_node(command.entity_id)
             if node is not None:
-                nodes.append({
-                    "id": node.id,
-                    "name": node.name,
-                    "type": node.type,
-                    "attributes": node.attributes,
-                })
+                nodes.append(
+                    {
+                        "id": node.id,
+                        "name": node.name,
+                        "type": node.type,
+                        "attributes": node.attributes,
+                    }
+                )
                 neighbors = graph.get_neighbors(command.entity_id)
                 for neighbor_node, edge in neighbors:
-                    nodes.append({
-                        "id": neighbor_node.id,
-                        "name": neighbor_node.name,
-                        "type": neighbor_node.type,
-                        "attributes": neighbor_node.attributes,
-                    })
-                    edges.append({
-                        "source_id": edge.source_id,
-                        "target_id": edge.target_id,
-                        "relation": edge.relation,
-                        "attributes": edge.attributes,
-                    })
+                    nodes.append(
+                        {
+                            "id": neighbor_node.id,
+                            "name": neighbor_node.name,
+                            "type": neighbor_node.type,
+                            "attributes": neighbor_node.attributes,
+                        }
+                    )
+                    edges.append(
+                        {
+                            "source_id": edge.source_id,
+                            "target_id": edge.target_id,
+                            "relation": edge.relation,
+                            "attributes": edge.attributes,
+                        }
+                    )
         elif command.source_id and command.target_id:
             found_paths = graph.find_path(
                 command.source_id,
@@ -111,10 +144,7 @@ class GraphService:
                 max_depth=self._policy.graph_max_path_depth,
             )
             for path in found_paths:
-                paths.append([
-                    {"id": node.id, "name": node.name, "type": node.type}
-                    for node in path
-                ])
+                paths.append([{"id": node.id, "name": node.name, "type": node.type} for node in path])
         elif command.query:
             result = router.query(command.query)
             nodes = result.get("entities", [])
@@ -129,14 +159,13 @@ class GraphService:
         *,
         budget: GraphBudget | None = None,
         native: "NativeSubmitter",
+        partial: bool = False,
+        relation_limit: int | None = None,
     ) -> GraphOutcome:
-        if any(
-            getattr(command, field)
-            for field in ("entity_id", "source_id", "target_id", "relation_type")
-        ):
-            raise InvalidCommandError(
-                "bounded graph search accepts query only"
-            )
+        if any(getattr(command, field) for field in ("entity_id", "source_id", "target_id", "relation_type")):
+            raise InvalidCommandError("bounded graph search accepts query only")
+        if partial and (type(relation_limit) is not int or not 1 <= relation_limit <= 100):
+            raise InvalidCommandError("partial graph search requires relation limit 1..100")
         if self._get_graph_router is None:
             raise UnknownDependencyError("graph router")
         try:
@@ -148,6 +177,8 @@ class GraphService:
         limits = budget if budget is not None else GraphBudget()
 
         def run() -> GraphOutcome:
+            from memory_server.providers.graph_provider import GraphBudgetExceeded
+
             try:
                 result = router.query_bounded(
                     command.query,
@@ -155,8 +186,10 @@ class GraphService:
                     max_edges=limits.max_edges,
                     max_pairs=limits.max_pairs,
                     max_depth=limits.max_depth,
+                    **({"partial": True} if partial else {}),
                 )
                 relations: list[dict[str, Any]] = []
+                seen = set()
                 graph = router.graph
                 for relation in result.get("relations", ()):
                     if not isinstance(relation, dict):
@@ -164,10 +197,7 @@ class GraphService:
                     source_id = relation.get("source_id")
                     target_id = relation.get("target_id")
                     edge_relation = relation.get("relation")
-                    if not all(
-                        isinstance(value, str) and value
-                        for value in (source_id, target_id, edge_relation)
-                    ):
+                    if not all(isinstance(value, str) and value for value in (source_id, target_id, edge_relation)):
                         continue
                     source = graph.get_node(source_id)
                     target = graph.get_node(target_id)
@@ -182,19 +212,32 @@ class GraphService:
                         or not target.name
                     ):
                         continue
-                    relations.append({
-                        "source_id": source.id,
-                        "target_id": target.id,
-                        "source_name": source.name,
-                        "target_name": target.name,
-                        "relation": edge_relation,
-                    })
+                    if partial:
+                        triple = (source.name, edge_relation, target.name)
+                        if any(type(value) is not str or len(value) > 8192 for value in triple) or triple in seen:
+                            continue
+                        seen.add(triple)
+                    relations.append(
+                        {
+                            "source_id": source.id,
+                            "target_id": target.id,
+                            "source_name": source.name,
+                            "target_name": target.name,
+                            "relation": edge_relation,
+                        }
+                    )
+                    if partial and len(relations) == relation_limit:
+                        break
                 return GraphOutcome("ok", tuple(relations), None)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 code = getattr(exc, "code", None)
                 if isinstance(code, str) and code.startswith("E_RUNTIME_"):
+                    raise
+                if partial and not (
+                    isinstance(exc, GraphBudgetExceeded) or isinstance(exc, RuntimeError) and _iterator_invalidated(exc)
+                ):
                     raise
                 return GraphOutcome("failed", (), "E_GRAPH_BACKEND")
 

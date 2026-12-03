@@ -168,7 +168,7 @@ class TestGraphRouter:
         assert result["entities"] == []
 
     def test_graph_with_no_data(self):
-        empty_router = GraphRouter()
+        empty_router = GraphRouter(SimpleGraph())
         result = empty_router.query("Docker")
         assert result["entities"] == []
         assert result["relations"] == []
@@ -188,8 +188,7 @@ class TestGraphRouterDiamondAndCycle:
 
     def test_query_returns_both_diamond_paths(self):
         g = SimpleGraph()
-        for nid, name in [("a", "Alpha"), ("b", "Bravo"), ("c", "Charlie"),
-                          ("d", "Delta"), ("e", "Epsilon")]:
+        for nid, name in [("a", "Alpha"), ("b", "Bravo"), ("c", "Charlie"), ("d", "Delta"), ("e", "Epsilon")]:
             g.add_node(id=nid, type="entity", name=name)
         g.add_edge(source_id="a", target_id="b", relation="links")
         g.add_edge(source_id="a", target_id="c", relation="links")
@@ -204,8 +203,7 @@ class TestGraphRouterDiamondAndCycle:
 
     def test_query_with_cycle_returns_simple_path_only(self):
         g = SimpleGraph()
-        for nid, name in [("a", "Alpha"), ("b", "Bravo"), ("c", "Charlie"),
-                          ("d", "Delta"), ("e", "Epsilon")]:
+        for nid, name in [("a", "Alpha"), ("b", "Bravo"), ("c", "Charlie"), ("d", "Delta"), ("e", "Epsilon")]:
             g.add_node(id=nid, type="entity", name=name)
         g.add_edge(source_id="a", target_id="b", relation="links")
         g.add_edge(source_id="b", target_id="c", relation="links")

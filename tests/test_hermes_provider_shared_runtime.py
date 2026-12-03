@@ -556,6 +556,7 @@ def test_manager_result_controls_registry_removal(harness, monkeypatch, kind):
     successor = bridge_copy(first)
     close_all = entry.manager.close_all
     cleaned = []
+    key = adapter._key(entry.descriptor)
 
     async def injected():
         actual = await close_all()
@@ -577,12 +578,15 @@ def test_manager_result_controls_registry_removal(harness, monkeypatch, kind):
         patch.setattr(entry.manager, "close_all", injected)
         report = adapter._run_async(bridge.close())
     assert isinstance(report, ShutdownReport)
-    assert cleaned and not bridge._held and entry.leases == 0
+    assert len(cleaned) == 1 and entry.manager._terminal_close_all is cleaned[0]
+    assert bridge.runtime.state == "CLOSED"
     assert bridge.runtime.lock is None  # actual synthetic cleanup precedes report injection
     complete = kind in {"complete", "flush_failed", "other"}
     assert bool(adapter._SHARED) is not complete
     assert report.lock_retained is not complete
     if not complete:
+        assert bridge._held and bridge._entry is entry and entry.leases == 1
+        assert adapter._SHARED[key] is entry
         assert entry.poisoned and entry.closing
         assert report.code == "E_RUNTIME_CLOSE_ALL_FAILED"
         expected = ("runtime", "sqlite", "vector") if kind == "incomplete" else ("runtime",)
@@ -591,19 +595,25 @@ def test_manager_result_controls_registry_removal(harness, monkeypatch, kind):
         with pytest.raises(RuntimeManagerError, match="E_RUNTIME_START_FAILED"):
             adapter._run_async(successor.start())
         assert counts == before and not successor._held
-        assert adapter._run_async(bridge.close()) is report
+        assert adapter._SHARED[key] is entry and bridge._held and entry.leases == 1
         if kind == "exception":
             assert report.errors == ("ValueError",)
+        expected_report = adapter._manager_report(cleaned[0], entry.hooks)
+        retry = adapter._run_async(bridge.close())
+        assert retry is not report and retry == expected_report
+        assert not retry.lock_retained and not retry.retained_resources
+        assert not bridge._held and entry.leases == 0 and key not in adapter._SHARED
+        assert bridge.runtime.state == "CLOSED" and bridge.runtime.lock is None
+        assert adapter._run_async(bridge.close()) is retry
+        assert counts == before and entry.leases == 0 and key not in adapter._SHARED
     else:
+        assert not bridge._held and entry.leases == 0 and key not in adapter._SHARED
         assert report.code == {"flush_failed": "E_RUNTIME_FLUSH_FAILED", "other": "E_OTHER"}.get(kind)
         assert not report.retained_resources
-    # Fault-injection teardown only: the real CloseAllReport above proved
-    # complete and released the actual synthetic lock. Undo only the injected
-    # report/reservation; production code has no such recovery bypass.
-    with adapter._loop_lock:
-        adapter._SHARED.pop(adapter._key(entry.descriptor), None)
-    bridge._last_report = ShutdownReport()
-    bridge._close_task = None
+        if kind == "other":
+            # Clear only the synthetic provider-rejected report, after real release.
+            bridge._last_report = ShutdownReport()
+            bridge._close_task = None
     first.shutdown()
 
 
@@ -780,7 +790,6 @@ def test_uncertain_provisional_writer_cleanup_retains_and_poisons(harness, monke
     snapshot = adapter._run_async(second._bridge.writer.settle_custody())
     assert snapshot.invariant_ok and snapshot.raw_unsettled == 0
     entry.poisoned = entry.closing = False
-    second._bridge._close_task = None
     second.shutdown()
     assert entry.leases == 1
 

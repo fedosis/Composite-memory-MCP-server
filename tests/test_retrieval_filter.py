@@ -32,22 +32,31 @@ class Row:
 
 
 def test_graph_unknown_ids_and_rule_payload_preserved():
-    rows = [Row("semantic", {"id": "dead"}), Row("graph", {"id": "dead"}),
-            Row("semantic", {"id": "unknown"}), Row("fts", {})]
+    rows = [
+        Row("semantic", {"id": "dead"}),
+        Row("graph", {"id": "dead"}),
+        Row("semantic", {"id": "unknown"}),
+        Row("fts", {}),
+    ]
     assert filter_rank_results(rows, {"dead"}) == rows[1:]
     assert filter_rank_results(rows, {"dead"}, True) == rows
-    for payload in ({"rule_match": {"route": "rules"}}, {"stage": 3, "graph_result": {}},
-                    {"error": "unavailable"}):
+    for payload in ({"rule_match": {"route": "rules"}}, {"stage": 3, "graph_result": {}}, {"error": "unavailable"}):
         assert rebuild_route_payload(payload, {"dead"}) is payload
         assert rebuild_semantic_payload(payload, {"dead"}) is payload
 
 
 @pytest.mark.parametrize("sources", [False, True])
 def test_filtered_counts_sources_and_envelopes(sources):
-    rows = [Row("semantic", {"vector_id": "dead"}), Row("graph", {"id": "dead"}),
-            Row("fts", {"fact_id": "unknown"})]
-    payload = dict(all_results=rows, ranked_results=["stale"], total=99,
-                   stage=1, route="hybrid", rule_match={"name": "keep"}, extra=7)
+    rows = [Row("semantic", {"vector_id": "dead"}), Row("graph", {"id": "dead"}), Row("fts", {"fact_id": "unknown"})]
+    payload = dict(
+        all_results=rows,
+        ranked_results=["stale"],
+        total=99,
+        stage=1,
+        route="hybrid",
+        rule_match={"name": "keep"},
+        extra=7,
+    )
     if sources:
         payload["sources"] = {"wrong": 99}
     result = rebuild_route_payload(payload, {"dead"})
@@ -55,14 +64,64 @@ def test_filtered_counts_sources_and_envelopes(sources):
     assert result["ranked_results"] == [r.__dict__ for r in rows[1:]]
     assert result["total"] == 2
     assert (result["stage"], result["route"], result["rule_match"], result["extra"]) == (
-        1, "hybrid", {"name": "keep"}, 7)
+        1,
+        "hybrid",
+        {"name": "keep"},
+        7,
+    )
     assert ("sources" in result) == sources
     if sources:
         assert result["sources"] == {"fts": 1, "semantic": 0, "graph": 1}
     semantic = dict(semantic_results=[{"id": "dead"}, {"id": "unknown"}, {}], total=99, route="semantic")
     assert rebuild_semantic_payload(semantic, {"dead"}) == dict(
-        semantic_results=[{"id": "unknown"}, {}], total=2, route="semantic")
+        semantic_results=[{"id": "unknown"}, {}], total=2, route="semantic"
+    )
     assert filter_semantic_results(semantic["semantic_results"], {"dead"}, True) == semantic["semantic_results"]
+
+
+def test_quality_filtered_dual_wire():
+    rows = [
+        SimpleNamespace(source="fts", metadata={"id": "retired"}, confidence=None),
+        SimpleNamespace(source="semantic", metadata={"id": "live"}, confidence=None),
+        SimpleNamespace(source="graph", metadata={}, confidence=None),
+    ]
+    payload = {
+        "stage": 1,
+        "route": "fts",
+        "all_results": rows,
+        "ranked_results": [row.__dict__ for row in rows],
+        "sources": {"fts": 1, "semantic": 1, "graph": 1},
+        "total": 3,
+    }
+    rebuilt = rebuild_route_payload(payload, {"retired"})
+    assert rebuilt["all_results"] == rows[1:]
+    assert rebuilt["ranked_results"] == [row.__dict__ for row in rows[1:]]
+    assert rebuilt["total"] == 2
+    assert rebuilt["sources"] == {"fts": 0, "semantic": 1, "graph": 1}
+    assert all(getattr(row, "confidence", object()) is None for row in rebuilt["all_results"])
+
+    from memory_server.plugins.hermes.provider import _serialize_route_result as native_serialize
+    from memory_server.transports.mcp_stdio import _serialize_route_result as mcp_serialize
+
+    native_wire = json.loads(native_serialize(rebuilt))
+    mcp_wire = json.loads(mcp_serialize(rebuilt))
+    assert native_wire == mcp_wire
+    assert native_wire["all_results"] == native_wire["ranked_results"]
+    assert [row["source"] for row in native_wire["all_results"]] == ["semantic", "graph"]
+    assert all(row["confidence"] is None for row in native_wire["ranked_results"])
+
+
+def test_quality_route_serializer_accepts_dict_rows_without_filter_contract():
+    from memory_server.plugins.hermes.provider import _serialize_route_result as native_serialize
+    from memory_server.transports.mcp_stdio import _serialize_route_result as mcp_serialize
+
+    row = {"content": "already projected", "source": "fts", "confidence": None}
+    payload = {"all_results": [row], "ranked_results": [row], "total": 1}
+    native = json.loads(native_serialize(payload))
+    mcp = json.loads(mcp_serialize(payload))
+    assert native == mcp
+    assert native["all_results"] == [row]
+    assert native["ranked_results"] == [row]
 
 
 @pytest.mark.asyncio
@@ -121,7 +180,12 @@ async def test_private_successor_search_enrichment_without_public_expansion(data
 @pytest.mark.parametrize("surface", ["native", "mcp"])
 @pytest.mark.parametrize("tool", ["search", "semantic_search", "route"])
 async def test_all_read_surfaces_active_only_and_include_inactive(
-    database, monkeypatch, synthetic_storage_env, flag, surface, tool,
+    database,
+    monkeypatch,
+    synthetic_storage_env,
+    flag,
+    surface,
+    tool,
 ):
     from memory_server.plugins.hermes import provider as native
     from memory_server.router.embedding_router import EmbeddingRouter
@@ -130,11 +194,14 @@ async def test_all_read_surfaces_active_only_and_include_inactive(
 
     for state in ("active", "validated", "candidate", "discarded", "superseded", "stale", "contradicted"):
         await seed(database, ident=state, state=state)
-    ids = [deterministic_vector_id("fact", state) for state in
-           ("active", "discarded", "superseded", "stale", "contradicted")]
+    ids = [
+        deterministic_vector_id("fact", state)
+        for state in ("active", "discarded", "superseded", "stale", "contradicted")
+    ]
     payload = dict(semantic_results=[{"id": i} for i in [*ids, "unknown"]], total=6, stage=2, route="semantic")
     ranked = [Row("semantic", {"id": i}) for i in ids] + [
-        Row("graph", {"id": ids[-1]}), Row("semantic", {"id": "unknown"}),
+        Row("graph", {"id": ids[-1]}),
+        Row("semantic", {"id": "unknown"}),
     ]
     route_payload = dict(all_results=ranked, total=7, sources={}, stage=2, route="hybrid", extra=True)
     router_payload = route_payload if tool == "route" else payload
@@ -154,7 +221,8 @@ async def test_all_read_surfaces_active_only_and_include_inactive(
         # Opt-in must not load retirement SQL at all.
         monkeypatch.setattr(mcp, "load_retired", AsyncMock(side_effect=AssertionError("loaded")))
         monkeypatch.setattr(
-            "memory_server.api.retrieval_filter.load_retired", AsyncMock(side_effect=AssertionError("loaded")),
+            "memory_server.api.retrieval_filter.load_retired",
+            AsyncMock(side_effect=AssertionError("loaded")),
         )
     handler = plugin._get_tool_handler(tool) if surface == "native" else getattr(mcp, f"{tool}_tool")
     kwargs = {} if flag is None else {"include_inactive": flag}
@@ -163,7 +231,9 @@ async def test_all_read_surfaces_active_only_and_include_inactive(
         assert result["total"] == (7 if flag is True else 3)
         assert {r["id"] for r in result["results"]} == (
             {"active", "validated", "candidate", "discarded", "superseded", "stale", "contradicted"}
-            if flag is True else {"active", "validated", "candidate"})
+            if flag is True
+            else {"active", "validated", "candidate"}
+        )
     elif tool == "semantic_search":
         assert result["total"] == (6 if flag is True else 2)
         assert result["semantic_results"][-1] == {"id": "unknown"}
