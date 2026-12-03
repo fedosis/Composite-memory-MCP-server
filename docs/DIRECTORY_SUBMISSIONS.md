@@ -17,12 +17,13 @@ CMMS is designed for agents that need more structure than generic vector-only me
 ## Feature bullets
 
 - MCP stdio server: run with `memory-server serve`.
-- 14 registered tools: `ping`, `search`, `get_context`, `remember`, `learn`, `semantic_search`, `graph_search`, `route`, `audit`, `metrics`, `set_belief`, `get_belief`, `resolve_conflict`, `reflect`.
+- 16 registered MCP tools: `ping`, `search`, `get_context`, `remember`, `learn`, `semantic_search`, `graph_search`, `add_relation`, `invalidate`, `route`, `audit`, `metrics`, `set_belief`, `get_belief`, `resolve_conflict`, `reflect`.
 - Local-first SQLite storage for facts, beliefs, receipts, lifecycle, and audit data.
 - Provenance receipts with source, timestamp, confidence, and lifecycle status.
 - Optional vector retrieval: LanceDB default code path, Qdrant configurable with `MEMORY_VECTOR_BACKEND=qdrant`.
 - Graph lookup/pathfinding through the current in-memory `SimpleGraph` implementation.
-- Hermes native MemoryProvider plugin for auto-recall/auto-retain lifecycle hooks.
+- Optional in-process Hermes MemoryProvider plugin for auto-recall/auto-retain lifecycle hooks.
+- Separate native-proxy option: AF_UNIX client to a `native-serve` process; see `docs/native-proxy.md`. The proxy client is stdlib-only; Hermes-only dependencies apply to in-process integration.
 - v0.11 deterministic admission gate: ephemeral/durable/important classification and TTL-aware pruning.
 - v0.11 LongMemEval-S harness: raw/source/canonical retrieval scoring and deterministic built-in baseline.
 

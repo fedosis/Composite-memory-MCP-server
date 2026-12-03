@@ -169,7 +169,7 @@ memory-server install-hermes-plugin
 hermes gateway restart
 ```
 
-See [Integration Guide](docs/INTEGRATION.md) for details.
+See [Integration Guide](../docs/INTEGRATION.md) for details.
 ```
 
 ## Acceptance Criteria

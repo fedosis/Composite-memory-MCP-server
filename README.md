@@ -170,7 +170,7 @@ active lifecycle so stale knowledge can be discarded without archaeology.
 ### Run tests and lint
 
 ```bash
-pytest tests/ -q
+./scripts/run-tests.sh
 ruff check src/
 ```
 
@@ -204,8 +204,11 @@ memory-server install-hermes-plugin --hermes-home ~/.hermes/profiles/coder
 The CPU PyTorch index avoids pulling CUDA libraries on CPU-only installations.
 For Qdrant, use `.[hermes,sentence,qdrant]` instead of `.[hermes,sentence,lancedb]`.
 For GPU embeddings, replace the CPU PyTorch index with the matching index from
-the official PyTorch selector. After installation, run `hermes gateway restart`
-from an interactive shell and verify the provider status. See the [Hermes Integration
+the official PyTorch selector. After installing or updating this **in-process**
+provider, run `hermes gateway restart` from an interactive shell and verify its
+provider status. This requirement does not apply to a compatible backend-only
+update of the separate native service. For that route, see
+[Native proxy deployment](docs/native-proxy.md). See the [Hermes Integration
 Guide](docs/INTEGRATION.md) for runtime selection and v0.19 compatibility notes.
 
 ## Dev Setup
@@ -676,28 +679,31 @@ WAL mode allows simultaneous reads while a single writer is active, which is cri
 ### Alembic Migrations
 
 The only supported entrypoint is `alembic.ini` (`alembic/env.py`). It loads
-both revision directories and exposes exactly one head, `0005`. The old
-`migrations/env.py` fails with instructions to use the official configuration;
-old revision files and identifiers remain available.
+both revision directories and exposes exactly one head, `0007`. The revision
+path continues from the `0005` bridge through `0006` read indexes to `0007`
+relation read indexes. The old `migrations/env.py` fails with instructions to
+use the official configuration; old revision files and identifiers remain available.
 
 **PR-3 is not permission to upgrade production.** The historical decision and
 fact dedup migrations still delete duplicate rows and owned records. PR-4 must
 address that destructive behavior. Test only disposable databases or a verified
 SQLite backup; never run `stamp head` to bypass schema work.
 
-Installed-revision transition map (all finish at `0005`):
+Installed-revision transition map (all finish at `0007`):
 
 | Installed revision | Work remaining through the official entrypoint |
 |---|---|
-| empty/unversioned compatible runtime schema | `70e6afc8d15d`, both branches below, B2, bridge |
-| `70e6afc8d15d` | `5d4e3c2b1a0f → 6a7b8c9d0e1f` and `0001 → 0002 → 0003 → 0004`, then B2/bridge |
-| `0001` | `0002 → 0003 → 0004`, missing outbox/decision branch, B2/bridge |
-| `0002` | `0003 → 0004`, missing outbox/decision branch, B2/bridge |
-| `0003` | `0004`, missing outbox/decision branch, B2/bridge |
-| `0004` | missing outbox/decision branch, B2/bridge |
-| `5d4e3c2b1a0f` | `6a7b8c9d0e1f`, missing `0001–0004`, B2/bridge |
-| `6a7b8c9d0e1f` | missing `0001–0004`, B2/bridge |
-| `b2f3a4c5d6e7` (B2) | additive `0005` reconciliation, including absent facts/beliefs FTS, beliefs/evidence and claim relations |
+| empty/unversioned compatible runtime schema | `70e6afc8d15d`, both branches below, B2, bridge, `0006`, `0007` |
+| `70e6afc8d15d` | `5d4e3c2b1a0f → 6a7b8c9d0e1f` and `0001 → 0002 → 0003 → 0004`, then B2/bridge, `0006`, `0007` |
+| `0001` | `0002 → 0003 → 0004`, missing outbox/decision branch, B2/bridge, `0006`, `0007` |
+| `0002` | `0003 → 0004`, missing outbox/decision branch, B2/bridge, `0006`, `0007` |
+| `0003` | `0004`, missing outbox/decision branch, B2/bridge, `0006`, `0007` |
+| `0004` | missing outbox/decision branch, B2/bridge, `0006`, `0007` |
+| `5d4e3c2b1a0f` | `6a7b8c9d0e1f`, missing `0001–0004`, B2/bridge, `0006`, `0007` |
+| `6a7b8c9d0e1f` | missing `0001–0004`, B2/bridge, `0006`, `0007` |
+| `b2f3a4c5d6e7` (B2) | additive `0005` reconciliation, then `0006` and `0007` |
+| `0005` | `0006 → 0007` |
+| `0006` | `0007` |
 
 `0001` is now a compatibility checkpoint following the explicit historical
 initial DDL (`70e6afc8d15d`), not an import of today's ORM. B2 follows `0004`
@@ -708,15 +714,15 @@ The bridge does not rewrite application rows; incompatible existing schemas
 are not silently stamped. Online inspection is required; offline `--sql` is
 not an installed-database migration procedure.
 
-To inspect the graph without opening a database:
+To inspect the graph without opening a database (use the repository virtualenv interpreter):
 
 ```bash
-.venv/bin/python3.12 -m alembic -c alembic.ini heads
+.venv/bin/python -B -m alembic -c alembic.ini heads
 ```
 
 For a disposable copy, create a separate ini with absolute `script_location`,
 `version_locations`, `prepend_sys_path`, and `sqlalchemy.url` pointing at that
-copy. Then run `.venv/bin/python3.12 -m alembic -c /tmp/copy.ini upgrade head`
+copy. Then run `.venv/bin/python -B -m alembic -c /tmp/copy.ini upgrade head`
 from a temporary directory with a clean environment. Do not use the default
 relative database URL for installed databases.
 

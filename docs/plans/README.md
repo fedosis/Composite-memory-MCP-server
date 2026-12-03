@@ -5,7 +5,7 @@
 **планы и спецификации**. Исторический текст планов и заявленные целевые
 релизы сохранены.
 
-Текущий код на момент добавления раздела: `bdebd4e` (release 0.12.0).
+Исторический снимок кода на момент добавления раздела: `bdebd4e` (release 0.12.0). Сведения об этом снимке не описывают текущий HEAD.
 Релиз `v0.12.0` (2026-11-12) влит в основную ветку `cmms-upgrade-v0.12.0`:
 рефакторинг runtime-архитектуры и серия HTTP Gateway (S01–S20) включены в
 релиз. Операционный HTTP-шелл доступен как `memory-server daemon` (шесть
@@ -32,7 +32,7 @@ Neural Studio и удалённое развёртывание остаются 
 ## Порядок реализации
 
 ```text
-CMMS Runtime Architecture Refactor (v0.13, Phase 0)
+CMMS Runtime Architecture Refactor (историческая цель: v0.13, Phase 0)
         ↓
 HTTP Gateway                       (Phase 1–2, 4, 6)
         ↓
@@ -52,7 +52,9 @@ transport-адаптерами над одним application-service layer, а �
 
 ## Краткое содержание планов
 
-### 1. CMMS Runtime Architecture Refactor (`v0.13.x`)
+### 1. CMMS Runtime Architecture Refactor (историческая целевая версия: `v0.13.x`)
+
+Этот план выполнен и выпущен в `v0.12.0`; целевые номера и формулировки ниже сохранены как исторический текст. Не считать будущими задачами уже выполненные runtime-фазы.
 
 Внутренний рефакторинг архитектуры без изменения наблюдаемого поведения памяти.
 Разделяет код на слои `transport → application services → runtime → storage
@@ -84,6 +86,8 @@ providers`, убирает из `server.py` роль memory engine и module-lev
   разделением canonical relations и projection, Conflict Center, Retrieval Lab
   (FTS/vector/graph contributions + RankMerger), Context Preview, Admission
   Inspector, Outbox/Index health, Audit и Benchmark UI.
+
+Фактическая граница релиза: loopback `daemon` и local tokens включены в v0.12.0. RBAC, SSE, TLS/remote hardening и Neural Studio ниже остаются proposal/не реализованы; их перечисление — содержание исторической спецификации, не статус поставки.
 
 Ключевое требование: **HTTP Gateway exposes CMMS; Neural Studio explains CMMS;
 neither reimplements CMMS.** Семантика памяти остаётся в существующих сервисах

@@ -12,7 +12,7 @@
 > не опубликованы. Базовый runtime использует SQLite/FTS5, LanceDB по
 > умолчанию или Qdrant опционально для semantic search, и in-memory
 > SimpleGraph для графа. `CMMSRuntime` владеет lifecycle и ресурсами; MCP
-> stdio и in-process Hermes — адаптеры над ним. Опциональный loopback HTTP
+> stdio и in-process Hermes — адаптеры над ним. Отдельно реализован native proxy: `native-serve` владеет runtime через `HermesProvider`, а stdlib-only клиент Hermes общается с ним по AF_UNIX короткими сессиями; это отдельный процесс, не in-process путь. Подробности и границы — [docs/native-proxy.md](native-proxy.md). Опциональный loopback HTTP
 > shell доступен как `memory-server daemon` (extra `gateway`). Neo4j/Graphiti —
 > будущая линия развития, не подключенная в v0.12. Hermes — опциональная
 > интеграция `[hermes]`, см. `docs/INTEGRATION.md`.

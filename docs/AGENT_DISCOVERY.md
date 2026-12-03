@@ -19,7 +19,7 @@ v0.12.0 ships transport-independent runtime ownership (`CMMSRuntime` owns
 lifecycle and resources; MCP stdio and the in-process Hermes path are adapters),
 lifecycle retrieval (`invalidate`, `include_inactive`, `superseded_by`), and an
 optional loopback-only HTTP shell (`memory-server daemon`, `gateway` extra).
-The Hermes provider remains an in-process integration, not a new transport.
+The Hermes provider remains an in-process integration, not a new transport. A separately implemented native-proxy path uses an AF_UNIX socket to a distinct `native-serve` process; see [docs/native-proxy.md](native-proxy.md).
 
 Publication channel order for public docs is: GitHub source/release first, PyPI only after verified package publication, official MCP Registry only after accepted registry submission, Smithery/Glama only after explicit directory publication, then Hermes community documentation for optional Hermes users.
 
@@ -29,6 +29,7 @@ Publication channel order for public docs is: GitHub source/release first, PyPI 
 |------|--------|-------|
 | MCP stdio | Implemented | `memory-server serve` runs `mcp.run(transport="stdio")`. |
 | Hermes native MemoryProvider | Implemented | `memory-server install-hermes-plugin` registers an in-process Hermes provider. This is not an MCP transport. |
+| Hermes native proxy (AF_UNIX) | Implemented | `native-serve` owns runtime via `HermesProvider`; stdlib-only proxy client opens a short socket session per call. Separate process boundary; see [native-proxy.md](native-proxy.md). |
 | Loopback HTTP gateway | Implemented (optional) | `memory-server daemon` + `memory-server token`; requires the `gateway` extra; binds loopback only and is not exposed remotely. |
 | Remote HTTP/SSE MCP server | Not implemented | Do not advertise `remotes` in registry metadata until a remote endpoint exists. |
 
@@ -49,7 +50,7 @@ Development/full optional install:
 pip install -e ".[dev]"
 ```
 
-Optional extras are declared for Qdrant, LanceDB, Hermes integration, sentence-transformers, and OpenAI clients. The base package uses SQLite/FTS5 and MCP stdio. The `[hermes]` extra is an optional integration path, not a base runtime dependency.
+Optional extras are declared for Qdrant, LanceDB, Hermes integration, sentence-transformers, and OpenAI clients. Hermes dependencies are installed in the Hermes environment only for in-process integration; the native proxy client is stdlib-only and does not require the Hermes extra in its process. The base package uses SQLite/FTS5 and MCP stdio. The `[hermes]` extra is an optional integration path, not a base runtime dependency.
 
 ## MCP client configuration
 

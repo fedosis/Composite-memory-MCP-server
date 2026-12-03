@@ -6,7 +6,9 @@
 > transport-independent runtime/factory/application layer, the optional
 > in-process Hermes native provider, and the gateway series (S01–S20).
 > `CMMSRuntime` owns lifecycle and resources; MCP stdio and the in-process
-> `[hermes]` path are adapters. An optional **loopback-only** HTTP shell is
+> `[hermes]` path are adapters. A separate native-proxy service is also
+> implemented: it owns its runtime and exposes AF_UNIX to a stdlib-only Hermes
+> client (see [native proxy](native-proxy.md)); it is not in-process. An optional **loopback-only** HTTP shell is
 > available as `memory-server daemon` (requires the `gateway` extra); there is
 > no remote/public HTTP/SSE deployment. Neo4j is not wired into the v0.12
 > runtime.
@@ -83,6 +85,14 @@ flowchart TB
 
     Clients -->|MCP stdio| MCP
     HC -.->|in-process MemoryProvider| HERMES
+    subgraph HermesProcess["Hermes process — native-proxy mode"]
+        NATIVECLIENT["memory_server_proxy client\n(stdlib-only)"]
+    end
+    subgraph NativeOwnerProcess["Separate CMMS owner process"]
+        NATIVESERVICE["native-serve\n(HermesProvider + owned runtime)"]
+    end
+    HC -.->|MemoryProvider calls| NATIVECLIENT
+    NATIVECLIENT -->|AF_UNIX: hello / op / close per call| NATIVESERVICE
     MCP --> RF
     HERMES --> RF
     RF --> RT
@@ -122,7 +132,9 @@ flowchart TB
 `CMMSRuntime` owns lifecycle, the storage lock, and resources. Adapters reach
 it through `RuntimeFactory` (Hermes also uses `RuntimeManager`). MCP stdio is
 the default external transport. The Hermes native provider is an optional
-in-process integration, not a new network transport. An optional loopback-only
+in-process integration, not a network transport. Separately, native proxy uses
+a stdlib-only AF_UNIX client and a `native-serve` process that owns the runtime;
+it is a local IPC path, not an all-in-process composition (details: [native-proxy.md](native-proxy.md)). An optional loopback-only
 HTTP shell (`memory-server daemon`, `gateway` extra) serves the profile routes
 from a local registry and does not replace MCP stdio. MCP and Hermes are
 separate compositions; a process does not hold two runtime owners for one root.
