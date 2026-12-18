@@ -1,0 +1,25 @@
+{
+  "root": "/home/shtorm/memory-server-dev",
+  "base": "863365298c36cce40c1a710aa008553304041850",
+  "checks": {
+    "frontmatter_links_examples": "PASS; 8 payloads",
+    "sdist_then_wheel": "PASS",
+    "package_bytes": "PASS",
+    "documented_wheel_install": "PASS",
+    "diff_check": "PASS",
+    "security": "NOT RUN, owner instruction"
+  },
+  "tooling_interpreter": "/home/shtorm/memory-server/.venv/bin/python",
+  "tooling_note": "Existing build frontend only; candidate built from isolated snapshot of development checkout, not from deployment source. No provider initialized.",
+  "candidate": {
+    "README.md": "df68d51fef388d92b9de46ffba3d9e9cb9c82a1ba251deae51ad5043101cccbf",
+    "pyproject.toml": "0c378e9d38c9bce6973036d6d696550b7cff421a127fef9396cc04fb1b3305a1",
+    "src/memory_server/skills/memory-server/SKILL.md": "b49673032a4ed32afc34c1806c26fc60455def09f51fcf2e229765d274a897eb",
+    "src/memory_server/skills/memory-server/references/examples.md": "14d9f44be9e34b2e75020db61e51f34e87100029bf08a583cb3b73d3adb169d9"
+  },
+  "artifacts": {
+    "/home/shtorm/.hermes/cache/scratch/cmms-usage-skill-transfer-01/dist/composite_memory_mcp_server-0.12.0-py3-none-any.whl": "08d14b0daa6c409275756baabcba33c110a72644eba093569837aaf2f754455d",
+    "/home/shtorm/.hermes/cache/scratch/cmms-usage-skill-transfer-01/dist/composite_memory_mcp_server-0.12.0.tar.gz": "efa2881fbaf028f5228c26423451e36c5bc7e4419ce57ad6a519dd2de8da8afb",
+    "/home/shtorm/.hermes/cache/scratch/cmms-usage-skill-transfer-01/build.log": "a86127d1766f6f555b86e7b30cf8d090db6f21ff3126d92633216c8ff0db6862"
+  }
+}

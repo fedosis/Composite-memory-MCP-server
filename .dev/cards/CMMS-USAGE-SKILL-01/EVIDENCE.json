@@ -1,0 +1,52 @@
+{
+  "checks": {
+    "frontmatter_links_json_schema": "PASS (8 examples, earlier validation)",
+    "build_sdist_then_wheel": "PASS",
+    "package_asset_bytes": "PASS",
+    "readme_install_from_extracted_wheel": "PASS",
+    "git_diff_check": "PASS",
+    "security": "NOT RUN (owner instruction)"
+  },
+  "artifacts": {
+    "/home/shtorm/.hermes/cache/scratch/cmms-usage-skill-01/dist/composite_memory_mcp_server-0.12.0.tar.gz": "a220c81e4fbd0563aa80f7bd86e9f4e48c4cd1b08ce684b9ab1fcad126fe7878",
+    "/home/shtorm/.hermes/cache/scratch/cmms-usage-skill-01/dist/composite_memory_mcp_server-0.12.0-py3-none-any.whl": "21b82c9f47d233e72afceb6ec641909341880f7e64fa145d4a66c6634c04e7ad",
+    "/home/shtorm/.hermes/cache/scratch/cmms-usage-skill-01/build.log": "3aaf04eb18e3a88e7ccc02e33c370267241ada2963fc340db353bbe0e25e0a98"
+  },
+  "candidate": {
+    "README.md": "bb7d3cb3c9a8df92dc51898cd6bc9750a49008e996aa59a3d17b6566d3e45c64",
+    "pyproject.toml": "0c378e9d38c9bce6973036d6d696550b7cff421a127fef9396cc04fb1b3305a1",
+    "src/memory_server/skills/memory-server/SKILL.md": "b49673032a4ed32afc34c1806c26fc60455def09f51fcf2e229765d274a897eb",
+    "src/memory_server/skills/memory-server/references/examples.md": "14d9f44be9e34b2e75020db61e51f34e87100029bf08a583cb3b73d3adb169d9"
+  },
+  "warnings": "Existing setuptools project.license table and license classifier deprecations only.",
+  "review": {
+    "verdict": "APPROVE",
+    "findings": 0,
+    "observed_provider": "deepseek",
+    "observed_model": "deepseek-v4-pro",
+    "api_endpoint": "https://api.deepseek.com",
+    "review_file": "REVIEW.json",
+    "raw": {
+      "/home/shtorm/.hermes/cache/scratch/cmms-usage-skill-01/REVIEW_REQUEST.txt": "ba20dcba06916f4af03a65c3c54e5de73a7442ff5ee81206a6992c8710e0e538",
+      "/home/shtorm/.hermes/cache/scratch/cmms-usage-skill-01/route-probe.json": "778452993489b695dec22af127c15f8de597e5d9e07d0354e9c3c48c0f353044",
+      "/home/shtorm/.hermes/cache/scratch/cmms-usage-skill-01/review-response.json": "48745d6561292c4cbd8d97b7d04ca5745e834570ef21b46ab0c55ce89eedacb1",
+      "/home/shtorm/.hermes/cache/scratch/cmms-usage-skill-01/review-response-round1-truncated.json": "f46734f6126cc69067daa29c40ad24350f519a457ab310b06ad211fc14566a23"
+    },
+    "initial_attempt": "12000 reasoning-token cutoff, no verdict; preserved as truncated, not counted as review. Final same-model lightweight review completed with thinking disabled."
+  },
+  "operator": {
+    "activation": "ACTIVATION.json",
+    "native_service": "cmms-native.service",
+    "store_id": "739ea915-99f6-4ebd-a086-619c67896e4c",
+    "epoch": "8aa5119c-5cc6-45d7-aed3-3f4cc94e12de",
+    "status": "READY",
+    "read_only_profile_probe": {
+      "path": "/home/shtorm/.hermes/cache/scratch/cmms-usage-skill-01/probe-profiles.log",
+      "sha256": "3e5eeb9d3e2b02fd2ebf970bf6965b3992583d63253a73cd60337aea11ba244f",
+      "result": "PASS for default, lander, invest-agent; each installed proxy exposes 15 tools, ping ok, and reads known exact-subject fact"
+    },
+    "builtin_file_memory": "disabled for all 3 CMMS profiles",
+    "skill_discovery": "enabled in hermes skills list for all 3; skill_view succeeded for default",
+    "gateway_restart": "not performed; plugins enable reported live plugin reload"
+  }
+}

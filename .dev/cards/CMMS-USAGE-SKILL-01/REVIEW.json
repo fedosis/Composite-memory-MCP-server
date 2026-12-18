@@ -1,0 +1,22 @@
+{
+  "verdict": "APPROVE",
+  "findings": [],
+  "checks": [
+    "Frontmatter YAML fields (name, description, version, license, metadata.hermes.tags/category) are valid and appropriate",
+    "All referenced tool names (get_context, search, semantic_search, route, graph_search, get_belief, remember, learn, set_belief, invalidate, ping) exist in the supplied native schema",
+    "Tool argument guidance matches the supplied schema defaults, required fields, and JSON-encoded string requirements for sources/tags",
+    "Correction workflow (supersede/discard/stale, successor prerequisites, expected_version) is accurately described and matches invalidate implementation constraints",
+    "No misleading statements about MEMORY.md fallback, provider activation, or ping limitations",
+    "Packaging: pyproject.toml includes the skill SKILL.md and references/*.md via package-data; packages list includes memory_server.skills to ensure the directory is included",
+    "Wheel/sdist builds pass and package assets are identical (from EVIDENCE.json)",
+    "README install snippet correctly imports memory_server resources, copies skill tree to a profile's skills directory, and instructs auto_load configuration",
+    "Documented install was rehearsed in a synthetic Hermes home and passed (from EVIDENCE.json)",
+    "No security review performed per owner instruction"
+  ],
+  "limitations": [
+    "Review is confined to the supplied diff/artifacts and source excerpts; the full repository state may have additional context not considered",
+    "Operator activation changes (CMMS profile auto-load, lander/invest-agent proxy configuration) are out of scope and not reviewed",
+    "Examples use placeholder IDs, dates, and source strings; they instruct replacement before use, which is appropriate for a skill asset",
+    "Schema validation used the native proxy schema and source excerpts; MCP-prefixed tool names may vary at runtime"
+  ]
+}

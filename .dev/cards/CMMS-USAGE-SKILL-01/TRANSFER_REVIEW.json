@@ -1,0 +1,41 @@
+{
+  "verdict": "APPROVE",
+  "findings": [],
+  "checks": [
+    "README additions accurately describe the separate development checkout and deployment checkout requirement; instructions use `~/memory-server-dev` example and preserve unrelated artifacts",
+    "New Development and deployment checkouts section aligns with the owner correction; no conflicting instructions remain",
+    "Skill installation snippet correctly uses importlib.resources with `memory_server` package and `skills/memory-server` subpath, matching the packaged skill files",
+    "Skill asset paths in README (`src/memory_server/skills/memory-server/SKILL.md`) are correct for the repository layout",
+    "pyproject package-data includes both SKILL.md and references/*.md, so the skill and examples are packaged in wheel/sdist for portable installation",
+    "README auto_load reference correctly points to the profile config.yaml `skills.auto_load` list and preserves other entries",
+    "README notes provider activation is separate; consistent with prior approval scope",
+    "No code, API, behavior, or schema changes in the four source files (only README doc updates and checkout relocation)",
+    "SHA256 hashes provided match the previously approved skill and examples bytes; no content drift",
+    "No security review performed per owner instruction"
+  ],
+  "limitations": [
+    "Review limited to the provided diff and hashes; surrounding repository content not independently re-verified beyond the scoped files",
+    "Runtime behavior unaffected by documentation-only changes in this review",
+    "The README install snippet assumes the Hermes profile directory structure; operator must adjust HERMES_HOME and auto_load as needed",
+    "Out of scope: unrelated files and existing research artifacts in the deployment checkout remain excluded from review"
+  ],
+  "observed_route": {
+    "model": "deepseek-v4-pro",
+    "endpoint": "https://api.deepseek.com",
+    "response_id": "2dbe2c60-7dd8-4e83-aadf-68529127c71a",
+    "finish_reason": "stop",
+    "usage": {
+      "completion_tokens": 364,
+      "prompt_tokens": 4958,
+      "total_tokens": 5322,
+      "completion_tokens_details": null,
+      "prompt_tokens_details": {
+        "audio_tokens": null,
+        "cache_write_tokens": null,
+        "cached_tokens": 0
+      },
+      "prompt_cache_hit_tokens": 0,
+      "prompt_cache_miss_tokens": 4958
+    }
+  }
+}

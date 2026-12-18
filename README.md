@@ -251,6 +251,52 @@ memory-server --help
 - [Development Plans](docs/plans/) — runtime architecture refactor shipped in v0.12.0; HTTP gateway shell available as the optional loopback `daemon`; Neural Studio remains a proposal
 - [Contracts](contracts/) — JSON Schema 2020-12 tool contracts
 
+## Development and deployment checkouts
+
+Use a separate development checkout (for example `~/memory-server-dev`) for
+source changes, project-owned skills, tests, commits and pushes. Keep the
+operational checkout (for example `~/memory-server`) for authorized deployment
+only. Before editing, verify the Git root, branch and working-tree changes;
+transfer only the task's named files and preserve unrelated local artifacts.
+Installing a skill into an agent profile is separate from changing its source.
+
+## Agent usage skill (bundled)
+
+The portable [memory-server skill](src/memory_server/skills/memory-server/SKILL.md)
+ships in this repository and in the Python wheel/sdist. It covers recall before
+writing, atomic facts versus extraction and beliefs, provenance, correction,
+readback verification, and unavailable/uncertain outcomes. It is an instruction
+asset, not a provider installer: it does not enable CMMS or change a data store.
+
+Install/update it using the Python environment where CMMS is installed. Set the
+**target profile explicitly** (use `~/.hermes` for the default profile):
+
+```bash
+export HERMES_HOME="$HOME/.hermes/profiles/example"
+python - <<'PY_SKILL'
+import os
+import shutil
+from importlib.resources import files
+from pathlib import Path
+
+home = Path(os.environ["HERMES_HOME"]).expanduser()
+if not (home / "config.yaml").is_file():
+    raise SystemExit("Set HERMES_HOME to an existing Hermes profile")
+source = files("memory_server").joinpath("skills", "memory-server")
+target = home / "skills" / "memory-server"
+shutil.copytree(str(source), target, dirs_exist_ok=True)
+print(target / "SKILL.md")
+PY_SKILL
+```
+
+This updates the bundled files at `skills/memory-server/`. Load it with
+`skill_view(name="memory-server")`. For automatic loading add `memory-server` to
+that profile's existing `skills.auto_load` list in `config.yaml`, preserving the
+other entries; start a fresh session to load the updated instructions. Repeat for
+each profile that uses CMMS. Provider activation is separate: see
+[Hermes integration](docs/INTEGRATION.md) or
+[native proxy deployment](docs/native-proxy.md).
+
 ## API Reference
 
 The MCP stdio surface exposes sixteen tools in v0.12.0 (`add_relation` and

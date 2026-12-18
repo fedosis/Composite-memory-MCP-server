@@ -1,0 +1,34 @@
+[
+  {
+    "profile": "default",
+    "provider": "memory_server_proxy",
+    "memory_enabled": false,
+    "auto_load": [
+      "tool-use-principles",
+      "boring-engineering",
+      "memory-server"
+    ],
+    "skill": "/home/shtorm/.hermes/skills/memory-server/SKILL.md",
+    "backup": "/home/shtorm/.hermes/config.yaml.bak-cmms-skill-20261218T001535Z"
+  },
+  {
+    "profile": "lander",
+    "provider": "memory_server_proxy",
+    "memory_enabled": false,
+    "auto_load": [
+      "memory-server"
+    ],
+    "skill": "/home/shtorm/.hermes/profiles/lander/skills/memory-server/SKILL.md",
+    "backup": "/home/shtorm/.hermes/profiles/lander/config.yaml.bak-cmms-skill-20261218T001536Z"
+  },
+  {
+    "profile": "invest-agent",
+    "provider": "memory_server_proxy",
+    "memory_enabled": false,
+    "auto_load": [
+      "memory-server"
+    ],
+    "skill": "/home/shtorm/.hermes/profiles/invest-agent/skills/memory-server/SKILL.md",
+    "backup": "/home/shtorm/.hermes/profiles/invest-agent/config.yaml.bak-cmms-skill-20261218T001537Z"
+  }
+]
