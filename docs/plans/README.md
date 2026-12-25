@@ -28,6 +28,7 @@ Neural Studio и удалённое развёртывание остаются 
 |---|---|---|---|
 | [CMMS Runtime Architecture Refactor](CMMS_Runtime_Architecture_Refactor_Plan.md) | `v0.12.0` | `done` — merged and released in 0.12.0 | — |
 | [HTTP Gateway и Neural Studio](CMMS_HTTP_Gateway_Neural_Studio_Spec.md) | после `v0.12.x` | `in progress` — loopback `daemon` + local tokens shipped in 0.12.0; Neural Studio / remote hardening are `proposal` | Runtime Architecture Refactor |
+| [Авторы, владельцы и канонические теги CMMS](CMMS_Authorship_Ownership_Tags_Proposal.md) | не назначен | `proposal` — [независимое ревью](CMMS_Authorship_Ownership_Tags_Review.md) одобрило переход к архитектуре, не реализацию | — |
 
 ## Порядок реализации
 
