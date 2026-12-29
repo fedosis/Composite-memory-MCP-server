@@ -1,33 +1,100 @@
 # Composite Memory MCP Server — Usage Reference
 
-## Quick Start
+## Direct stdio client ID (V1)
 
-```bash
-# Setup
-python3.11 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
+Configure the client to launch the executable with a stable ID:
 
-# Run server
-memory-server serve
+```json
+{"command":"memory-server","args":["serve","--client-id","desk-a"]}
+```
 
-# In another terminal — test
-source .venv/bin/activate
-python3 -c "
+Use 1–64 lowercase ASCII letters/digits, dot, underscore or hyphen, starting
+with a letter or digit. `all` is reserved. Reuse the same ID on reconnect.
+Omission or an unusable ID still allows initialization, protocol ping and tool
+listing, but tool execution stops; there is no silent compatibility mode.
+Tool calls return this error:
+
+```text
+CMMS_CLIENT_ID_REQUIRED: configure memory-server serve --client-id <id> (1–64 lowercase ASCII letters/digits, dot, underscore or hyphen; start with a letter/digit; all is reserved).
+```
+
+On the enabled path, a new noncolliding `remember` fact records immutable
+creator and initial owner (`direct:desk-a` for this example). `source` is
+independent and does not confer ownership. Direct SQL `search` sees own facts
+plus migrated common facts, not other clients' or unclassified facts. A different
+ID changes grouping and scope, not existing rows. The ID is not a credential and
+never expands store admission. Any future `all_owners` mode would still require
+an ID and stay inside the admitted store; no such mode is implemented here.
+
+This is a staged, noncolliding `remember` proof: global uniqueness and legacy
+reinforcement behavior are unchanged. Other writers and read surfaces do not
+adopt this scope. It does not qualify a standalone deployment or establish full
+backend parity.
+
+Save the following as `probe_stdio.py` and pass the absolute path of the
+`memory-server` executable and an existing disposable scratch directory. The
+example uses separate synthetic roots for identified and missing-ID calls.
+
+```python
+import asyncio
+import os
+import sys
+import tempfile
+from pathlib import Path
+
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-import asyncio, json
 
-async def test():
-    params = StdioServerParameters(command='memory-server', args=['serve'])
-    async with stdio_client(params) as (r, w):
-        async with ClientSession(r, w) as s:
-            await s.initialize()
-            r = await s.call_tool('ping', {})
-            print(r.content[0].text)
+REFUSAL = (
+    "CMMS_CLIENT_ID_REQUIRED: configure memory-server serve --client-id <id> "
+    "(1–64 lowercase ASCII letters/digits, dot, underscore or hyphen; start with a letter/digit; all is reserved)."
+)
 
-asyncio.run(test())
-"
+
+async def probe(executable, root, args, is_error):
+    data = root / "data"
+    data.mkdir(exist_ok=True)
+    params = StdioServerParameters(
+        command=str(executable), args=args, cwd=str(root),
+        env={
+            "PATH": os.defpath, "HOME": str(root), "HERMES_HOME": str(root),
+            "TMPDIR": str(root), "MEMORY_SERVER_DATA_ROOT": str(data),
+            "MEMORY_SERVER_DB_URL": f"sqlite+aiosqlite:///{data / 'memory.db'}",
+            "MEMORY_SERVER_LANCEDB_PATH": str(data / "lancedb"),
+            "MEMORY_SERVER_GRAPH_SNAPSHOT_PATH": str(data / "graph.json"),
+            "MEMORY_SERVER_VECTOR_BACKEND": "lancedb", "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+        },
+    )
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            await session.send_ping()
+            tools = (await session.list_tools()).tools
+            assert any(tool.name == "ping" for tool in tools)
+            result = await session.call_tool("ping", {})
+            assert result.isError is is_error
+            if is_error:
+                assert result.structuredContent is None
+            assert len(result.content) == 1 and result.content[0].type == "text"
+            assert result.content[0].text == (REFUSAL if is_error else '{"status": "ok"}')
+            return [(tool.name, tool.inputSchema) for tool in tools]
+
+
+async def main():
+    executable = Path(sys.argv[1]).absolute()
+    with tempfile.TemporaryDirectory(dir=Path(sys.argv[2]).resolve(strict=True)) as tmp:
+        own, missing = Path(tmp) / "own", Path(tmp) / "missing"
+        own.mkdir()
+        missing.mkdir()
+        args = ["serve", "--client-id", "desk-a"]
+        first = await asyncio.wait_for(probe(executable, own, args, False), 15)
+        reconnect = await asyncio.wait_for(probe(executable, own, args, False), 15)
+        without_id = await asyncio.wait_for(probe(executable, missing, ["serve"], True), 15)
+        assert first == reconnect == without_id
+
+
+asyncio.run(main())
 ```
 
 ## MCP Tools Reference

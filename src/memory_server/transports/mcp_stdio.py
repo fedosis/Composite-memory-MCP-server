@@ -14,13 +14,16 @@ import inspect
 import json
 import logging
 import os
+import re
 import uuid
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent
 from storage.outbox_worker import OutboxWorker
 
 from memory_server.api.add_relation import add_relation as add_relation_fn
@@ -38,6 +41,7 @@ from memory_server.application.contracts import (
     AuditCommand,
     BeliefPolicy,
     ContextCommand,
+    DirectCallerIdentity,
     GraphPolicy,
     GraphSearchCommand,
     MemoryPolicy,
@@ -477,7 +481,45 @@ async def lifespan(server: FastMCP):
                 _active_composition = None
 
 
-mcp = FastMCP("CompositeMemoryServer", lifespan=lifespan)
+_ID_REQUIRED = (
+    "CMMS_CLIENT_ID_REQUIRED: configure memory-server serve --client-id <id> "
+    "(1–64 lowercase ASCII letters/digits, dot, underscore or hyphen; start with a letter/digit; all is reserved)."
+)
+_request_identity: ContextVar[DirectCallerIdentity | None] = ContextVar("direct_caller_identity", default=None)
+
+
+class _DirectMCP(FastMCP):
+    def __init__(self, identity: DirectCallerIdentity | None = None):
+        self.__identity = identity
+        super().__init__("CompositeMemoryServer", lifespan=lifespan)
+
+    @property
+    def caller_identity(self) -> DirectCallerIdentity | None:
+        return self.__identity
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        identity = self.caller_identity
+        if identity is None:
+            if any(tool.name == name for tool in await self.list_tools()):
+                return CallToolResult(isError=True, content=[TextContent(type="text", text=_ID_REQUIRED)])
+            return await super().call_tool(name, arguments)
+        token = _request_identity.set(identity)
+        try:
+            return await super().call_tool(name, arguments)
+        finally:
+            _request_identity.reset(token)
+
+
+mcp = _DirectMCP()
+_tool_recipes: list[tuple[dict[str, Any], Callable[..., Any]]] = []
+
+
+def _register_tool(**options: Any):
+    def register(fn: Callable[..., Any]):
+        _tool_recipes.append((options, fn))
+        return mcp.tool(**options)(fn)
+
+    return register
 
 
 async def _get_provider() -> SQLiteProvider:
@@ -553,7 +595,7 @@ def _find_exact_match(beliefs: list, proposition: str):
     return None
 
 
-@mcp.tool()
+@_register_tool()
 @_runtime_admitted
 def ping() -> str:
     """Connectivity check — returns OK if server is alive"""
@@ -562,7 +604,7 @@ def ping() -> str:
         return json.dumps({"status": "ok"})
 
 
-@mcp.tool(name="search")
+@_register_tool(name="search")
 @_runtime_admitted
 async def search_tool(
     query: str = "",
@@ -582,6 +624,7 @@ async def search_tool(
     collector = get_collector()
     with collector.tool_call("search") as _ctx:
         provider = await _get_provider()
+        identity = _request_identity.get()
         result = await search_fn(
             provider,
             query=query,
@@ -589,11 +632,12 @@ async def search_tool(
             predicate=predicate if predicate else None,
             limit=limit,
             include_inactive=include_inactive,
+            owner_scope=identity.canonical if identity is not None else None,
         )
         return json.dumps(result)
 
 
-@mcp.tool(name="get_context")
+@_register_tool(name="get_context")
 @_runtime_admitted
 async def get_context_tool(
     task: str,
@@ -618,7 +662,7 @@ async def get_context_tool(
         return json.dumps(result)
 
 
-@mcp.tool(name="remember")
+@_register_tool(name="remember")
 @_runtime_admitted
 async def remember_tool(
     subject: str,
@@ -649,6 +693,7 @@ async def remember_tool(
             "object": object,
             "confidence": confidence,
             "source": source,
+            "caller_identity": _request_identity.get(),
         }
         try:
             graph_router = await _get_graph_router()
@@ -669,7 +714,7 @@ async def remember_tool(
         return json.dumps(serialized)
 
 
-@mcp.tool(name="learn")
+@_register_tool(name="learn")
 @_runtime_admitted
 async def learn_tool(
     text: str,
@@ -720,7 +765,7 @@ def _serialize_route_result(result: dict) -> str:
     return serialize_route_result(result)
 
 
-@mcp.tool(name="semantic_search")
+@_register_tool(name="semantic_search")
 @_stable_projection_errors
 @_runtime_admitted
 async def semantic_search_tool(
@@ -753,7 +798,7 @@ async def semantic_search_tool(
         return _serialize_route_result(results)
 
 
-@mcp.tool(name="graph_search")
+@_register_tool(name="graph_search")
 @_preserve_graph_schema_name
 @_stable_projection_errors
 @_runtime_admitted
@@ -799,7 +844,7 @@ async def graph_search_tool(
 graph_search_fn = graph_search_tool
 
 
-@mcp.tool(name="add_relation")
+@_register_tool(name="add_relation")
 @_stable_projection_errors
 @_runtime_admitted
 async def add_relation_tool(
@@ -822,7 +867,7 @@ async def add_relation_tool(
         return json.dumps(result)
 
 
-@mcp.tool(name="invalidate")
+@_register_tool(name="invalidate")
 @_stable_projection_errors
 @_runtime_admitted
 async def invalidate_tool(
@@ -852,7 +897,7 @@ async def invalidate_tool(
         return json.dumps(result)
 
 
-@mcp.tool(name="route")
+@_register_tool(name="route")
 @_stable_projection_errors
 @_runtime_admitted
 async def route_tool(
@@ -891,7 +936,7 @@ async def route_tool(
         return _serialize_route_result(result)
 
 
-@mcp.tool(name="audit")
+@_register_tool(name="audit")
 @_stable_projection_errors
 @_runtime_admitted
 async def audit_tool(
@@ -918,7 +963,7 @@ async def audit_tool(
         return json.dumps(report)
 
 
-@mcp.tool(name="metrics")
+@_register_tool(name="metrics")
 @_runtime_admitted
 async def metrics_tool() -> str:
     """Return a Prometheus-formatted snapshot of all observability metrics."""
@@ -927,7 +972,7 @@ async def metrics_tool() -> str:
     return generate_latest().decode("utf-8")
 
 
-@mcp.tool(name="set_belief")
+@_register_tool(name="set_belief")
 @_stable_projection_errors
 @_runtime_admitted
 async def set_belief_tool(
@@ -1069,7 +1114,7 @@ async def set_belief_tool(
         return json.dumps(serialized)
 
 
-@mcp.tool(name="get_belief")
+@_register_tool(name="get_belief")
 @_runtime_admitted
 async def get_belief_tool(
     proposition: str = "",
@@ -1128,7 +1173,7 @@ async def get_belief_tool(
         return json.dumps(serialized)
 
 
-@mcp.tool(name="resolve_conflict")
+@_register_tool(name="resolve_conflict")
 @_stable_projection_errors
 @_runtime_admitted
 async def resolve_conflict_tool(
@@ -1444,7 +1489,7 @@ async def resolve_conflict_tool(
         return json.dumps(serialized)
 
 
-@mcp.tool(name="reflect")
+@_register_tool(name="reflect")
 @_runtime_admitted
 async def reflect_tool(
     mode: str = "overview",
@@ -1510,5 +1555,10 @@ async def reflect_tool(
         return json.dumps(result)
 
 
-def run():
-    mcp.run(transport="stdio")
+def run(*, client_id: str | None = None):
+    server = mcp
+    if client_id is not None and client_id != "all" and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", client_id, re.ASCII):
+        server = _DirectMCP(DirectCallerIdentity(f"direct:{client_id}"))
+        for options, fn in _tool_recipes:
+            server.tool(**options)(fn)
+    server.run(transport="stdio")

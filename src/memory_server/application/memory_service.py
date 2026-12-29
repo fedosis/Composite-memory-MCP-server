@@ -161,6 +161,7 @@ class MemoryService:
             confidence=command.confidence,
             source=command.source,
             metadata=receipt_metadata or None,
+            caller_identity=command.caller_identity,
         )
 
         evidence = receipt_metadata.get("evidence") if receipt_metadata else None
@@ -249,6 +250,7 @@ class MemoryService:
             confidence=command.confidence,
             source=command.source,
             metadata=receipt_metadata or None,
+            caller_identity=command.caller_identity,
         )
 
     async def learn(self, command: LearnCommand) -> dict:

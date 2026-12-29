@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import DateTime, Float, Index, String, Text, literal_column, text
+from sqlalchemy import CheckConstraint, DateTime, Float, Index, String, Text, literal_column, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from memory_server.models import Decision
@@ -61,10 +61,16 @@ class DecisionORM(Base):
     lifecycle_state: Mapped[str] = mapped_column(String, default="active")
     version: Mapped[str] = mapped_column(String, default="0.1.0")
 
+    owner: Mapped[str | None] = mapped_column(Text, nullable=True)
+    creator_kind: Mapped[str] = mapped_column(
+        Text, CheckConstraint("creator_kind IN ('unclassified','legacy_label','known_identity')"),
+        nullable=False, server_default="unclassified",
+    )
+
     def to_pydantic(self) -> Decision:
         import json
 
-        return Decision(
+        decision = Decision(
             id=self.id,
             context=self.context,
             choice=self.choice,
@@ -79,6 +85,9 @@ class DecisionORM(Base):
             lifecycle_state=self.lifecycle_state,
             version=self.version,
         )
+        decision._owner = self.owner
+        decision._creator_kind = self.creator_kind
+        return decision
 
     @classmethod
     def from_pydantic(cls, decision: Decision) -> "DecisionORM":
@@ -94,6 +103,8 @@ class DecisionORM(Base):
             confidence=decision.confidence,
             source=decision.source,
             creator=decision.creator,
+            owner=getattr(decision, "_owner", None),
+            creator_kind=getattr(decision, "_creator_kind", None),
             created_at=decision.created_at,
             updated_at=decision.updated_at,
             verification_status=decision.verification_status,

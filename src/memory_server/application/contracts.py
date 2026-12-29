@@ -99,6 +99,13 @@ class AuditCommand:
 
 
 @dataclass(frozen=True, slots=True)
+class DirectCallerIdentity:
+    """Canonical identity from the direct stdio launch arguments."""
+
+    canonical: str
+
+
+@dataclass(frozen=True, slots=True)
 class RememberCommand:
     """Input DTO for the ``remember`` use case."""
 
@@ -109,6 +116,7 @@ class RememberCommand:
     source: str = "user"
     metadata: dict[str, Any] | None = None
     admission: Any | None = None
+    caller_identity: DirectCallerIdentity | None = None
 
 
 @dataclass(frozen=True, slots=True)

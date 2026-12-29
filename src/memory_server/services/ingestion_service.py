@@ -8,6 +8,8 @@ Card 003: Learn-to-Belief Bridge — optional belief extraction after the
 main transaction, using a separate session for belief CRUD.
 """
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import math
@@ -50,6 +52,7 @@ from memory_server.models import (
 )
 
 if TYPE_CHECKING:
+    from memory_server.application.contracts import DirectCallerIdentity
     from memory_server.application.remote_ingestion import LearnPlan
 
 logger = logging.getLogger(__name__)
@@ -327,6 +330,8 @@ class MemoryIngestionService:
         confidence: float = 1.0,
         source: str = "user",
         metadata: dict[str, Any] | None = None,
+        *,
+        caller_identity: DirectCallerIdentity | None = None,
     ) -> dict:
         """Store a fact + receipt + outbox entry in a single transaction.
 
@@ -356,6 +361,7 @@ class MemoryIngestionService:
                     confidence=confidence,
                     source=source,
                     metadata=metadata,
+                    caller_identity=caller_identity,
                 )
 
     async def remember_in_session(
@@ -368,6 +374,7 @@ class MemoryIngestionService:
         confidence: float = 1.0,
         source: str = "user",
         metadata: dict[str, Any] | None = None,
+        caller_identity: DirectCallerIdentity | None = None,
     ) -> dict:
         """Write using only the caller's session, without commit or external effects."""
         _validate_remember_inputs(subject, predicate, object, confidence)
@@ -399,6 +406,18 @@ class MemoryIngestionService:
             source=source,
             created_at=now,
         )
+        if caller_identity is not None:
+            fact.creator = caller_identity.canonical
+            fact._owner = caller_identity.canonical
+            fact._creator_kind = "known_identity"
+
+        if session.get_bind().dialect.name == "sqlite":
+            connection = await session.connection()
+            raw = await connection.get_raw_connection()
+            # SQLite's logical transaction need not enclose a SAVEPOINT. Start
+            # the physical transaction after the dedup read to avoid a stale WAL snapshot.
+            if not raw.dbapi_connection._connection.in_transaction:
+                await connection.exec_driver_sql("BEGIN IMMEDIATE")
         try:
             async with session.begin_nested():
                 stored_fact = await fact_repo.create(fact)

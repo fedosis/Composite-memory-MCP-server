@@ -393,6 +393,9 @@ class SQLiteProvider:
     @staticmethod
     def _record(kind: str, row: Any) -> dict[str, Any]:
         data = dict(row._mapping)
+        if kind in ("fact", "decision", "belief"):
+            data.pop("owner", None)
+            data.pop("creator_kind", None)
         data["memory_type"] = kind
         data["created_at"] = SQLiteProvider._utc(data["created_at"])
         data["updated_at"] = SQLiteProvider._utc(data["updated_at"])
@@ -1125,6 +1128,8 @@ class SQLiteProvider:
         limit: int = 50,
         include_inactive: bool = False,
         lifecycle_state: Optional[str] = None,
+        *,
+        owner_scope: str | None = None,
     ) -> list[Fact]:
         async with await self._get_session() as session:
             repo = await self._get_fact_repo(session)
@@ -1141,6 +1146,7 @@ class SQLiteProvider:
                 max_confidence=max_confidence,
                 lifecycle_state=effective_state,
                 limit=limit,
+                owner_scope=owner_scope,
             )
 
     async def update_fact(self, fact_id: str, **kwargs: Any) -> Optional[Fact]:

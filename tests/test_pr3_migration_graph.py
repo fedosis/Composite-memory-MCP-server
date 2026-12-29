@@ -17,7 +17,7 @@ PYTHON = REPO / ".venv/bin/python3.12"
 if not PYTHON.exists():
     PYTHON = Path(sys.executable)
 LEGACY_REVISIONS = ("0001", "0002", "0003", "0004", "70e6afc8d15d", "5d4e3c2b1a0f", "6a7b8c9d0e1f", "b2f3a4c5d6e7")
-HEAD = "0007"
+HEAD = "0008"
 
 
 def _ini(tmp_path, db):
@@ -212,9 +212,19 @@ def test_runtime_precreated_tables_to_head(tmp_path):
     engine.dispose()
     _seed(db)
     before = _snapshot(db)
+    expected = {table: (columns.copy(), rows.copy()) for table, (columns, rows) in before.items()}
+    for table in ("facts", "decisions", "beliefs"):
+        columns, rows = expected[table]
+        assert {"owner", "creator_kind"} <= set(columns), table
+        owner_idx = columns.index("owner")
+        kind_idx = columns.index("creator_kind")
+        for i, row in enumerate(rows):
+            assert row[owner_idx] is None, table
+            assert row[kind_idx] == "unclassified", table
+            rows[i] = row[:kind_idx] + ("legacy_label",) + row[kind_idx + 1 :]
     run = _run(_ini(tmp_path, db))
     assert run.returncode == 0, run.stderr
-    _assert_head(db, before)
+    _assert_head(db, expected)
 
 
 @pytest.mark.parametrize("revision,target", [("head", "base"), ("b2f3a4c5d6e7", "b2f3a4c5d6e7-1")])
@@ -249,7 +259,7 @@ def test_obsolete_migrations_entrypoint_fails_closed():
     )
     # The official entrypoint resolves alembic/env.py and sees the merged graph.
     assert run.returncode == 0, run.stderr
-    assert "0007 (head)" in run.stdout
+    assert "0008 (head)" in run.stdout
 
 
 def test_irreversible_downgrade_messages_are_honest():

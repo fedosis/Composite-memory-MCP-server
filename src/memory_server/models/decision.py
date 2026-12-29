@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 
 class Decision(BaseModel):
@@ -29,5 +29,8 @@ class Decision(BaseModel):
     verification_status: str = "candidate"
     lifecycle_state: str = "active"
     version: str = "0.1.0"
+
+    _owner: str | None = PrivateAttr()
+    _creator_kind: str = PrivateAttr()
 
     model_config = ConfigDict(from_attributes=True)

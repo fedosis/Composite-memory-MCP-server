@@ -17,6 +17,8 @@ async def search(
     predicate: Optional[str] = None,
     limit: int | None = None,
     include_inactive: bool = False,
+    *,
+    owner_scope: str | None = None,
 ) -> dict:
     """Search facts by keyword text with optional filters.
 
@@ -41,6 +43,7 @@ async def search(
         predicate=predicate,
         limit=limit,
         include_inactive=include_inactive,
+        owner_scope=owner_scope,
     )
 
     from storage.repositories.relation_repo import RelationRepository

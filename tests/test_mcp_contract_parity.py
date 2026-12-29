@@ -285,7 +285,7 @@ def parity_capture(tmp_path_factory) -> dict[str, Any]:
     _seed_graph(root)
     return asyncio.run(
         _session(
-            [_python(), "-m", "memory_server.cli", "serve"],
+            [_python(), "-m", "memory_server.cli", "serve", "--client-id", "desk-a"],
             partial(_main_script, root=root),
             root=root,
         )
@@ -316,6 +316,20 @@ def test_mcp_stdio_happy_paths_match_c00(oracle, parity_capture, case):
     key, _, _ = case
     expected = expected_current_mcp_entry(key, oracle["mcp"]["entries"][key])
     actual = parity_capture[key]
+    creator_paths = {
+        "happy.8.remember": ("fact", "creator"),
+        "happy.9.remember": ("fact", "creator"),
+        "happy.invalidate": ("memory", "creator"),
+    }
+    if key in creator_paths:
+        path = creator_paths[key]
+        expected_observed = expected["observed"]
+        expected_payload = json.loads(expected_observed)
+        assert expected_payload[path[0]][path[1]] == "system"
+        assert expected_observed.count('"creator": "system"') == 1
+        expected_observed = expected_observed.replace('"creator": "system"', '"creator": "direct:desk-a"', 1)
+        assert actual["observed"] == expected_observed
+        return
     assert actual["observed"] == expected["observed"]
 
 
@@ -341,7 +355,7 @@ async def unavailable():
         return await real()
     raise RuntimeError('E_PROJECTION_UNAVAILABLE: graph requires migration')
 server._get_graph_router = unavailable
-server.mcp.run(transport='stdio')
+server.run(client_id='desk-a')
 """
 
     async def script(session, out):

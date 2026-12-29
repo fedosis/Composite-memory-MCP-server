@@ -11,6 +11,7 @@ from typing import Any, Optional
 
 from memory_server.admission import AdmissionDecision
 from memory_server.application import MemoryService, RememberCommand
+from memory_server.application.contracts import DirectCallerIdentity
 from memory_server.providers.graph_provider import SimpleGraph
 from memory_server.providers.sqlite_provider import SQLiteProvider
 
@@ -25,6 +26,8 @@ async def remember(
     metadata: Optional[dict[str, Any]] = None,
     admission: AdmissionDecision | None = None,
     graph: SimpleGraph | None = None,
+    *,
+    caller_identity: DirectCallerIdentity | None = None,
 ) -> dict:
     """Store a fact and return a provenance receipt.
 
@@ -70,5 +73,6 @@ async def remember(
         source=source,
         metadata=metadata,
         admission=admission,
+        caller_identity=caller_identity,
     )
     return await MemoryService(provider._session_factory).remember(command, graph=graph)

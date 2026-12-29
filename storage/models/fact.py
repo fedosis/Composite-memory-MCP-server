@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import DateTime, Float, Index, String, literal_column, text
+from sqlalchemy import CheckConstraint, DateTime, Float, Index, String, Text, literal_column, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from memory_server.models import Fact
@@ -39,8 +39,14 @@ class FactORM(Base):
     lifecycle_state: Mapped[str] = mapped_column(String, default="active")
     version: Mapped[str] = mapped_column(String, default="0.1.0")
 
+    owner: Mapped[str | None] = mapped_column(Text, nullable=True)
+    creator_kind: Mapped[str] = mapped_column(
+        Text, CheckConstraint("creator_kind IN ('unclassified','legacy_label','known_identity')"),
+        nullable=False, server_default="unclassified",
+    )
+
     def to_pydantic(self) -> Fact:
-        return Fact(
+        fact = Fact(
             id=self.id,
             subject=self.subject,
             predicate=self.predicate,
@@ -55,6 +61,9 @@ class FactORM(Base):
             lifecycle_state=self.lifecycle_state,
             version=self.version,
         )
+        fact._owner = self.owner
+        fact._creator_kind = self.creator_kind
+        return fact
 
     @classmethod
     def from_pydantic(cls, fact: Fact) -> "FactORM":
@@ -70,6 +79,8 @@ class FactORM(Base):
             confidence=fact.confidence,
             source=fact.source,
             creator=fact.creator,
+            owner=getattr(fact, "_owner", None),
+            creator_kind=getattr(fact, "_creator_kind", None),
             created_at=fact.created_at,
             updated_at=fact.updated_at,
             verification_status=fact.verification_status,

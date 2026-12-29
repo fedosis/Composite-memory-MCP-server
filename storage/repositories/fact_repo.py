@@ -68,6 +68,20 @@ FTS5_SEARCH_SQL = text("""
 """)
 _CONTEXT_FTS5_SEARCH_SQL = text(FTS5_SEARCH_SQL.text.replace("ORDER BY rank", "ORDER BY rank, facts.id ASC"))
 
+
+def _scoped_fts_sql(sql):
+    return text(sql.text.replace(
+        "facts.lifecycle_state, facts.version", "facts.lifecycle_state, facts.version, facts.owner, facts.creator_kind",
+    ).replace(
+        "ORDER BY rank",
+        "AND ((facts.creator_kind = 'legacy_label' AND facts.owner IS NULL) "
+        "OR (facts.creator_kind = 'known_identity' AND facts.owner = :owner_scope))\n    ORDER BY rank",
+    ))
+
+
+_SCOPED_FTS5_SEARCH_SQL = _scoped_fts_sql(FTS5_SEARCH_SQL)
+_SCOPED_CONTEXT_FTS5_SEARCH_SQL = _scoped_fts_sql(_CONTEXT_FTS5_SEARCH_SQL)
+
 # Narrow catch tuple for the FTS fallback (see module docstring).
 _FTS_FALLBACK_ERRORS = (SQLAlchemyOperationalError, sqlite3.OperationalError)
 
@@ -207,6 +221,7 @@ class FactRepository:
         limit: int = 50,
         *,
         context_order: bool = False,
+        owner_scope: str | None = None,
     ) -> list[Fact]:
         """Search facts with FTS5 full-text search or LIKE fallback.
 
@@ -219,25 +234,31 @@ class FactRepository:
             fts5_q = self._fts5_query(text)
             if fts5_q:
                 try:
-                    result = await self._session.execute(
-                        _CONTEXT_FTS5_SEARCH_SQL if context_order else FTS5_SEARCH_SQL,
-                        {
-                            "query": fts5_q,
-                            "limit": limit,
-                            "subject": subject,
-                            "predicate": predicate,
-                            "object": object,
-                            "source": source,
-                            "min_confidence": min_confidence,
-                            "max_confidence": max_confidence,
-                            "lifecycle_state": lifecycle_state,
-                        },
-                    )
+                    sql = _CONTEXT_FTS5_SEARCH_SQL if context_order else FTS5_SEARCH_SQL
+                    params = {
+                        "query": fts5_q,
+                        "limit": limit,
+                        "subject": subject,
+                        "predicate": predicate,
+                        "object": object,
+                        "source": source,
+                        "min_confidence": min_confidence,
+                        "max_confidence": max_confidence,
+                        "lifecycle_state": lifecycle_state,
+                    }
+                    if owner_scope is not None:
+                        sql = _SCOPED_CONTEXT_FTS5_SEARCH_SQL if context_order else _SCOPED_FTS5_SEARCH_SQL
+                        params["owner_scope"] = owner_scope
+                    result = await self._session.execute(sql, params)
                     rows = result.mappings().all()
                     if rows:
                         facts = []
                         for row in rows:
-                            facts.append(Fact(**row))
+                            fact = Fact(**row)
+                            if owner_scope is not None:
+                                fact._owner = row["owner"]
+                                fact._creator_kind = row["creator_kind"]
+                            facts.append(fact)
                         return facts
                 except _FTS_FALLBACK_ERRORS as exc:
                     if _is_expected_fts_failure(exc):
@@ -278,6 +299,11 @@ class FactRepository:
                 FactORM.subject.like(pattern, escape="\\")
                 | FactORM.predicate.like(pattern, escape="\\")
                 | FactORM.object.like(pattern, escape="\\")
+            )
+        if owner_scope is not None:
+            stmt = stmt.where(
+                ((FactORM.creator_kind == "legacy_label") & FactORM.owner.is_(None))
+                | ((FactORM.creator_kind == "known_identity") & (FactORM.owner == owner_scope))
             )
         stmt = stmt.order_by(FactORM.created_at.desc())
         if context_order:

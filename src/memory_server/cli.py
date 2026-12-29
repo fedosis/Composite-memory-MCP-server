@@ -757,9 +757,9 @@ def main(ctx: typer.Context):
 
 
 @app.command()
-def serve():
+def serve(client_id: Optional[str] = typer.Option(None, "--client-id", metavar="NAME")):
     """Start the MCP server (stdio transport)"""
-    _get_run_server()()
+    _get_run_server()(client_id=client_id)
 
 
 @app.command()

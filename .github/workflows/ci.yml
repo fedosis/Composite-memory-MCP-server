@@ -98,6 +98,7 @@ jobs:
           /tmp/cmms-wheel-smoke/bin/pip install dist/*.whl
           /tmp/cmms-wheel-smoke/bin/python -c "import memory_server, storage; assert memory_server.__version__ == '0.12.0'"
           /tmp/cmms-wheel-smoke/bin/memory-server --help
+          /tmp/cmms-wheel-smoke/bin/memory-server serve --help
           /tmp/cmms-wheel-smoke/bin/python - <<'PY'
           import asyncio
           import os
@@ -106,21 +107,49 @@ jobs:
           from mcp import ClientSession, StdioServerParameters
           from mcp.client.stdio import stdio_client
 
+          refusal = (
+              "CMMS_CLIENT_ID_REQUIRED: configure memory-server serve --client-id <id> "
+              "(1–64 lowercase ASCII letters/digits, dot, underscore or hyphen; start with a letter/digit; all is reserved)."
+          )
 
-          async def main() -> None:
+          async def probe(client_args, expected, is_error):
               with tempfile.TemporaryDirectory() as tmpdir:
                   venv_bin = "/tmp/cmms-wheel-smoke/bin"
+                  data = os.path.join(tmpdir, "data")
+                  os.mkdir(data)
                   params = StdioServerParameters(
                       command=os.path.join(venv_bin, "memory-server"),
-                      args=["serve"],
+                      args=["serve", *client_args],
                       cwd=tmpdir,
-                      env={"PATH": venv_bin + ":" + os.environ.get("PATH", "")},
+                      env={
+                          "PATH": venv_bin + ":" + os.environ.get("PATH", ""),
+                          "HOME": tmpdir, "HERMES_HOME": tmpdir, "TMPDIR": tmpdir,
+                          "MEMORY_SERVER_DATA_ROOT": data,
+                          "MEMORY_SERVER_DB_URL": "sqlite+aiosqlite:///" + os.path.join(data, "memory.db"),
+                          "MEMORY_SERVER_LANCEDB_PATH": os.path.join(data, "lancedb"),
+                          "MEMORY_SERVER_GRAPH_SNAPSHOT_PATH": os.path.join(data, "graph.json"),
+                          "MEMORY_SERVER_VECTOR_BACKEND": "lancedb",
+                          "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+                      },
                   )
                   async with stdio_client(params) as (read, write):
                       async with ClientSession(read, write) as session:
                           await session.initialize()
+                          await session.send_ping()
+                          tools = (await session.list_tools()).tools
+                          assert any(tool.name == "ping" for tool in tools)
                           result = await session.call_tool("ping", arguments={})
-                          assert result.content[0].text == '{"status": "ok"}'
+                          assert result.isError is is_error
+                          if is_error:
+                              assert result.structuredContent is None
+                          assert len(result.content) == 1 and result.content[0].type == "text"
+                          assert result.content[0].text == expected
+                          return [(tool.name, tool.inputSchema) for tool in tools]
 
-          asyncio.run(asyncio.wait_for(main(), timeout=15))
+          async def main():
+              identified = await asyncio.wait_for(probe(["--client-id", "desk-a"], '{"status": "ok"}', False), 15)
+              missing = await asyncio.wait_for(probe([], refusal, True), 15)
+              assert identified == missing
+
+          asyncio.run(main())
           PY
