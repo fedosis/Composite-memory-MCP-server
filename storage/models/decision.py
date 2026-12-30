@@ -33,7 +33,17 @@ class DecisionORM(Base):
             "dedup_key",
             unique=True,
             sqlite_where=text(
-                "lifecycle_state IN ('candidate', 'validated', 'active')"
+                "lifecycle_state IN ('candidate', 'validated', 'active') AND owner IS NULL"
+            ),
+        ),
+        Index(
+            "uq_decisions_owner_context_dedup_active",
+            "owner",
+            "context",
+            "dedup_key",
+            unique=True,
+            sqlite_where=text(
+                "lifecycle_state IN ('candidate', 'validated', 'active') AND owner IS NOT NULL"
             ),
         ),
     )

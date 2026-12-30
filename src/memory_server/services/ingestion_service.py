@@ -18,10 +18,9 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 from uuid import uuid4
 
-from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from storage.dedup import fact_dedup_key
+from storage.dedup import decision_dedup_key, fact_dedup_key
 from storage.models.belief import BeliefORM
 from storage.outbox import OutboxRepository
 from storage.repositories import (
@@ -160,6 +159,7 @@ async def reinforce_belief_item(
     source: str,
     parsed_sources: list[dict[str, Any]] | None = None,
     parsed_tags: list[str] | None = None,
+    owner: str | None = None,
 ) -> tuple[Belief, MemoryReceipt] | None:
     """Reinforce an existing active belief inside the caller's UoW.
 
@@ -167,19 +167,7 @@ async def reinforce_belief_item(
     through to the normal create path without opening a second session.
     """
     belief_repo = BeliefRepository(session)
-    result = await session.execute(
-        select(BeliefORM).where(BeliefORM.lifecycle_state == "active")
-    )
-    candidates = [row.to_pydantic() for row in result.scalars().all()]
-    norm = proposition.strip().lower()
-    match = next(
-        (
-            b
-            for b in candidates
-            if b.proposition.strip().lower() == norm and b.lifecycle_state == "active"
-        ),
-        None,
-    )
+    match = await belief_repo.find_active_exact(proposition, owner=owner)
     if match is None:
         return None
 
@@ -291,6 +279,11 @@ def _validate_remember_inputs(subject, predicate, object, confidence) -> None:
         raise ValueError(f"'confidence' must be between 0.0 and 1.0, got {confidence}")
 
 
+def _owner_scope(owner: str | None) -> dict[str, str]:
+    """Pass an owner partition only when identified; the default partition is common."""
+    return {"owner": owner} if owner is not None else {}
+
+
 class MemoryIngestionService:
     """Transactional service for memory ingestion (remember + learn).
 
@@ -383,7 +376,7 @@ class MemoryIngestionService:
         owner = caller_identity.canonical if caller_identity is not None else None
 
         fact_repo = FactRepository(session)
-        existing = await fact_repo.find_existing(subject, predicate, object, owner=owner)
+        existing = await fact_repo.find_existing(subject, predicate, object, **_owner_scope(owner))
         if existing is not None:
             stored_fact, stored_receipt = await reinforce_memory_item(
                 session,
@@ -508,6 +501,7 @@ class MemoryIngestionService:
         llm_timeout_seconds: float = 15.0,
         llm_max_input_chars: int = 8000,
         llm_confidence_gate: float = LLM_CONFIDENCE_GATE,
+        caller_identity: DirectCallerIdentity | None = None,
     ) -> dict:
         """Extract and store facts, decisions, skills in one transaction.
 
@@ -566,6 +560,7 @@ class MemoryIngestionService:
         skills_result: list[dict] = []
         beliefs_result: list[dict] = []
         receipts: list[dict] = []
+        owner = caller_identity.canonical if caller_identity is not None else None
 
         if not text or not text.strip():
             return {
@@ -693,7 +688,7 @@ class MemoryIngestionService:
                     subject, predicate, object = (
                         ef.get(k, "") for k in ("subject", "predicate", "object")
                     )
-                    existing = await fact_repo.find_existing(subject, predicate, object)
+                    existing = await fact_repo.find_existing(subject, predicate, object, **_owner_scope(owner))
                     if existing is not None:
                         stored_fact, stored_receipt = await reinforce_memory_item(
                             session,
@@ -722,13 +717,26 @@ class MemoryIngestionService:
                         dedup_key=dedup_key,
                         confidence=fact_conf,
                         source=source,
-                        creator=source,
+                        creator=owner or source,
                         created_at=now,
                     )
+                    if owner is not None:
+                        fact._owner = owner
+                        fact._creator_kind = "known_identity"
                     try:
                         async with session.begin_nested():
                             stored_fact = await fact_repo.create(fact)
-                    except IntegrityError:
+                    except IntegrityError as exc:
+                        expected_message = (
+                            "UNIQUE constraint failed: facts.owner, facts.dedup_key"
+                            if owner is not None
+                            else "UNIQUE constraint failed: facts.dedup_key"
+                        )
+                        if (
+                            getattr(exc.orig, "sqlite_errorname", None) != "SQLITE_CONSTRAINT_UNIQUE"
+                            or str(exc.orig) != expected_message
+                        ):
+                            raise
                         logger.debug(
                             "Concurrent duplicate fact insert for "
                             "(subject=%r, predicate=%r, object=%r) — unique index "
@@ -737,9 +745,13 @@ class MemoryIngestionService:
                             predicate,
                             object,
                         )
-                        keeper_fact = await fact_repo.find_existing(subject, predicate, object)
+                        keeper_fact = await fact_repo.find_existing(
+                            subject, predicate, object, **_owner_scope(owner)
+                        )
                         if keeper_fact is None:
                             raise RuntimeError("fact dedup race lost but keeper could not be reloaded")
+                        if keeper_fact._owner != owner or keeper_fact.dedup_key != fact.dedup_key:
+                            raise
                         stored_fact, stored_receipt = await reinforce_memory_item(
                             session,
                             memory_type="fact",
@@ -808,7 +820,7 @@ class MemoryIngestionService:
                     # rejected/archived row must not permanently block
                     # re-ingestion of the same decision.
                     existing = await decision_repo.find_existing(
-                        context=context, choice=choice
+                        context=context, choice=choice, **_owner_scope(owner)
                     )
                     if existing is not None:
                         logger.debug(
@@ -831,10 +843,13 @@ class MemoryIngestionService:
                         rejected_alternatives=ed.get("alternatives", []),
                         reason=ed.get("reason", ""),
                         source=source,
-                        creator=source,
+                        creator=owner or source,
                         confidence=decision_conf,
                         created_at=now,
                     )
+                    if owner is not None:
+                        decision._owner = owner
+                        decision._creator_kind = "known_identity"
                     try:
                         # B1: two concurrent learn() calls can both pass
                         # find_existing() before either commits. The partial
@@ -845,7 +860,17 @@ class MemoryIngestionService:
                         # entry.
                         async with session.begin_nested():
                             stored_decision = await decision_repo.create(decision)
-                    except IntegrityError:
+                    except IntegrityError as exc:
+                        expected_message = (
+                            "UNIQUE constraint failed: decisions.owner, decisions.context, decisions.dedup_key"
+                            if owner is not None
+                            else "UNIQUE constraint failed: decisions.context, decisions.dedup_key"
+                        )
+                        if (
+                            getattr(exc.orig, "sqlite_errorname", None) != "SQLITE_CONSTRAINT_UNIQUE"
+                            or str(exc.orig) != expected_message
+                        ):
+                            raise
                         logger.debug(
                             "Concurrent duplicate decision insert for "
                             "(context=%r, choice=%r) — unique index fired, "
@@ -853,6 +878,16 @@ class MemoryIngestionService:
                             context,
                             choice,
                         )
+                        keeper = await decision_repo.find_existing(
+                            context=context, choice=choice, **_owner_scope(owner)
+                        )
+                        if (
+                            keeper is None
+                            or keeper._owner != owner
+                            or decision_dedup_key(keeper.context, keeper.choice)
+                            != decision_dedup_key(context, choice)
+                        ):
+                            raise
                         continue
 
                     receipt = MemoryReceipt(
@@ -958,6 +993,7 @@ class MemoryIngestionService:
                     source=source,
                     min_belief_confidence=min_belief_confidence,
                     created_facts=created_facts,
+                    owner=owner,
                 )
             except Exception:
                 logger.exception("Belief extraction failed — learn() results still returned")
@@ -977,6 +1013,7 @@ class MemoryIngestionService:
         source: str,
         min_belief_confidence: float,
         created_facts: list[Fact],
+        owner: str | None = None,
     ) -> list[dict]:
         """Extract beliefs from text and store/reinforce them.
 
@@ -1021,12 +1058,9 @@ class MemoryIngestionService:
                     continue
 
                 # Check for existing active belief (case-insensitive exact match)
-                existing = await belief_repo.search(
-                    proposition=eb.proposition,
-                    lifecycle_state="active",
-                    limit=100,
+                match = await belief_repo.find_active_exact(
+                    eb.proposition, owner=owner, limit=100
                 )
-                match = _find_exact_match(existing, eb.proposition)
 
                 if match:
                     # Reinforcement: weighted average confidence
@@ -1072,8 +1106,11 @@ class MemoryIngestionService:
                         confidence=eb.confidence,
                         source=source,
                         tags=eb.tags,
-                        creator=source,
+                        creator=owner or source,
                     )
+                    if owner is not None:
+                        belief._owner = owner
+                        belief._creator_kind = "known_identity"
 
                     # Build evidence from linked facts
                     actual_source_ids = [

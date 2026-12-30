@@ -17,7 +17,7 @@ PYTHON = REPO / ".venv/bin/python3.12"
 if not PYTHON.exists():
     PYTHON = Path(sys.executable)
 LEGACY_REVISIONS = ("0001", "0002", "0003", "0004", "70e6afc8d15d", "5d4e3c2b1a0f", "6a7b8c9d0e1f", "b2f3a4c5d6e7")
-HEAD = "0009"
+HEAD = "0010"
 
 
 def _ini(tmp_path, db):
@@ -160,7 +160,20 @@ def _assert_head(db, before):
             "beliefs_fts",
         } <= tables
         assert c.execute("PRAGMA foreign_key_list(evidence)").fetchall()[0][2:5] == ("beliefs", "belief_id", "id")
-        assert c.execute("SELECT name FROM sqlite_master WHERE name='uq_decisions_context_dedup_active'").fetchone()
+        decision_state = {r[1]: (int(r[2]), str(r[3]), int(r[4])) for r in c.execute("PRAGMA index_list('decisions')")}
+        assert decision_state["uq_decisions_context_dedup_active"] == (1, "c", 1), decision_state
+        assert decision_state["uq_decisions_owner_context_dedup_active"] == (1, "c", 1), decision_state
+        decision_ddl = dict(
+            c.execute("SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='decisions'").fetchall()
+        )
+        assert decision_ddl["uq_decisions_context_dedup_active"] == (
+            "CREATE UNIQUE INDEX uq_decisions_context_dedup_active ON decisions (context, dedup_key) "
+            "WHERE lifecycle_state IN ('candidate', 'validated', 'active') AND owner IS NULL"
+        )
+        assert decision_ddl["uq_decisions_owner_context_dedup_active"] == (
+            "CREATE UNIQUE INDEX uq_decisions_owner_context_dedup_active ON decisions (owner, context, dedup_key) "
+            "WHERE lifecycle_state IN ('candidate', 'validated', 'active') AND owner IS NOT NULL"
+        )
         index_state = {r[1]: (int(r[2]), str(r[3]), int(r[4])) for r in c.execute("PRAGMA index_list('facts')")}
         assert index_state["uq_facts_spo_active"] == (0, "c", 1), index_state
         assert index_state["uq_facts_spo_common_active"] == (1, "c", 1), index_state
@@ -275,7 +288,7 @@ def test_obsolete_migrations_entrypoint_fails_closed():
     )
     # The official entrypoint resolves alembic/env.py and sees the merged graph.
     assert run.returncode == 0, run.stderr
-    assert "0009 (head)" in run.stdout
+    assert "0010 (head)" in run.stdout
 
 
 def test_irreversible_downgrade_messages_are_honest():

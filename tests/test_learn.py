@@ -266,10 +266,10 @@ class TestLearn:
             call_count = 0
             original_find = DecisionRepository.find_existing
 
-            async def gated_find(self, context, choice):
+            async def gated_find(self, *args, **kwargs):
                 nonlocal call_count
                 call_count += 1
-                result = await original_find(self, context, choice)
+                result = await original_find(self, *args, **kwargs)
                 if call_count == 1:
                     first_arrived.set()
                 else:

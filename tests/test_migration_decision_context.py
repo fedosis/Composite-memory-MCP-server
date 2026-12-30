@@ -35,7 +35,7 @@ _ACTIVE = ("candidate", "validated", "active")
 _INDEX = "uq_decisions_context_dedup_active"
 _PR4_REV = "6a7b8c9d0e1f"
 _NEW_REV = "7a1b2c3d4e5f"
-_HEAD = "0009"
+_HEAD = "0010"
 
 
 def _canonical(context: object) -> str:
@@ -287,11 +287,31 @@ def test_index_blocks_active_duplicate_after_canonicalization(tmp_path):
     db = tmp_path / "guard.db"
     _fixture(db)
     _seed(db)
-    run = _run(_ini(tmp_path, db))
+    run = _run(_ini(tmp_path, db), target=_HEAD)
     assert run.returncode == 0, run.stderr
 
     with sqlite3.connect(db) as conn:
-        with pytest.raises(sqlite3.IntegrityError):
+        state = {
+            row[1]: (int(row[2]), str(row[3]), int(row[4]))
+            for row in conn.execute("PRAGMA index_list('decisions')")
+        }
+        assert state["uq_decisions_context_dedup_active"] == (1, "c", 1), state
+        assert state["uq_decisions_owner_context_dedup_active"] == (1, "c", 1), state
+        ddl = dict(
+            conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='decisions'"
+            ).fetchall()
+        )
+        assert ddl["uq_decisions_context_dedup_active"] == (
+            "CREATE UNIQUE INDEX uq_decisions_context_dedup_active ON decisions (context, dedup_key) "
+            "WHERE lifecycle_state IN ('candidate', 'validated', 'active') AND owner IS NULL"
+        )
+        assert ddl["uq_decisions_owner_context_dedup_active"] == (
+            "CREATE UNIQUE INDEX uq_decisions_owner_context_dedup_active ON decisions "
+            "(owner, context, dedup_key) WHERE lifecycle_state IN "
+            "('candidate', 'validated', 'active') AND owner IS NOT NULL"
+        )
+        with pytest.raises(sqlite3.IntegrityError) as error:
             conn.execute(
                 "INSERT INTO decisions (id, context, choice, rejected_alternatives,"
                 " reason, confidence, source, creator, created_at, updated_at,"
@@ -300,6 +320,7 @@ def test_index_blocks_active_duplicate_after_canonicalization(tmp_path):
                 " 'test', '2026-02-01 00:00:00', '2026-02-01 00:00:00', 'verified',"
                 " 'active', '1', 'pick Caddy')"
             )
+        assert str(error.value) == "UNIQUE constraint failed: decisions.context, decisions.dedup_key"
         # Archived row with same canonical key remains re-ingestable (W3).
         conn.execute(
             "INSERT INTO decisions (id, context, choice, rejected_alternatives,"

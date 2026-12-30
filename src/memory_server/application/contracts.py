@@ -131,6 +131,7 @@ class LearnCommand:
     llm_timeout_seconds: Optional[float] = None
     llm_max_input_chars: Optional[int] = None
     llm_confidence_gate: Optional[float] = None
+    caller_identity: DirectCallerIdentity | None = None
 
 
 @dataclass(frozen=True, slots=True)

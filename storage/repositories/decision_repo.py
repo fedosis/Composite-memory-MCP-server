@@ -48,7 +48,7 @@ class DecisionRepository:
         return orm.to_pydantic()
 
     async def find_existing(
-        self, context: str, choice: str
+        self, context: str, choice: str, *, owner: str | None = None
     ) -> Optional[Decision]:
         """Return the best ACTIVE decision matching a normalized (context, choice) key.
 
@@ -78,12 +78,16 @@ class DecisionRepository:
             The best matching active Decision, or None if none exists.
         """
         norm_context, norm_choice = decision_dedup_key(context, choice)
+        owner_predicate = (
+            DecisionORM.owner.is_(None) if owner is None else DecisionORM.owner == owner
+        )
         stmt = (
             select(DecisionORM)
             .where(
                 DecisionORM.context == norm_context,
                 DecisionORM.dedup_key == norm_choice,
                 DecisionORM.lifecycle_state.in_(ACTIVE_LIFECYCLE_STATES),
+                owner_predicate,
             )
             .order_by(
                 DecisionORM.confidence.desc(),

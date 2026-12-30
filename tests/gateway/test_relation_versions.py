@@ -1153,7 +1153,7 @@ async def test_schema_admission_head_remains_0007():
     from memory_server.profile_migration import ACCEPTED_SQLITE_SCHEMA_REVISIONS
     from tests.test_profile_migration import _s203_tree_head_revisions
 
-    assert ACCEPTED_SQLITE_SCHEMA_REVISIONS == _s203_tree_head_revisions() == frozenset({"0009"})
+    assert ACCEPTED_SQLITE_SCHEMA_REVISIONS == _s203_tree_head_revisions() == frozenset({"0010"})
     tree = ast.parse((ROOT / "src/memory_server/profile_migration.py").read_text())
     assert any(isinstance(n, ast.Name) and n.id == "ACCEPTED_SQLITE_SCHEMA_REVISIONS" for n in ast.walk(tree))
 

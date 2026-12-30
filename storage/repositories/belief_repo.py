@@ -230,6 +230,32 @@ class BeliefRepository:
         result = await self._session.execute(stmt)
         return [row.to_pydantic() for row in result.scalars().all()]
 
+    async def find_active_exact(
+        self, proposition: str, *, owner: str | None = None, limit: int | None = None
+    ) -> Optional[Belief]:
+        """Exact active proposition match within one owner partition (common by default).
+
+        Owner predicate is applied in SQL before any LIMIT; the Unicode
+        case/whitespace-insensitive exact comparison mirrors the previous
+        in-memory match.
+        """
+        owner_predicate = (
+            BeliefORM.owner.is_(None) if owner is None else BeliefORM.owner == owner
+        )
+        stmt = (
+            select(BeliefORM)
+            .where(BeliefORM.lifecycle_state == "active", owner_predicate)
+            .order_by(BeliefORM.created_at.desc(), BeliefORM.id.desc())
+        )
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        result = await self._session.execute(stmt)
+        norm = proposition.strip().lower()
+        for row in result.scalars().all():
+            if row.proposition.strip().lower() == norm:
+                return row.to_pydantic()
+        return None
+
     def _apply_filters(
         self,
         beliefs: list[Belief],

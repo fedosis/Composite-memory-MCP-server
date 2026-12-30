@@ -747,6 +747,7 @@ async def learn_tool(
             source=source,
             extract_beliefs=extract_beliefs,
             min_belief_confidence=min_belief_confidence,
+            caller_identity=_request_identity.get(),
         )
 
         return json.dumps(result)
@@ -1003,6 +1004,8 @@ async def set_belief_tool(
         # Parse JSON params
         parsed_sources = json.loads(sources) if sources else []
         parsed_tags = json.loads(tags) if tags else []
+        identity = _request_identity.get()
+        owner = identity.canonical if identity is not None else None
 
         async with await provider._get_session() as session:
             reinforced = await reinforce_belief_item(
@@ -1012,6 +1015,7 @@ async def set_belief_tool(
                 source=source,
                 parsed_sources=parsed_sources,
                 parsed_tags=parsed_tags,
+                owner=owner,
             )
             if reinforced is not None:
                 belief, receipt = reinforced
@@ -1030,8 +1034,11 @@ async def set_belief_tool(
             confidence=confidence,
             source=source,
             tags=parsed_tags,
-            creator=source,
+            creator=owner or source,
         )
+        if owner is not None:
+            belief._owner = owner
+            belief._creator_kind = "known_identity"
 
         # Create evidence entries
         evidence_list = []

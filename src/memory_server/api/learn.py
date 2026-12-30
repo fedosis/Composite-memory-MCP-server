@@ -10,6 +10,7 @@ owns the atomic extraction write. The forwarding rule for the four optional
 from typing import Callable, Optional
 
 from memory_server.application import LearnCommand, MemoryService
+from memory_server.application.contracts import DirectCallerIdentity
 from memory_server.providers.sqlite_provider import SQLiteProvider
 
 
@@ -25,6 +26,7 @@ async def learn(
     llm_confidence_gate: Optional[float] = None,
     *,
     native_submitter=None,
+    caller_identity: DirectCallerIdentity | None = None,
 ) -> dict:
     """Extract facts, decisions, skills, and optionally beliefs from natural language text.
 
@@ -69,6 +71,7 @@ async def learn(
         llm_timeout_seconds=llm_timeout_seconds,
         llm_max_input_chars=llm_max_input_chars,
         llm_confidence_gate=llm_confidence_gate,
+        caller_identity=caller_identity,
     )
     return await MemoryService(
         provider._session_factory,

@@ -276,6 +276,8 @@ class MemoryService:
             kwargs["llm_max_input_chars"] = command.llm_max_input_chars
         if command.llm_confidence_gate is not None:
             kwargs["llm_confidence_gate"] = command.llm_confidence_gate
+        if command.caller_identity is not None:
+            kwargs["caller_identity"] = command.caller_identity
 
         service = MemoryIngestionService(
             self._session_factory,
