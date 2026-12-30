@@ -17,7 +17,7 @@ PYTHON = REPO / ".venv/bin/python3.12"
 if not PYTHON.exists():
     PYTHON = Path(sys.executable)
 LEGACY_REVISIONS = ("0001", "0002", "0003", "0004", "70e6afc8d15d", "5d4e3c2b1a0f", "6a7b8c9d0e1f", "b2f3a4c5d6e7")
-HEAD = "0008"
+HEAD = "0009"
 
 
 def _ini(tmp_path, db):
@@ -160,8 +160,24 @@ def _assert_head(db, before):
             "beliefs_fts",
         } <= tables
         assert c.execute("PRAGMA foreign_key_list(evidence)").fetchall()[0][2:5] == ("beliefs", "belief_id", "id")
-        assert c.execute("SELECT name FROM sqlite_master WHERE name='uq_facts_spo_active'").fetchone()
         assert c.execute("SELECT name FROM sqlite_master WHERE name='uq_decisions_context_dedup_active'").fetchone()
+        index_state = {r[1]: (int(r[2]), str(r[3]), int(r[4])) for r in c.execute("PRAGMA index_list('facts')")}
+        assert index_state["uq_facts_spo_active"] == (0, "c", 1), index_state
+        assert index_state["uq_facts_spo_common_active"] == (1, "c", 1), index_state
+        assert index_state["uq_facts_owner_spo_active"] == (1, "c", 1), index_state
+        ddl = dict(c.execute("SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='facts'").fetchall())
+        active_where = "lifecycle_state IN ('candidate', 'validated', 'active')"
+        assert ddl["uq_facts_spo_active"] == (
+            f"CREATE INDEX uq_facts_spo_active ON facts (dedup_key) WHERE {active_where}"
+        )
+        assert ddl["uq_facts_spo_common_active"] == (
+            "CREATE UNIQUE INDEX uq_facts_spo_common_active ON facts (dedup_key) "
+            f"WHERE {active_where} AND owner IS NULL"
+        )
+        assert ddl["uq_facts_owner_spo_active"] == (
+            "CREATE UNIQUE INDEX uq_facts_owner_spo_active ON facts (owner, dedup_key) "
+            f"WHERE {active_where} AND owner IS NOT NULL"
+        )
         for table, (columns, rows) in before.items():
             assert c.execute(f"SELECT {','.join(columns)} FROM {table} ORDER BY 1").fetchall() == rows, table
         if before.get("facts", ([], []))[1]:
@@ -259,7 +275,7 @@ def test_obsolete_migrations_entrypoint_fails_closed():
     )
     # The official entrypoint resolves alembic/env.py and sees the merged graph.
     assert run.returncode == 0, run.stderr
-    assert "0008 (head)" in run.stdout
+    assert "0009 (head)" in run.stdout
 
 
 def test_irreversible_downgrade_messages_are_honest():

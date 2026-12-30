@@ -380,9 +380,10 @@ class MemoryIngestionService:
         _validate_remember_inputs(subject, predicate, object, confidence)
         now = datetime.now(timezone.utc)
         fact_id = str(uuid4())
+        owner = caller_identity.canonical if caller_identity is not None else None
 
         fact_repo = FactRepository(session)
-        existing = await fact_repo.find_existing(subject, predicate, object)
+        existing = await fact_repo.find_existing(subject, predicate, object, owner=owner)
         if existing is not None:
             stored_fact, stored_receipt = await reinforce_memory_item(
                 session,
@@ -421,9 +422,19 @@ class MemoryIngestionService:
         try:
             async with session.begin_nested():
                 stored_fact = await fact_repo.create(fact)
-        except IntegrityError:
-            keeper = await fact_repo.find_existing(subject, predicate, object)
-            if keeper is None:
+        except IntegrityError as exc:
+            expected_message = (
+                "UNIQUE constraint failed: facts.owner, facts.dedup_key"
+                if owner is not None
+                else "UNIQUE constraint failed: facts.dedup_key"
+            )
+            if (
+                getattr(exc.orig, "sqlite_errorname", None) != "SQLITE_CONSTRAINT_UNIQUE"
+                or str(exc.orig) != expected_message
+            ):
+                raise
+            keeper = await fact_repo.find_existing(subject, predicate, object, owner=owner)
+            if keeper is None or keeper._owner != owner or keeper.dedup_key != fact.dedup_key:
                 raise
             stored_fact, stored_receipt = await reinforce_memory_item(
                 session,

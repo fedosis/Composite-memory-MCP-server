@@ -20,8 +20,20 @@ class FactORM(Base):
         Index(
             "uq_facts_spo_active",
             "dedup_key",
-            unique=True,
             sqlite_where=text("lifecycle_state IN ('candidate', 'validated', 'active')"),
+        ),
+        Index(
+            "uq_facts_spo_common_active",
+            "dedup_key",
+            unique=True,
+            sqlite_where=text("lifecycle_state IN ('candidate', 'validated', 'active') AND owner IS NULL"),
+        ),
+        Index(
+            "uq_facts_owner_spo_active",
+            "owner",
+            "dedup_key",
+            unique=True,
+            sqlite_where=text("lifecycle_state IN ('candidate', 'validated', 'active') AND owner IS NOT NULL"),
         ),
     )
 

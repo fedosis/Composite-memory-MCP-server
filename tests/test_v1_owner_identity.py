@@ -1109,8 +1109,8 @@ def _remember_transaction_cli(db, fault):
                  logical=session.in_transaction())
             return await original_remember(self, session, **kwargs)
 
-        async def find(self, *args):
-            result = await original_find(self, *args)
+        async def find(self, *args, **kwargs):
+            result = await original_find(self, *args, **kwargs)
             if asyncio.current_task() is request and not fault:
                 assert result is None
                 emit("writer-read")
@@ -1158,7 +1158,7 @@ def _remember_transaction_cli(db, fault):
 async def _check_remember_transaction(root, *, fault):
     db = root / "data/memory.db"
     db.parent.mkdir(parents=True)
-    _v1_run(_v1_ini(db), "upgrade", "0008")
+    _v1_run(_v1_ini(db), "upgrade", "head")
     args = dict(subject="transaction-fault" if fault else "transaction-worker", predicate="uses",
                 object="sqlite", source="direct:desk-a")
     with closing(sqlite3.connect(db)) as conn, conn:
@@ -1262,7 +1262,7 @@ async def _check_remember_caller_uow(root):
 
     root.mkdir()
     db = root / "memory.db"
-    _v1_run(_v1_ini(db), "upgrade", "0008")
+    _v1_run(_v1_ini(db), "upgrade", "head")
     provider = SQLiteProvider(f"sqlite+aiosqlite:///{db}")
     await provider.initialize()
     factory = provider._session_factory
@@ -1278,8 +1278,8 @@ async def _check_remember_caller_uow(root):
     race_read, winner_committed = asyncio.Event(), asyncio.Event()
     original_find, original_create = FactRepository.find_existing, FactRepository.create
 
-    async def find(self, *query):
-        result = await original_find(self, *query)
+    async def find(self, *query, **kwargs):
+        result = await original_find(self, *query, **kwargs)
         if asyncio.current_task().get_name() == "race-loser" and not race_read.is_set():
             assert result is None
             trace.append({"action": "race-read"})
@@ -1308,22 +1308,24 @@ async def _check_remember_caller_uow(root):
                     trace.append({"action": "winner-committed"})
                     winner_committed.set()
         kept = winner["fact"].id
-        assert loser.result()["fact"].id == kept
-        assert loser.result()["receipt"].history
-        [rejected] = [entry["id"] for entry in trace if entry["action"] == "race-integrity-error"]
-        assert not any(_remember_rows(db, rejected).values())
+        loser_id = loser.result()["fact"].id
+        assert loser_id != kept
+        assert loser.result()["receipt"].history == []
+        assert not [entry for entry in trace if entry["action"] == "race-integrity-error"]
         race = [entry for entry in trace if entry.get("task") == "race-loser"]
-        [error] = [entry for entry in race if entry["action"] == "error"]
-        assert error["code"] == "SQLITE_CONSTRAINT_UNIQUE", error
+        assert not [entry for entry in race if entry["action"] == "error"]
         [begin] = [entry for entry in race if entry["action"] == "BEGIN"]
         [savepoint] = [entry for entry in race if entry["action"] == "SAVEPOINT"]
-        assert begin["physical"] and begin["connection"] == savepoint["connection"] == error["connection"]
+        assert begin["physical"] and begin["connection"] == savepoint["connection"]
         markers = [entry["action"] for entry in trace]
         assert markers.index("race-read") < markers.index("winner-committed") < trace.index(begin)
-        assert trace.index(begin) < trace.index(savepoint) < trace.index(error)
+        assert trace.index(begin) < trace.index(savepoint)
         before = _remember_rows(db, kept)
         assert tuple(map(len, before.values())) == (1, 1, 1)
         assert before["facts"][0][:3] == ("direct:desk-a", "direct:desk-a", "known_identity")
+        loser_rows = _remember_rows(db, loser_id)
+        assert tuple(map(len, loser_rows.values())) == (1, 1, 1)
+        assert loser_rows["facts"][0][:3] == ("direct:desk-b", "direct:desk-b", "known_identity")
 
         start = len(trace)
         async with factory() as session:
@@ -1340,12 +1342,12 @@ async def _check_remember_caller_uow(root):
         start = len(trace)
         async with factory() as session:
             reinforced = await service.remember_in_session(session, **other)
-            assert reinforced["fact"].id == kept
-            assert len(reinforced["receipt"].history) == len(json.loads(before["receipts"][0][2])) + 1
+            assert reinforced["fact"].id == loser_id
+            assert len(reinforced["receipt"].history) == len(json.loads(loser_rows["receipts"][0][2])) + 1
             await session.rollback()
         assert not {"BEGIN", "SAVEPOINT", "commit"}.intersection(entry["action"] for entry in trace[start:])
         assert _remember_rows(db, kept) == before
-        _write(root / "fresh.json", {"kept": kept, "rejected": rejected, "rolled_back": rolled_back,
+        _write(root / "fresh.json", {"kept": kept, "loser": loser_id, "rolled_back": rolled_back,
                                      "rows": before, "rollback_rows": _remember_rows(db, rolled_back)})
     finally:
         await provider.close()

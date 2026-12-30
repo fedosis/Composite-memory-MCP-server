@@ -802,6 +802,48 @@ def upgrade() -> None:
         key_column = next(row for row in table_info(bind, "facts") if row["name"] == "dedup_key")
         if not key_column["notnull"]:
             raise RuntimeError("PR-3 existing fact dedup_key must be NOT NULL")
+        if {"owner", "lifecycle_state"} <= {row["name"] for row in table_info(bind, "facts")}:
+            # 0009-capable ORM create_all emits the owner-partitioned trio; accept
+            # it only when all three fixed index names, definitions and metadata match.
+            expected_trio = (
+                ("uq_facts_spo_active", False, ("dedup_key",), None),
+                ("uq_facts_spo_common_active", True, ("dedup_key",), "owner IS NULL"),
+                ("uq_facts_owner_spo_active", True, ("owner", "dedup_key"), "owner IS NOT NULL"),
+            )
+            indexed = {
+                row["name"]: (int(row["unique"]), str(row["origin"]), int(row["partial"]))
+                for row in _execute(bind, "PRAGMA index_list('facts')", {}, kind="index_select").mappings().all()
+            }
+            where_re = r"lifecycle_state\s+IN\s*\(\s*'candidate'\s*,\s*'validated'\s*,\s*'active'\s*\)"
+            trio_ok = True
+            for name, unique, columns, owner_predicate in expected_trio:
+                state = indexed.get(name)
+                text = (read_index_sql(bind, name) or "").strip()
+                if text.endswith(";"):
+                    text = text[:-1].rstrip()
+                unique_sql = r"UNIQUE\s+" if unique else ""
+                columns_sql = r"\s*,\s*".join(re.escape(column) for column in columns)
+                suffix = rf"\s+AND\s+{re.escape(owner_predicate)}" if owner_predicate else ""
+                pattern = (
+                    rf"CREATE\s+{unique_sql}INDEX\s+{re.escape(name)}\s+ON\s+facts\s*\(\s*{columns_sql}\s*\)\s+"
+                    rf"WHERE\s+{where_re}{suffix}"
+                )
+                xinfo = _execute(bind, f"PRAGMA index_xinfo({name!r})", {}, kind="index_select").mappings().all()
+                keys = [
+                    (str(item["name"]), int(item["desc"]), str(item["coll"]))
+                    for item in xinfo
+                    if int(item["key"]) == 1
+                ]
+                if (
+                    state is None
+                    or state != (int(unique), "c", 1)
+                    or re.fullmatch(pattern, text, flags=re.IGNORECASE) is None
+                    or keys != [(column, 0, "BINARY") for column in columns]
+                ):
+                    trio_ok = False
+                    break
+            if trio_ok:
+                return
         if not index_exists(bind, _INDEX_NAME):
             _execute(bind, _expected_pinned_sql(), {}, kind="index_restore")
         if canonical_pinned_index_sql(read_index_sql(bind, _INDEX_NAME) or "") != EXPECTED_PINNED_CANONICAL:

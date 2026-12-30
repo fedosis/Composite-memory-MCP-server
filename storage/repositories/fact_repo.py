@@ -176,7 +176,9 @@ class FactRepository:
         )
         return set(result.scalars().all())
 
-    async def find_existing(self, subject: str, predicate: str, object: str) -> Optional[Fact]:
+    async def find_existing(
+        self, subject: str, predicate: str, object: str, *, owner: str | None = None
+    ) -> Optional[Fact]:
         target_subject = normalize_spo_component(subject)
         target_predicate = normalize_spo_component(predicate)
         target_object = normalize_spo_component(object)
@@ -186,6 +188,10 @@ class FactRepository:
             (FactORM.object, target_object),
         )
         predicates = [FactORM.lifecycle_state.in_(ACTIVE_LIFECYCLE_STATES)]
+        if owner is None:
+            predicates.append(FactORM.owner.is_(None))
+        else:
+            predicates.append(FactORM.owner == owner)
         for column, component in components:
             for token in component.split():
                 predicates.append(column.contains(token, autoescape=True))
