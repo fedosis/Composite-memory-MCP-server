@@ -35,6 +35,7 @@ from storage.repositories import (
     ReceiptRepository,
     RelationRepository,
     SkillRepository,
+    TagRepository,
 )
 from storage.sqlite_support import apply_sqlite_pragmas_async, install_busy_timeout_listener, validate_busy_timeout_ms
 
@@ -1085,22 +1086,34 @@ class SQLiteProvider:
         self._diagnostics_require(session, work)
         if type(limit) is not int or not 1 <= limit <= 100 or not isinstance(min_confidence, (int, float)):
             raise ValueError("invalid reflection bounds")
+        topic_id = None
+        if topic:
+            resolution = await TagRepository(session).resolve(topic)
+            if resolution.status == "ambiguous":
+                candidates = json.dumps([c.as_dict() for c in resolution.candidates], sort_keys=True)
+                raise ValueError("E_TAG_AMBIGUOUS: " + topic + ": candidates=" + candidates)
+            topic_id = resolution.tag.id if resolution.status == "match" and resolution.tag is not None else None
         result = await session.execute(
             text(
                 """SELECT id,proposition,confidence,source,creator,source_ids,tags,created_at,updated_at,
                 last_reinforced_at,version,verification_status,lifecycle_state FROM beliefs
-                WHERE confidence>=:confidence AND (:topic IS NULL OR EXISTS(
-                SELECT 1 FROM json_each(CASE WHEN json_valid(tags) THEN tags ELSE '[]' END) j
-                WHERE j.type='text' AND j.value=:topic)) ORDER BY id LIMIT :limit"""
+                WHERE confidence>=:confidence AND (:topic IS NULL OR (
+                  EXISTS (SELECT 1 FROM belief_tags bt WHERE bt.belief_id = beliefs.id AND bt.tag_id = :topic_id)
+                  OR (NOT EXISTS (SELECT 1 FROM belief_tags bt2 WHERE bt2.belief_id = beliefs.id)
+                      AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(tags) THEN tags ELSE '[]' END) j
+                                  WHERE j.type='text' AND j.value=:topic))))
+                ORDER BY id LIMIT :limit"""
             ),
-            {"confidence": float(min_confidence), "topic": topic or None, "limit": limit + 1},
+            {"confidence": float(min_confidence), "topic": topic or None, "topic_id": topic_id, "limit": limit + 1},
         )
         rows = result.mappings().all()
+        selected = rows[:limit]
+        names = await TagRepository(session).load_tag_names([row["id"] for row in selected]) if selected else {}
         beliefs = []
-        for row in rows[:limit]:
+        for row in selected:
             values = dict(row)
             values["source_ids"] = json.loads(values["source_ids"] or "[]")
-            values["tags"] = json.loads(values["tags"] or "[]")
+            values["tags"] = names.get(values["id"]) or json.loads(values["tags"] or "[]")
             beliefs.append(Belief.model_validate(values))
         work.check()
         return BeliefWindow(tuple(beliefs), len(rows) > limit)
@@ -1598,6 +1611,7 @@ class SQLiteProvider:
         evidence_list: Optional[list["Evidence"]] = None,
         relation_entries: Optional[list[dict[str, Any]]] = None,
         transaction_callback: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
+        belief_tag_ids: Optional[list[str]] = None,
     ) -> None:
         """Create memory records in a single transaction.
 
@@ -1620,6 +1634,8 @@ class SQLiteProvider:
             if belief is not None:
                 belief_repo = await self._get_belief_repo(session)
                 await belief_repo.create(belief)
+                if belief_tag_ids:
+                    await TagRepository(session).set_membership(belief.id, belief_tag_ids)
                 if evidence_list:
                     ev_repo = await self._get_evidence_repo(session)
                     for ev in evidence_list:

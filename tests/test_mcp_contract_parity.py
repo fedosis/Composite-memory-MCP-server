@@ -42,6 +42,7 @@ EXPECTED_TOOLS = (
     "get_belief",
     "resolve_conflict",
     "reflect",
+    "tag",
 )
 HAPPY_CASES = (
     ("happy.0.ping", "ping", {}),

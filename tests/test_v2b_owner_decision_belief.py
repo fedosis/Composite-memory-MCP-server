@@ -140,23 +140,23 @@ def test_v2b_upgrade_0009_to_0010_preserves_rows_and_precreated_noop(tmp_path):
     result = _run(ini, "upgrade", "0009")
     assert result.returncode == 0, result.stderr
     before = _snapshot(db)
-    result = _run(ini)
+    result = _run(ini, "upgrade", "0010")
     assert result.returncode == 0, result.stderr
-    assert _version(db) == [HEAD]
+    assert _version(db) == ["0010"]
     assert _decision_index_sql(db) == _DEC_INDEXES
     assert _snapshot(db) == before
-    result = _run(ini)
+    result = _run(ini, "upgrade", "0010")
     assert result.returncode == 0, result.stderr
-    assert _version(db) == [HEAD]
+    assert _version(db) == ["0010"]
     assert _snapshot(db) == before
 
     precreated = tmp_path / "precreated.db"
     engine = create_engine(f"sqlite:///{precreated}")
     Base.metadata.create_all(engine)
     engine.dispose()
-    result = _run(_ini(tmp_path, precreated))
+    result = _run(_ini(tmp_path, precreated), "upgrade", "0010")
     assert result.returncode == 0, result.stderr
-    assert _version(precreated) == [HEAD]
+    assert _version(precreated) == ["0010"]
     assert _decision_index_sql(precreated) == _DEC_INDEXES
 
 
@@ -174,7 +174,7 @@ def test_v2b_upgrade_ddl_fault_atomic_and_malformed_reject(tmp_path):
     event.listen(Engine, "after_cursor_execute", fault)
     try:
         with pytest.raises(Exception):
-            command.upgrade(Config(str(ini)), "head")
+            command.upgrade(Config(str(ini)), "0010")
     finally:
         event.remove(Engine, "after_cursor_execute", fault)
     assert fired
@@ -206,7 +206,7 @@ def test_v2b_upgrade_ddl_fault_atomic_and_malformed_reject(tmp_path):
                     f"(owner, context, dedup_key) WHERE {_ACTIVE_WHERE} AND owner IS NOT NULL"
                 )
         bad_schema = _schema_snapshot(bad)
-        result = _run(bad_ini)
+        result = _run(bad_ini, "upgrade", "0010")
         assert result.returncode != 0, variant
         assert "0010 incompatible decision indexes" in result.stderr, (variant, result.stderr)
         assert _version(bad) == ["0009"], variant
@@ -214,7 +214,7 @@ def test_v2b_upgrade_ddl_fault_atomic_and_malformed_reject(tmp_path):
 
 
 def test_v2b_downgrade_collision_atomic_and_safe_restore(tmp_path):
-    db, ini = _db_to_version(tmp_path, "collide", "head")
+    db, ini = _db_to_version(tmp_path, "collide", "0010")
     _insert_decision(db, decision_id="common", owner=None)
     _insert_decision(db, decision_id="own-a", owner="direct:desk-a")
     schema_before = _schema_snapshot(db)
@@ -222,7 +222,7 @@ def test_v2b_downgrade_collision_atomic_and_safe_restore(tmp_path):
     result = _run(ini, "downgrade", "0009")
     assert result.returncode != 0
     assert "0010 cannot downgrade: active decision dedup_key collision across owners" in result.stderr
-    assert _version(db) == [HEAD]
+    assert _version(db) == ["0010"]
     assert _schema_snapshot(db) == schema_before
     assert _snapshot(db) == rows_before
 
@@ -235,14 +235,14 @@ def test_v2b_downgrade_collision_atomic_and_safe_restore(tmp_path):
     assert _decision_index_sql(db) == {"uq_decisions_context_dedup_active": _OLD_UNIQUE_DDL}
     assert _snapshot(db) == rows_before
 
-    inactive_db, inactive_ini = _db_to_version(tmp_path, "inactive", "head")
+    inactive_db, inactive_ini = _db_to_version(tmp_path, "inactive", "0010")
     _insert_decision(inactive_db, decision_id="common", owner=None)
     _insert_decision(inactive_db, decision_id="own-a", owner="direct:desk-a", state="archived")
     result = _run(inactive_ini, "downgrade", "0009")
     assert result.returncode == 0, result.stderr
     assert _version(inactive_db) == ["0009"]
 
-    fault_db, fault_ini = _db_to_version(tmp_path, "downfault", "head")
+    fault_db, fault_ini = _db_to_version(tmp_path, "downfault", "0010")
     schema_before = _schema_snapshot(fault_db)
     fired = []
 
@@ -258,7 +258,7 @@ def test_v2b_downgrade_collision_atomic_and_safe_restore(tmp_path):
     finally:
         event.remove(Engine, "after_cursor_execute", fault)
     assert fired
-    assert _version(fault_db) == [HEAD]
+    assert _version(fault_db) == ["0010"]
     assert _schema_snapshot(fault_db) == schema_before
 
 

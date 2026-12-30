@@ -199,6 +199,7 @@ async def _seed(root, report):
             "auto_resolve": False,
         },
         "reflect": {"mode": "overview", "limit": 2},
+        "tag": {"action": "resolve", "name": "v1-missing-tag"},
     }
 
 
@@ -409,6 +410,7 @@ def _trace_parts(trace, root, name):
 
 
 _ALL_OWNERS_TOOLS = {"search", "get_context", "get_belief"}
+_CONTRACT_STRIPPED = frozenset({"tag"})
 
 
 def _contract(init, listing):
@@ -428,8 +430,14 @@ def _contract(init, listing):
                 schema = {**schema, "properties": {k: v for k, v in properties.items() if k != "all_owners"}}
         else:
             _require("all_owners" not in properties, ("identity schema", tool.name))
+        if tool.name in _CONTRACT_STRIPPED:
+            continue
         tools.append({"name": tool.name, "schema": schema, "sha256": _digest(schema)})
-    _require(tuple(tool["name"] for tool in tools) == EXPECTED_TOOLS, "ordered live registry")
+    _require(
+        tuple(tool["name"] for tool in tools)
+        == tuple(name for name in EXPECTED_TOOLS if name not in _CONTRACT_STRIPPED),
+        "ordered live registry",
+    )
     return {"initialize": _dump(init), "tools": tools}
 
 
@@ -455,7 +463,10 @@ async def _wire(root, name, args, *, argv, contract, validate=True, spoof=False)
             _require(out["contract"] == contract, ("initialize/inputSchema drift", name))
         if validate:
             source_contract = contract if contract is not None else out["contract"]
-            [schema] = [row["schema"] for row in source_contract["tools"] if row["name"] == name]
+            if name in _CONTRACT_STRIPPED:
+                schema = [tool.inputSchema for tool in listing.tools if tool.name == name][0]
+            else:
+                [schema] = [row["schema"] for row in source_contract["tools"] if row["name"] == name]
             Draft202012Validator(schema).validate(args)
         out["protocol_ping_before"] = _dump(await session.send_ping())
         out["at_call"] = _readback(root)

@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
@@ -1014,11 +1014,34 @@ async def set_belief_tool(
 
         # Parse JSON params
         parsed_sources = json.loads(sources) if sources else []
-        parsed_tags = json.loads(tags) if tags else []
+        try:
+            parsed_tags = json.loads(tags) if tags else []
+        except json.JSONDecodeError as exc:
+            raise ValueError("E_TAG_INVALID: tags must be a JSON array of strings") from exc
+        if not isinstance(parsed_tags, list) or any(not isinstance(tag, str) for tag in parsed_tags):
+            raise ValueError("E_TAG_INVALID: tags must be a JSON array of strings")
         identity = _request_identity.get()
         owner = identity.canonical if identity is not None else None
 
         async with await provider._get_session() as session:
+            from storage.repositories.tag_repo import TagRepository
+
+            tag_repo = TagRepository(session)
+            tag_ids: list[str] = []
+            canonical_names: list[str] = []
+            for raw in dict.fromkeys(parsed_tags):
+                resolution = await tag_repo.resolve(raw)
+                if resolution.status == "ambiguous":
+                    candidates = json.dumps([c.as_dict() for c in resolution.candidates], sort_keys=True)
+                    raise ValueError("E_TAG_AMBIGUOUS: " + raw + ": candidates=" + candidates)
+                if resolution.status == "none":
+                    raise ValueError(f"E_TAG_NOT_FOUND: tag not found: {raw}")
+                if resolution.tag is None:
+                    continue
+                if resolution.tag.id not in tag_ids:
+                    tag_ids.append(resolution.tag.id)
+                if resolution.tag.canonical_name not in canonical_names:
+                    canonical_names.append(resolution.tag.canonical_name)
             reinforced = await reinforce_belief_item(
                 session,
                 proposition=proposition,
@@ -1027,6 +1050,8 @@ async def set_belief_tool(
                 parsed_sources=parsed_sources,
                 parsed_tags=parsed_tags,
                 owner=owner,
+                tag_ids=tag_ids,
+                tag_names=canonical_names,
             )
             if reinforced is not None:
                 belief, receipt = reinforced
@@ -1044,7 +1069,7 @@ async def set_belief_tool(
             proposition=proposition,
             confidence=confidence,
             source=source,
-            tags=parsed_tags,
+            tags=list(canonical_names),
             creator=owner or source,
         )
         if owner is not None:
@@ -1114,13 +1139,14 @@ async def set_belief_tool(
                     "operation": "index_belief",
                     "payload": {
                         "proposition": proposition,
-                        "tags": parsed_tags,
+                        "tags": list(canonical_names),
                         "confidence": confidence,
                         "source": source,
                     },
                 }
             ],
             transaction_callback=_transaction_callback if old_belief is not None else None,
+            belief_tag_ids=tag_ids,
         )
 
         serialized = {
@@ -1577,6 +1603,45 @@ async def reflect_tool(
             limit=limit,
         )
         return json.dumps(result)
+
+
+@_register_tool(name="tag")
+@_runtime_admitted
+async def tag_tool(
+    action: Literal["resolve", "create", "rename", "add_alias"],
+    name: str = "",
+    tag_id: str = "",
+    alias: str = "",
+) -> str:
+    """Manage canonical belief tags: resolve, create, rename, or add an alias."""
+    from storage.repositories.tag_repo import TagRepository
+
+    collector = get_collector()
+    with collector.tool_call("tag") as _ctx:
+        provider = await _get_provider()
+        async with await provider._get_session() as session:
+            repo = TagRepository(session)
+
+            def payload(status, tag=None, candidates=()):
+                return {"status": status, "tag": tag.as_dict() if tag is not None else None,
+                        "candidates": [c.as_dict() for c in candidates]}
+
+            if action == "resolve":
+                res = await repo.resolve(name)
+                body = payload(res.status, res.tag, res.candidates)
+            elif action == "create":
+                tag, created = await repo.create(name)
+                await session.commit()
+                body = payload("created" if created else "existing", tag)
+            elif action == "rename":
+                tag = await repo.rename(tag_id, name)
+                await session.commit()
+                body = payload("renamed", tag)
+            else:
+                tag = await repo.add_alias(tag_id, alias)
+                await session.commit()
+                body = payload("aliased", tag)
+            return json.dumps(body)
 
 
 def run(*, client_id: str | None = None):

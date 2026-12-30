@@ -35,6 +35,7 @@ from memory_server.models.belief import Belief
 from storage.dedup import ACTIVE_LIFECYCLE_STATES
 from storage.models.belief import BeliefORM, EvidenceORM
 from storage.repositories.lifecycle_repo import _cas_transition
+from storage.repositories.tag_repo import TagRepository
 
 logger = logging.getLogger(__name__)
 
@@ -66,19 +67,35 @@ FTS5_SEARCH_SQL = text(f"""
 """)
 
 
-def _fts5_search_statement(tags: Optional[list[str]]):
-    """Return the FTS statement with exact any-of JSON tag membership pushed into SQL."""
+def _tag_terms_clause(terms: list[tuple[str | None, str]]) -> tuple[str, dict[str, str]]:
+    clauses: list[str] = []
     params: dict[str, str] = {}
+    for i, (tag_id, raw) in enumerate(terms):
+        params[f"raw{i}"] = raw
+        if tag_id is not None:
+            params[f"tid{i}"] = tag_id
+            clauses.append(
+                f"(EXISTS (SELECT 1 FROM belief_tags AS bt{i} WHERE bt{i}.belief_id = beliefs.id AND bt{i}.tag_id = :tid{i}) "  # noqa: E501
+                f"OR (NOT EXISTS (SELECT 1 FROM belief_tags AS bt2{i} WHERE bt2{i}.belief_id = beliefs.id) "
+                f"AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(beliefs.tags) THEN beliefs.tags ELSE '[]' END) AS jt{i} "  # noqa: E501
+                f"WHERE jt{i}.value = :raw{i})))"
+            )
+        else:
+            clauses.append(
+                f"(NOT EXISTS (SELECT 1 FROM belief_tags AS bt2{i} WHERE bt2{i}.belief_id = beliefs.id) "
+                f"AND EXISTS (SELECT 1 FROM json_each(beliefs.tags) AS belief_tag{i} WHERE belief_tag{i}.value = :raw{i}))"  # noqa: E501
+            )
+    return " AND ".join(clauses), params
+
+
+def _fts5_search_statement(terms: list[tuple[str | None, str]]):
+    """Return the FTS statement with canonical/legacy tag predicates pushed into SQL."""
     statement = FTS5_SEARCH_SQL.text
-    if tags:
-        params = {f"tag{index}": tag for index, tag in enumerate(dict.fromkeys(tags))}
-        binds = ", ".join(f":{name}" for name in params)
-        statement = statement.replace(
-            "ORDER BY rank",
-            "AND EXISTS (SELECT 1 FROM json_each(beliefs.tags) AS belief_tag "
-            f"WHERE belief_tag.value IN ({binds}))\n    ORDER BY rank",
-        )
-    return text(statement), params
+    if terms:
+        clause, params = _tag_terms_clause(terms)
+        statement = statement.replace("ORDER BY rank", "AND " + clause + "\n    ORDER BY rank")
+        return text(statement), params
+    return text(statement), {}
 
 
 def _fts_belief(row) -> Belief:
@@ -181,7 +198,18 @@ class BeliefRepository:
     async def get_by_id(self, belief_id: str) -> Optional[Belief]:
         """Get a belief by ID."""
         result = await self._session.get(BeliefORM, belief_id)
-        return result.to_pydantic() if result else None
+        if result is None:
+            return None
+        return (await self._with_display_tags([result.to_pydantic()]))[0]
+
+    async def _with_display_tags(self, beliefs: list[Belief]) -> list[Belief]:
+        if not beliefs:
+            return beliefs
+        names = await TagRepository(self._session).load_tag_names([b.id for b in beliefs])
+        for belief in beliefs:
+            if names.get(belief.id):
+                belief.tags = list(names[belief.id])
+        return beliefs
 
     async def non_active_ids(self) -> set[str]:
         """Select only IDs positively known to be retired."""
@@ -204,12 +232,30 @@ class BeliefRepository:
         owner_scope: str | None = None,
     ) -> list[Belief]:
         """Search beliefs with FTS5 full-text search or LIKE/WHERE fallback."""
+        terms: list[tuple[str | None, str]] = []
+        if tags:
+            tag_repo = TagRepository(self._session)
+            for raw in dict.fromkeys(tags):
+                if not isinstance(raw, str) or not raw.strip():
+                    raise ValueError("E_TAG_INVALID: tag name must be a non-empty string")
+                resolution = await tag_repo.resolve(raw)
+                if resolution.status == "ambiguous":
+                    raise ValueError(
+                        "E_TAG_AMBIGUOUS: "
+                        + raw
+                        + ": candidates="
+                        + json.dumps([c.as_dict() for c in resolution.candidates], sort_keys=True)
+                    )
+                if resolution.status == "match" and resolution.tag is not None:
+                    terms.append((resolution.tag.id, resolution.tag.canonical_name))
+                else:
+                    terms.append((None, raw))
         # Try FTS5 first if proposition text search is requested
         if proposition and await self._check_fts5():
             fts5_q = self._fts5_query(proposition)
             if fts5_q:
                 try:
-                    sql, tag_params = _fts5_search_statement(tags)
+                    sql, tag_params = _fts5_search_statement(terms)
                     result = await self._session.execute(
                         sql,
                         {
@@ -226,7 +272,7 @@ class BeliefRepository:
                     )
                     rows = result.mappings().all()
                     if rows:
-                        return [_fts_belief(row) for row in rows]
+                        return await self._with_display_tags([_fts_belief(row) for row in rows])
                 except _FTS_FALLBACK_ERRORS as exc:
                     if _is_expected_fts_failure(exc):
                         logger.debug(
@@ -254,13 +300,9 @@ class BeliefRepository:
         if proposition is not None:
             pattern = f"%{proposition}%"
             stmt = stmt.where(BeliefORM.proposition.like(pattern))
-        if tags:
-            tag_params = {f"tag{index}": tag for index, tag in enumerate(dict.fromkeys(tags))}
-            binds = ", ".join(f":{name}" for name in tag_params)
-            stmt = stmt.where(
-                text("EXISTS (SELECT 1 FROM json_each(beliefs.tags) AS belief_tag "
-                     f"WHERE belief_tag.value IN ({binds}))")
-            )
+        if terms:
+            clause, tag_params = _tag_terms_clause(terms)
+            stmt = stmt.where(text(clause))
             params.update(tag_params)
         if lifecycle_state is not None:
             stmt = stmt.where(BeliefORM.lifecycle_state == lifecycle_state)
@@ -284,7 +326,8 @@ class BeliefRepository:
         if limit > 0:
             stmt = stmt.limit(limit)
         result = await self._session.execute(stmt, params)
-        return [row.to_pydantic() for row in result.scalars().all()]
+        beliefs = [row.to_pydantic() for row in result.scalars().all()]
+        return await self._with_display_tags(beliefs)
 
     async def find_active_exact(
         self, proposition: str, *, owner: str | None = None, limit: int | None = None

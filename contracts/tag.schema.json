@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://memory-server.nousresearch.com/contracts/tag.schema.json",
+  "title": "tag — MCP Tool Schema",
+  "description": "Manage canonical belief tags: resolve, create, rename, or add an alias.",
+  "version": "1.0.0",
+  "api_version": "1.0.0",
+  "schema_version": "1.0.0",
+
+  "tool": {
+    "name": "tag",
+    "description": "Manage canonical belief tags: resolve, create, rename, or add an alias."
+  },
+
+  "input": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": ["resolve", "create", "rename", "add_alias"],
+        "description": "Operation to perform"
+      },
+      "name": {
+        "type": "string",
+        "description": "Tag name for resolve, create, or rename",
+        "default": ""
+      },
+      "tag_id": {
+        "type": "string",
+        "description": "Existing tag ID for rename or add_alias",
+        "default": ""
+      },
+      "alias": {
+        "type": "string",
+        "description": "Alias to add for add_alias",
+        "default": ""
+      }
+    },
+    "required": ["action"],
+    "additionalProperties": false
+  },
+
+  "output": {
+    "type": "object",
+    "properties": {
+      "status": {
+        "type": "string",
+        "enum": ["match", "ambiguous", "none", "created", "existing", "renamed", "aliased"]
+      },
+      "tag": {
+        "oneOf": [
+          { "$ref": "#/definitions/tag" },
+          { "type": "null" }
+        ]
+      },
+      "candidates": {
+        "type": "array",
+        "items": { "$ref": "#/definitions/tag" }
+      }
+    },
+    "required": ["status", "tag", "candidates"],
+    "additionalProperties": false
+  },
+
+  "definitions": {
+    "tag": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "canonical_name": { "type": "string" },
+        "aliases": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["id", "canonical_name", "aliases"],
+      "additionalProperties": false
+    }
+  },
+
+  "errors": {
+    "$ref": "common.schema.json#/definitions/error_envelope"
+  }
+}

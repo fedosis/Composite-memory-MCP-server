@@ -8,6 +8,7 @@ from storage.repositories.lifecycle_repo import LifecycleRepository
 from storage.repositories.receipt_repo import ReceiptRepository
 from storage.repositories.relation_repo import RelationRepository
 from storage.repositories.skill_repo import SkillRepository
+from storage.repositories.tag_repo import TagRepository
 
 __all__ = [
     "BeliefRepository",
@@ -18,4 +19,5 @@ __all__ = [
     "RelationRepository",
     "ReceiptRepository",
     "SkillRepository",
+    "TagRepository",
 ]

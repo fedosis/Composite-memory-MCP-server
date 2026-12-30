@@ -31,6 +31,7 @@ from storage.repositories import (
     ReceiptRepository,
     RelationRepository,
     SkillRepository,
+    TagRepository,
 )
 from storage.repositories.lifecycle_repo import normalize_version
 
@@ -160,6 +161,8 @@ async def reinforce_belief_item(
     parsed_sources: list[dict[str, Any]] | None = None,
     parsed_tags: list[str] | None = None,
     owner: str | None = None,
+    tag_ids: list[str] | None = None,
+    tag_names: list[str] | None = None,
 ) -> tuple[Belief, MemoryReceipt] | None:
     """Reinforce an existing active belief inside the caller's UoW.
 
@@ -193,7 +196,16 @@ async def reinforce_belief_item(
         raise RuntimeError(f"belief disappeared during reinforcement: {match.id}")
 
     belief_orm.confidence = top_confidence
-    if parsed_tags:
+    if tag_ids is not None or tag_names is not None:
+        canonical_names = list(dict.fromkeys(tag_names or []))
+        merged_tags = list(belief_orm.tags or [])
+        for tag in canonical_names:
+            if tag not in merged_tags:
+                merged_tags.append(tag)
+        belief_orm.tags = merged_tags
+        if tag_ids:
+            await TagRepository(session).set_membership(match.id, tag_ids)
+    elif parsed_tags:
         merged_tags = list(belief_orm.tags or [])
         for tag in parsed_tags:
             if tag not in merged_tags:
@@ -282,6 +294,24 @@ def _validate_remember_inputs(subject, predicate, object, confidence) -> None:
 def _owner_scope(owner: str | None) -> dict[str, str]:
     """Pass an owner partition only when identified; the default partition is common."""
     return {"owner": owner} if owner is not None else {}
+
+
+async def _resolve_learn_tags(tag_repo: TagRepository, raw_tags: list[str] | None) -> tuple[list[str], list[str]]:
+    tag_ids: list[str] = []
+    names: list[str] = []
+    for raw in raw_tags or []:
+        if not isinstance(raw, str) or not raw.strip():
+            logger.warning("Dropped unresolved extracted belief tag %r (status=invalid)", raw)
+            continue
+        res = await tag_repo.resolve(raw)
+        if res.status != "match":
+            logger.warning("Dropped unresolved extracted belief tag %r (status=%s)", raw, res.status)
+            continue
+        if res.tag.id not in tag_ids:
+            tag_ids.append(res.tag.id)
+        if res.tag.canonical_name not in names:
+            names.append(res.tag.canonical_name)
+    return tag_ids, names
 
 
 class MemoryIngestionService:
@@ -1025,6 +1055,7 @@ class MemoryIngestionService:
         async with self._session_factory() as session:
             belief_repo = BeliefRepository(session)
             ev_repo = EvidenceRepository(session)
+            tag_repo = TagRepository(session)
 
             # 1. Check soft limit (captured once at construction; ambient
             #    MEMORY_SERVER_MAX_ACTIVE_BELIEFS is no longer read here)
@@ -1101,11 +1132,12 @@ class MemoryIngestionService:
                     })
                 else:
                     # Create new belief
+                    tag_ids, canonical_names = await _resolve_learn_tags(tag_repo, eb.tags)
                     belief = Belief(
                         proposition=eb.proposition,
                         confidence=eb.confidence,
                         source=source,
-                        tags=eb.tags,
+                        tags=canonical_names,
                         creator=owner or source,
                     )
                     if owner is not None:
@@ -1141,6 +1173,8 @@ class MemoryIngestionService:
 
                     # Store belief + evidence + receipt + outbox in one transaction
                     await belief_repo.create(belief)
+                    if tag_ids:
+                        await tag_repo.set_membership(belief.id, tag_ids)
                     for ev in evidence_list:
                         ev.belief_id = belief.id
                         await ev_repo.create(ev)
@@ -1156,7 +1190,7 @@ class MemoryIngestionService:
                         operation="index_belief",
                         payload={
                             "proposition": eb.proposition,
-                            "tags": eb.tags,
+                            "tags": canonical_names,
                             "confidence": eb.confidence,
                             "source": source,
                         },
@@ -1428,6 +1462,7 @@ async def _extract_and_store_beliefs_in_session(
     if max_active_beliefs is None:
         max_active_beliefs = get_settings().max_active_beliefs
     belief_repo = BeliefRepository(session)
+    tag_repo = TagRepository(session)
     if len(await belief_repo.search(lifecycle_state="active", limit=0)) >= max_active_beliefs:
         return []
     outbox_ids = outbox_ids if outbox_ids is not None else []
@@ -1441,11 +1476,18 @@ async def _extract_and_store_beliefs_in_session(
         match = _find_exact_match(matches, eb.proposition)
         source_ids = [links[r] for r in eb.source_refs if r in links]
         if match is None:
+            tag_ids, canonical_names = await _resolve_learn_tags(tag_repo, eb.tags)
             belief = await belief_repo.create(
                 Belief(
-                    proposition=eb.proposition, confidence=eb.confidence, source=source, tags=eb.tags, creator=source
+                    proposition=eb.proposition,
+                    confidence=eb.confidence,
+                    source=source,
+                    tags=canonical_names,
+                    creator=source,
                 )
             )
+            if tag_ids:
+                await tag_repo.set_membership(belief.id, tag_ids)
             await _create_evidence(session, belief.id, source_ids, eb.confidence, source)
             receipt = await _receipt(session, belief.id, "belief", source, eb.confidence, datetime.now(timezone.utc))
             await _outbox(
@@ -1457,7 +1499,7 @@ async def _extract_and_store_beliefs_in_session(
                 {
                     "proposition": belief.proposition,
                     "confidence": belief.confidence,
-                    "tags": belief.tags,
+                    "tags": canonical_names,
                     "source": source,
                 },
             )
