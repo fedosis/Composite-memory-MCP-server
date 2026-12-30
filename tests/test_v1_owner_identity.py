@@ -409,7 +409,7 @@ def _trace_parts(trace, root, name):
     ]
 
 
-_ALL_OWNERS_TOOLS = {"search", "get_context", "get_belief"}
+_ALL_OWNERS_TOOLS = {"search", "get_context", "get_belief", "route", "semantic_search", "graph_search"}
 _CONTRACT_STRIPPED = frozenset({"tag"})
 
 

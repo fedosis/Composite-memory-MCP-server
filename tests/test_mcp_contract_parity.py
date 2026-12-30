@@ -315,7 +315,7 @@ def test_mcp_stdio_tool_inventory_and_schemas_match_c00(oracle, parity_capture):
 @pytest.mark.parametrize("case", HAPPY_CASES, ids=[case[0] for case in HAPPY_CASES])
 def test_mcp_stdio_happy_paths_match_c00(oracle, parity_capture, case):
     key, _, _ = case
-    expected = expected_current_mcp_entry(key, oracle["mcp"]["entries"][key])
+    expected = expected_current_mcp_entry(key, oracle["mcp"]["entries"][key], identified=True)
     actual = parity_capture[key]
     creator_paths = {
         "happy.8.remember": ("fact", "creator"),
@@ -514,12 +514,18 @@ async def test_mcp_other_runtime_error_reraises():
 
 
 def test_mcp_graph_cases_preserve_nodes_edges_paths_exactly(oracle, parity_capture):
-    oracle = oracle["mcp"]["entries"]
-    assert json.loads(parity_capture["happy.4.graph_search"]["raw"]) == json.loads(
-        oracle["happy.4.graph_search"]["raw"]
-    )
-    relation = json.loads(parity_capture["happy.11.graph_search"]["raw"])
-    assert relation == json.loads(oracle["happy.11.graph_search"]["raw"])
+    entries = oracle["mcp"]["entries"]
+    for key in ("happy.4.graph_search", "happy.11.graph_search"):
+        assert parity_capture[key]["observed"] == expected_current_mcp_entry(
+            key, entries[key], identified=True
+        )["observed"]
+        payload = json.loads(parity_capture[key]["raw"])
+        assert list(payload) == ["error", "message", "hint"]
+        assert payload == {
+            "error": "E_PROJECTION_UNAVAILABLE",
+            "message": "E_PROJECTION_UNAVAILABLE: owner-scoped graph projection unavailable",
+            "hint": "Run `memory-server migrate-profile-storage` to rebuild unavailable projections.",
+        }
 
 
 def test_server_mcp_run_and_api_import_compatibility():
@@ -577,5 +583,10 @@ def test_mcp_stdio_invalid_inputs(parity_capture, case):
 
 def test_mcp_graph_response_schema(parity_capture):
     relation = json.loads(parity_capture["happy.11.graph_search"]["raw"])
-    assert list(relation) == ["nodes", "edges", "paths"]
-    assert set(relation) == {"nodes", "edges", "paths"}
+    assert list(relation) == ["error", "message", "hint"]
+    assert set(relation) == {"error", "message", "hint"}
+    assert relation == {
+        "error": "E_PROJECTION_UNAVAILABLE",
+        "message": "E_PROJECTION_UNAVAILABLE: owner-scoped graph projection unavailable",
+        "hint": "Run `memory-server migrate-profile-storage` to rebuild unavailable projections.",
+    }

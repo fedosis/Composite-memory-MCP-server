@@ -760,13 +760,14 @@ async def test_v2c_retrieval_service_and_tool_identity_forwarding_schema(tmp_pat
 
         tools = {tool.name: tool.inputSchema for tool in await mcp_stdio.mcp.list_tools()}
         expected = {"default": False, "title": "All Owners", "type": "boolean"}
-        for name in ("search", "get_context", "get_belief"):
+        allowed = {"search", "get_context", "get_belief", "route", "semantic_search", "graph_search"}
+        for name in allowed:
             assert tools[name]["properties"]["all_owners"] == expected, name
         forbidden = {"client_id", "clientId", "cmmsClientId", "caller_identity", "owner"}
         for name, schema in tools.items():
             properties = schema.get("properties", {})
             assert forbidden.isdisjoint(properties), name
-            if name not in {"search", "get_context", "get_belief"}:
+            if name not in allowed:
                 assert "all_owners" not in properties, name
     finally:
         await provider.close()

@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_COLLECTION = "memories"
 DEFAULT_TOP_K = 10
 DEFAULT_SCORE_THRESHOLD = 0.0
+OWNER_SCOPED_PROJECTION_ERROR = (
+    "E_PROJECTION_UNAVAILABLE: owner-scoped semantic projection unavailable"
+)
 
 # Union type for vector providers. Keep runtime as Any so importing the router
 # does not import optional vector backend packages in clean base installs.
@@ -84,6 +87,8 @@ class EmbeddingRouter:
         query: str,
         top_k: int = DEFAULT_TOP_K,
         score_threshold: float | None = DEFAULT_SCORE_THRESHOLD,
+        *,
+        owner_scope: str | None = None,
     ) -> dict[str, Any]:
         """Route a query: check rules first, then fall through to semantic search.
 
@@ -102,6 +107,8 @@ class EmbeddingRouter:
             - {"semantic_results": list[dict], "total": int}
             - {"error": str}
         """
+        if owner_scope is not None:
+            raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
         if not query or not query.strip():
             return {"error": "Empty query"}
 
@@ -132,6 +139,8 @@ class EmbeddingRouter:
         query: str,
         top_k: int = DEFAULT_TOP_K,
         score_threshold: float | None = DEFAULT_SCORE_THRESHOLD,
+        *,
+        owner_scope: str | None = None,
     ) -> list[dict[str, Any]]:
         """Run semantic search: embed query, search Qdrant, return ranked results.
 
@@ -143,6 +152,8 @@ class EmbeddingRouter:
         Returns:
             List of result dicts with keys: id, score, payload.
         """
+        if owner_scope is not None:
+            raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
         if not query or not query.strip():
             return []
 
@@ -180,8 +191,10 @@ class EmbeddingRouter:
 
     async def search_outcome(
         self, query: str, *, top_k: int, score_threshold: float | None,
-        native: NativeSubmitter,
+        native: NativeSubmitter, owner_scope: str | None = None,
     ) -> SourceOutcome:
+        if owner_scope is not None:
+            raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
         # Submission is an authority boundary, not a backend failure.
         handle = await native(self._embedder.embed, query, kind="retrieval-embed")
         try:

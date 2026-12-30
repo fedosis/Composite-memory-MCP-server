@@ -173,11 +173,12 @@ def expected_current_mcp_tools(historical_tools):
             "to_state": {"default": "discarded", "title": "To State", "type": "string"},
             "superseded_by": {"default": "", "title": "Superseded By", "type": "string"},
         },
-        "route": {"include_inactive": include_inactive.copy()},
+        "route": {"include_inactive": include_inactive.copy(), "all_owners": all_owners.copy()},
         "search": {"include_inactive": include_inactive.copy(), "all_owners": all_owners.copy()},
         "get_context": {"all_owners": all_owners.copy()},
         "get_belief": {"all_owners": all_owners.copy()},
-        "semantic_search": {"include_inactive": include_inactive.copy()},
+        "semantic_search": {"include_inactive": include_inactive.copy(), "all_owners": all_owners.copy()},
+        "graph_search": {"all_owners": all_owners.copy()},
     }
     for tool in tools:
         fields = additions.get(tool["name"], {})
@@ -188,13 +189,34 @@ def expected_current_mcp_tools(historical_tools):
     return tools
 
 
-def expected_current_mcp_entry(key, historical_entry):
+PROJECTION_MIGRATION_HINT = "Run `memory-server migrate-profile-storage` to rebuild unavailable projections."
+OWNER_SCOPED_PROJECTION_MESSAGES = {
+    "happy.3.semantic_search": "E_PROJECTION_UNAVAILABLE: owner-scoped semantic projection unavailable",
+    "happy.4.graph_search": "E_PROJECTION_UNAVAILABLE: owner-scoped graph projection unavailable",
+    "happy.5.route": "E_PROJECTION_UNAVAILABLE: owner-scoped hybrid projection unavailable",
+    "happy.11.graph_search": "E_PROJECTION_UNAVAILABLE: owner-scoped graph projection unavailable",
+}
+
+
+def expected_current_mcp_entry(key, historical_entry, *, identified=False):
     entry = deepcopy(historical_entry)
     if key == "happy.invalidate":
         payload = json.loads(entry["observed"])
         assert "superseded_by" not in payload
         payload["superseded_by"] = None
         entry["observed"] = _project(key, json.dumps(payload))
+    if identified and key in OWNER_SCOPED_PROJECTION_MESSAGES:
+        payload = json.dumps(
+            {
+                "error": "E_PROJECTION_UNAVAILABLE",
+                "message": OWNER_SCOPED_PROJECTION_MESSAGES[key],
+                "hint": PROJECTION_MIGRATION_HINT,
+            }
+        )
+        entry["raw"] = payload
+        entry["observed"] = _project(key, payload)
+        entry["transcript_sha256"] = _sha(payload)
+        entry["isError"] = False
     return entry
 
 
@@ -212,7 +234,7 @@ def expected_current_contract_inventory(historical_contracts):
     for name in ("route", "search", "semantic_search"):
         assert "include_inactive" not in tools[name]
         tools[name] = sorted([*tools[name], "include_inactive"])
-    for name in ("search", "get_context", "get_belief"):
+    for name in ("search", "get_context", "get_belief", "route", "semantic_search", "graph_search"):
         assert "all_owners" not in tools[name]
         tools[name] = sorted([*tools[name], "all_owners"])
     return contracts

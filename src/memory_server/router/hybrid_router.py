@@ -40,6 +40,9 @@ DEFAULT_COLLECTION = "memories"
 DEFAULT_TOP_K = 10
 DEFAULT_SCORE_THRESHOLD = 0.0
 ROUTE_RESULT_MAX_BYTES = 65_536
+OWNER_SCOPED_PROJECTION_ERROR = (
+    "E_PROJECTION_UNAVAILABLE: owner-scoped hybrid projection unavailable"
+)
 
 # Union type for vector providers. Keep runtime as Any so importing the router
 # does not import optional vector backend packages in clean base installs.
@@ -239,6 +242,8 @@ class HybridRouter:
         query: str,
         top_k: int = DEFAULT_TOP_K,
         score_threshold: float | None = DEFAULT_SCORE_THRESHOLD,
+        *,
+        owner_scope: str | None = None,
     ) -> dict[str, Any]:
         """Route a query through all stages and merge results via RankMerger.
 
@@ -259,6 +264,8 @@ class HybridRouter:
               - sources: breakdown of results by source
               - total: total unique results
         """
+        if owner_scope is not None:
+            raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
         if type(top_k) is not int or not 1 <= top_k <= 100:
             return {"error": "E_VALIDATION"}
         if not query or not query.strip():
@@ -272,7 +279,9 @@ class HybridRouter:
             )
             # Even with a rule match, run all searches and merge
             try:
-                all_ranked, saw_oversized = await self._search_all(query, top_k, score_threshold)
+                all_ranked, saw_oversized = await self._search_all(
+                    query, top_k, score_threshold, owner_scope=owner_scope
+                )
             except StrictSourceFailed as exc:
                 if exc.code == "E_GRAPH_BACKEND":
                     logger.warning("graph route backend failed")
@@ -291,7 +300,9 @@ class HybridRouter:
 
         # Search all sources and merge via RankMerger
         try:
-            all_ranked, saw_oversized = await self._search_all(query, top_k, score_threshold)
+            all_ranked, saw_oversized = await self._search_all(
+                query, top_k, score_threshold, owner_scope=owner_scope
+            )
         except StrictSourceFailed as exc:
             if exc.code == "E_GRAPH_BACKEND":
                 logger.warning("graph route backend failed")
@@ -398,6 +409,8 @@ class HybridRouter:
         query: str,
         top_k: int = DEFAULT_TOP_K,
         score_threshold: float | None = DEFAULT_SCORE_THRESHOLD,
+        *,
+        owner_scope: str | None = None,
     ) -> tuple[list[RankResult], bool]:
         """Search all three sources (FTS, semantic, graph) and merge.
 
@@ -409,6 +422,8 @@ class HybridRouter:
         Returns:
             Unified ranked list of RankResult, deduplicated and sorted.
         """
+        if owner_scope is not None:
+            raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
         candidate_limit = min(100, 2 * top_k)
         saw_oversized = False
         fts_results: list[RankResult] = []

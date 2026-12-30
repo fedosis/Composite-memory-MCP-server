@@ -358,6 +358,9 @@ def __getattr__(name: str) -> Any:
 
 
 PROJECTION_MIGRATION_HINT = "Run `memory-server migrate-profile-storage` to rebuild unavailable projections."
+OWNER_SCOPED_GRAPH_PROJECTION_ERROR = (
+    "E_PROJECTION_UNAVAILABLE: owner-scoped graph projection unavailable"
+)
 
 
 def _projection_error(exc: BaseException) -> str | None:
@@ -785,6 +788,7 @@ async def semantic_search_tool(
     top_k: int = get_settings().semantic_top_k,
     score_threshold: float = get_settings().semantic_score_threshold,
     include_inactive: bool = False,
+    all_owners: bool = False,
 ) -> str:
     """Semantic search — embed a query and find similar facts via vector similarity.
 
@@ -799,11 +803,15 @@ async def semantic_search_tool(
     """
     collector = get_collector()
     with collector.tool_call("semantic_search") as _ctx:
+        identity = _request_identity.get()
+        # all_owners=True without identity is a harmless no-op (legacy unfiltered read).
+        owner_scope = identity.canonical if identity is not None and not all_owners else None
         router = await _get_router()
         results = await router.route(
             query=query,
             top_k=top_k,
             score_threshold=score_threshold,
+            owner_scope=owner_scope,
         )
         retired = set() if include_inactive else await load_retired(await _get_provider())
         results = rebuild_semantic_payload(results, retired, include_inactive)
@@ -820,6 +828,7 @@ async def graph_search_tool(
     source_id: str = "",
     target_id: str = "",
     relation_type: str = "",
+    all_owners: bool = False,
 ) -> str:
     """Search the knowledge graph for entities and relations.
 
@@ -838,6 +847,11 @@ async def graph_search_tool(
     """
     collector = get_collector()
     with collector.tool_call("graph_search") as _ctx:
+        identity = _request_identity.get()
+        # all_owners=True without identity is a harmless no-op (legacy unfiltered read).
+        owner_scope = identity.canonical if identity is not None and not all_owners else None
+        if owner_scope is not None:
+            raise RuntimeError(OWNER_SCOPED_GRAPH_PROJECTION_ERROR)
         application = _runtime_or_raise().app
         if application is None:
             raise RuntimeNotReadyError()
@@ -917,6 +931,7 @@ async def route_tool(
     top_k: int = get_settings().semantic_top_k,
     score_threshold: float = get_settings().semantic_score_threshold,
     include_inactive: bool = False,
+    all_owners: bool = False,
 ) -> str:
     """Route a query through the 4-stage hybrid router (rules -> embeddings -> graph -> LLM).
 
@@ -930,11 +945,15 @@ async def route_tool(
     """
     collector = get_collector()
     with collector.tool_call("route") as _ctx:
+        identity = _request_identity.get()
+        # all_owners=True without identity is a harmless no-op (legacy unfiltered read).
+        owner_scope = identity.canonical if identity is not None and not all_owners else None
         router = await _get_hybrid_router()
         result = await router.route(
             query=query,
             top_k=top_k,
             score_threshold=score_threshold,
+            owner_scope=owner_scope,
         )
         retired = set() if include_inactive else await load_retired(await _get_provider())
         result = rebuild_semantic_payload(result, retired, include_inactive)
