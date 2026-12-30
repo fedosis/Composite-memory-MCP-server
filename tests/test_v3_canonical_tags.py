@@ -601,7 +601,7 @@ async def test_v3_tag_tool_contract_and_public_surface(tmp_path, monkeypatch):
         validator.validate(sample)
     tools = await mcp_stdio.mcp.list_tools()
     names = [tool.name for tool in tools]
-    assert len(names) == 17 and names[-3:] == ["resolve_conflict", "reflect", "tag"]
+    assert len(names) == 18 and names[-4:] == ["resolve_conflict", "reflect", "tag", "conflicts"]
     tool = next(t for t in tools if t.name == "tag")
     schema_props = tool.inputSchema["properties"]
     assert sorted(schema_props) == sorted(props)
@@ -609,10 +609,11 @@ async def test_v3_tag_tool_contract_and_public_surface(tmp_path, monkeypatch):
     assert all(schema_props[key]["default"] == "" for key in ("name", "tag_id", "alias"))
     assert not (set(schema_props) & forbidden) and "all_owners" not in schema_props
     assert sorted(p.name for p in (PROD / "contracts").glob("*.schema.json")) == [
-        "audit.schema.json", "common.schema.json", "get_belief.schema.json", "get_context.schema.json",
-        "graph_search.schema.json", "invalidate.schema.json", "learn.schema.json", "ping.schema.json",
-        "reflect.schema.json", "remember.schema.json", "resolve_conflict.schema.json", "route.schema.json",
-        "search.schema.json", "semantic_search.schema.json", "set_belief.schema.json", "tag.schema.json"]
+        "audit.schema.json", "common.schema.json", "conflicts.schema.json", "get_belief.schema.json",
+        "get_context.schema.json", "graph_search.schema.json", "invalidate.schema.json", "learn.schema.json",
+        "ping.schema.json", "reflect.schema.json", "remember.schema.json", "resolve_conflict.schema.json",
+        "route.schema.json", "search.schema.json", "semantic_search.schema.json", "set_belief.schema.json",
+        "tag.schema.json"]
     provider = _provider(tmp_path / "n5.db")
     await provider.initialize()
     try:

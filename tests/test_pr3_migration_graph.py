@@ -17,7 +17,7 @@ PYTHON = REPO / ".venv/bin/python3.12"
 if not PYTHON.exists():
     PYTHON = Path(sys.executable)
 LEGACY_REVISIONS = ("0001", "0002", "0003", "0004", "70e6afc8d15d", "5d4e3c2b1a0f", "6a7b8c9d0e1f", "b2f3a4c5d6e7")
-HEAD = "0011"
+HEAD = "0012"
 
 
 def _ini(tmp_path, db):
@@ -136,7 +136,7 @@ def _snapshot(db):
     with sqlite3.connect(db) as c:
         result = {}
         for (name,) in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
-            if name == "alembic_version" or "_fts" in name or name.startswith("sqlite_") or name in {"tags", "tag_aliases", "belief_tags"}:  # noqa: E501
+            if name == "alembic_version" or "_fts" in name or name.startswith("sqlite_") or name in {"tags", "tag_aliases", "belief_tags", "pending_conflicts"}:  # noqa: E501
                 continue
             columns = [r[1] for r in c.execute(f"PRAGMA table_info({name})")]
             result[name] = (columns, c.execute(f"SELECT {','.join(columns)} FROM {name} ORDER BY 1").fetchall())
@@ -288,7 +288,7 @@ def test_obsolete_migrations_entrypoint_fails_closed():
     )
     # The official entrypoint resolves alembic/env.py and sees the merged graph.
     assert run.returncode == 0, run.stderr
-    assert "0011 (head)" in run.stdout
+    assert "0012 (head)" in run.stdout
 
 
 def test_irreversible_downgrade_messages_are_honest():

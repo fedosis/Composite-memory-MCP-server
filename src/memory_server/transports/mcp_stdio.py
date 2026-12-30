@@ -1663,6 +1663,34 @@ async def tag_tool(
             return json.dumps(body)
 
 
+@_register_tool(name="conflicts")
+@_runtime_admitted
+async def conflicts_tool(
+    action: Literal["list", "resolve"],
+    status: Literal["open", "resolved", "all"] = "open",
+    conflict_id: str = "",
+    reason: str = "",
+) -> str:
+    """List caller-profile pending conflicts or mark one resolved without modifying memory rows."""
+    from storage.repositories.conflict_repo import ConflictRepository
+
+    collector = get_collector()
+    with collector.tool_call("conflicts") as _ctx:
+        if action not in ("list", "resolve"):
+            raise ValueError("E_CONFLICT_INVALID: action must be one of: list, resolve")
+        identity = _request_identity.get()
+        caller = identity.canonical if identity is not None else None
+        provider = await _get_provider()
+        async with await provider._get_session() as session:
+            repo = ConflictRepository(session)
+            if action == "list":
+                conflicts = await repo.list_conflicts(caller, status=status)
+                return json.dumps({"status": "ok", "conflicts": conflicts})
+            conflict = await repo.resolve_conflict(conflict_id, reason, profile_owner=caller)
+            await session.commit()
+            return json.dumps({"status": "resolved", "conflict": conflict})
+
+
 def run(*, client_id: str | None = None):
     server = mcp
     if client_id is not None and client_id != "all" and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", client_id, re.ASCII):

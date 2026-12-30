@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://memory-server.nousresearch.com/contracts/conflicts.schema.json",
+  "title": "conflicts — MCP Tool Schema",
+  "description": "List caller-profile pending conflicts or mark one resolved without modifying memory rows.",
+  "version": "1.0.0",
+  "api_version": "1.0.0",
+  "schema_version": "1.0.0",
+
+  "tool": {
+    "name": "conflicts",
+    "description": "List caller-profile pending conflicts or mark one resolved without modifying memory rows."
+  },
+
+  "input": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": ["list", "resolve"],
+        "description": "Operation to perform"
+      },
+      "conflict_id": {
+        "type": "string",
+        "description": "Pending conflict ID for resolve",
+        "default": ""
+      },
+      "reason": {
+        "type": "string",
+        "description": "Non-empty resolution reason for resolve",
+        "default": ""
+      },
+      "status": {
+        "type": "string",
+        "enum": ["open", "resolved", "all"],
+        "description": "Status filter for list",
+        "default": "open"
+      }
+    },
+    "required": ["action"],
+    "additionalProperties": false
+  },
+
+  "output": {
+    "type": "object",
+    "properties": {
+      "status": {
+        "type": "string",
+        "enum": ["ok", "resolved"]
+      },
+      "conflicts": {
+        "type": "array",
+        "items": { "$ref": "#/definitions/conflict" }
+      },
+      "conflict": {
+        "oneOf": [
+          { "$ref": "#/definitions/conflict" },
+          { "type": "null" }
+        ]
+      }
+    },
+    "required": ["status"],
+    "additionalProperties": false
+  },
+
+  "definitions": {
+    "conflict": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "type": "string", "enum": ["fact"] },
+        "rule": { "type": "string", "enum": ["fact-bool-v1"] },
+        "status": { "type": "string", "enum": ["open", "resolved"] },
+        "common_record_id": { "type": "string" },
+        "profile_record_id": { "type": "string" },
+        "profile_owner": { "type": "string" },
+        "subject": { "type": "string" },
+        "predicate": { "type": "string" },
+        "common_object": { "type": "string" },
+        "profile_object": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "resolved_at": { "type": ["string", "null"], "format": "date-time" },
+        "reason": { "type": ["string", "null"] }
+      },
+      "required": [
+        "id", "kind", "rule", "status", "common_record_id", "profile_record_id",
+        "profile_owner", "subject", "predicate", "common_object", "profile_object",
+        "created_at", "resolved_at", "reason"
+      ],
+      "additionalProperties": false
+    }
+  },
+
+  "errors": {
+    "$ref": "common.schema.json#/definitions/error_envelope"
+  }
+}

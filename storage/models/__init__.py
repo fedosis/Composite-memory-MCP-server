@@ -9,6 +9,7 @@ from storage.models.entity import EntityORM  # noqa: F401, E402
 from storage.models.fact import FactORM  # noqa: F401, E402
 from storage.models.http_request import HttpRequestJournalORM  # noqa: F401, E402
 from storage.models.lifecycle import LifecycleEventORM, LifecycleStateORM  # noqa: F401, E402
+from storage.models.pending_conflict import PendingConflictORM  # noqa: F401, E402
 from storage.models.receipt import MemoryReceiptORM  # noqa: F401, E402
 from storage.models.relation import ClaimRelationORM  # noqa: F401, E402
 from storage.models.relation_revision import RelationRevisionORM  # noqa: F401, E402
@@ -29,6 +30,7 @@ __all__ = [
     "LifecycleEventORM",
     "LifecycleStateORM",
     "MemoryReceiptORM",
+    "PendingConflictORM",
     "SkillORM",
     "OutboxEntryORM",
     "BeliefTagORM",

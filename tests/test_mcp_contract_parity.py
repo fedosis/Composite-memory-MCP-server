@@ -43,6 +43,7 @@ EXPECTED_TOOLS = (
     "resolve_conflict",
     "reflect",
     "tag",
+    "conflicts",
 )
 HAPPY_CASES = (
     ("happy.0.ping", "ping", {}),

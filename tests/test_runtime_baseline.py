@@ -69,7 +69,7 @@ LIVE_DATA_ROOTS = (Path("/home/shtorm/.hermes/data"), Path("/home/shtorm/memory-
 EXPECTED_MCP_TOOLS = (
     "ping", "search", "get_context", "remember", "learn", "semantic_search",
     "graph_search", "add_relation", "invalidate", "route", "audit", "metrics",
-    "set_belief", "get_belief", "resolve_conflict", "reflect", "tag",
+    "set_belief", "get_belief", "resolve_conflict", "reflect", "tag", "conflicts",
 )
 TAG_TOOL_SCHEMA = {
     "name": "tag",
@@ -87,6 +87,26 @@ TAG_TOOL_SCHEMA = {
         },
         "required": ["action"],
         "title": "tag_toolArguments",
+        "type": "object",
+    },
+}
+CONFLICTS_TOOL_SCHEMA = {
+    "name": "conflicts",
+    "description": "List caller-profile pending conflicts or mark one resolved without modifying memory rows.",
+    "input_schema": {
+        "properties": {
+            "action": {"enum": ["list", "resolve"], "title": "Action", "type": "string"},
+            "conflict_id": {"default": "", "title": "Conflict Id", "type": "string"},
+            "reason": {"default": "", "title": "Reason", "type": "string"},
+            "status": {
+                "default": "open",
+                "enum": ["open", "resolved", "all"],
+                "title": "Status",
+                "type": "string",
+            },
+        },
+        "required": ["action"],
+        "title": "conflicts_toolArguments",
         "type": "object",
     },
 }
@@ -130,6 +150,8 @@ def _normalize(text: str) -> str:
 
 TAG_HAPPY_KEY = "happy.19.tag"
 TAG_HAPPY_OBSERVED = _normalize('{"status": "none", "tag": null, "candidates": []}')
+CONFLICTS_HAPPY_KEY = "happy.20.conflicts"
+CONFLICTS_HAPPY_OBSERVED = _normalize('{"status": "ok", "conflicts": []}')
 
 
 def _metrics_projection(text: str) -> str:
@@ -153,7 +175,7 @@ def canonical_mcp_tools(tools):
     # Only these descriptions have the known indentation-only drift.
     dedented = {
         "search", "get_context", "remember", "learn", "semantic_search", "graph_search",
-        "route", "audit", "set_belief", "get_belief", "resolve_conflict", "reflect", "tag",
+        "route", "audit", "set_belief", "get_belief", "resolve_conflict", "reflect", "tag", "conflicts",
     }
     for tool in result:
         if tool["name"] in dedented:
@@ -163,8 +185,10 @@ def canonical_mcp_tools(tools):
 
 def expected_current_mcp_tools(historical_tools):
     tools = canonical_mcp_tools(historical_tools)
-    assert [tool["name"] for tool in tools] == list(EXPECTED_MCP_TOOLS[:-1])
+    assert [tool["name"] for tool in tools] == list(EXPECTED_MCP_TOOLS[:-2])
     tools.append(deepcopy(TAG_TOOL_SCHEMA))
+    assert [tool["name"] for tool in tools] == list(EXPECTED_MCP_TOOLS[:-1])
+    tools.append(deepcopy(CONFLICTS_TOOL_SCHEMA))
     assert [tool["name"] for tool in tools] == list(EXPECTED_MCP_TOOLS)
     include_inactive = {"default": False, "title": "Include Inactive", "type": "boolean"}
     all_owners = {"default": False, "title": "All Owners", "type": "boolean"}
@@ -231,6 +255,9 @@ def expected_current_contract_inventory(historical_contracts):
     assert "tag.schema.json" not in contracts["files"] and "tag" not in tools
     contracts["files"] = sorted([*contracts["files"], "tag.schema.json"])
     tools["tag"] = ["action", "alias", "name", "tag_id"]
+    assert "conflicts.schema.json" not in contracts["files"] and "conflicts" not in tools
+    contracts["files"] = sorted([*contracts["files"], "conflicts.schema.json"])
+    tools["conflicts"] = ["action", "conflict_id", "reason", "status"]
     for name in ("route", "search", "semantic_search"):
         assert "include_inactive" not in tools[name]
         tools[name] = sorted([*tools[name], "include_inactive"])
@@ -301,6 +328,7 @@ MCP_HAPPY_ARGS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("audit", {"audit_type": "full"}),
     ("metrics", {}),
     ("tag", {"action": "resolve", "name": "v3-missing-tag"}),
+    ("conflicts", {"action": "list"}),
 )
 #: One invalid-input call per tool (wrong type or missing required argument).
 MCP_INVALID_ARGS = {
@@ -314,6 +342,7 @@ MCP_INVALID_ARGS = {
     "get_belief": {"limit": "many"}, "resolve_conflict": {"belief_a_id": "a"},
     "reflect": {"mode": 5},
     "tag": {"action": 7},
+    "conflicts": {"action": 7},
 }
 #: Tools whose signature accepts no arguments: an extra key is ignored, so the
 #: baseline records a success rather than inventing a failure.
@@ -645,7 +674,7 @@ def _build_fixture(live: dict[str, Any]) -> dict[str, Any]:
             "capture_run_id": str(uuid.uuid4()), "capture_mode": CAPTURE_MODE,
             "normalization_whitelist": list(NORMALIZATION_WHITELIST),
             "provenance": _provenance(),
-            "tool_names": list(EXPECTED_MCP_TOOLS),
+            "tool_names": list(EXPECTED_MCP_TOOLS[:-2]),
             "native_tool_names": list(EXPECTED_NATIVE_TOOLS),
             "entry_keys": sorted(entries),
             "entry_transcript_hashes": {k: v["transcript_sha256"] for k, v in sorted(entries.items())},
@@ -730,7 +759,7 @@ def test_baseline_provenance_and_normalization_rules_are_complete(baseline) -> N
     assert SERVER_BIN.is_absolute() and SERVER_BIN.is_file()
     assert current["interpreter"]["path"] == str(PYTHON)
     assert current["server_command"] == [str(SERVER_BIN), "serve"]
-    assert provenance["tool_names"] == list(EXPECTED_MCP_TOOLS[:-1])
+    assert provenance["tool_names"] == list(EXPECTED_MCP_TOOLS[:-2])
     assert provenance["tool_names"][-1] == "reflect"
     assert provenance["native_tool_names"] == list(EXPECTED_NATIVE_TOOLS)
     assert set(provenance["entry_transcript_hashes"]) == set(provenance["entry_keys"])
@@ -761,7 +790,7 @@ def test_mcp_stdio_tool_inventory_and_schemas_match_snapshot(baseline) -> None:
     # Keep the C00 drift check separate from the current, versioned schema delta.
     assert contracts["tools_without_contract"] == ["add_relation", "invalidate", "metrics"]
     assert set(contracts["tools_without_contract"]) | set(contracts["tool_contracts"]) == set(
-        EXPECTED_MCP_TOOLS[:-1])
+        EXPECTED_MCP_TOOLS[:-2])
     assert set(expected_contracts["tools_without_contract"]) | set(expected_contracts["tool_contracts"]) == set(
         EXPECTED_MCP_TOOLS)
     assert sorted(baseline["fixture"]["mcp"]["contract_drift"]) == [
@@ -778,6 +807,12 @@ def test_mcp_stdio_call_tool_happy_paths_match_snapshot(baseline, tool) -> None:
     if tool == "tag":
         live = _entries(baseline, "live")[TAG_HAPPY_KEY]
         assert live["observed"] == TAG_HAPPY_OBSERVED
+        assert live["isError"] is False, live["raw"]
+        assert live["transcript_sha256"] == _sha(live["raw"])
+        return
+    if tool == "conflicts":
+        live = _entries(baseline, "live")[CONFLICTS_HAPPY_KEY]
+        assert live["observed"] == CONFLICTS_HAPPY_OBSERVED
         assert live["isError"] is False, live["raw"]
         assert live["transcript_sha256"] == _sha(live["raw"])
         return
@@ -801,6 +836,11 @@ def test_mcp_stdio_invalid_input_error_envelope_matches_snapshot(baseline, tool)
         live = _entries(baseline, "live")[key]
         assert live["isError"] is True
         assert live["raw"].startswith("Error executing tool tag: ")
+        return
+    if tool == "conflicts":
+        live = _entries(baseline, "live")[key]
+        assert live["isError"] is True
+        assert live["raw"].startswith("Error executing tool conflicts: ")
         return
     live, fixture = _entries(baseline, "live")[key], _entries(baseline, "fixture")[key]
     assert live["observed"] == fixture["observed"]
@@ -892,7 +932,7 @@ def test_baseline_snapshots_were_produced_by_real_transports(baseline) -> None:
     assert entries, "fixture carries no MCP entries"
     live = _entries(baseline, "live")
     expected = {key: expected_current_mcp_entry(key, entry) for key, entry in entries.items()}
-    assert live.keys() == set(entries) | {TAG_HAPPY_KEY, "invalid.tag"}
+    assert live.keys() == set(entries) | {TAG_HAPPY_KEY, "invalid.tag", CONFLICTS_HAPPY_KEY, "invalid.conflicts"}
     live_tag = live[TAG_HAPPY_KEY]
     assert live_tag["observed"] == TAG_HAPPY_OBSERVED
     assert live_tag["isError"] is False, live_tag["raw"]
@@ -900,6 +940,13 @@ def test_baseline_snapshots_were_produced_by_real_transports(baseline) -> None:
     live_invalid_tag = live["invalid.tag"]
     assert live_invalid_tag["isError"] is True
     assert live_invalid_tag["raw"].startswith("Error executing tool tag: ")
+    live_conflicts = live[CONFLICTS_HAPPY_KEY]
+    assert live_conflicts["observed"] == CONFLICTS_HAPPY_OBSERVED
+    assert live_conflicts["isError"] is False, live_conflicts["raw"]
+    assert live_conflicts["transcript_sha256"] == _sha(live_conflicts["raw"])
+    live_invalid_conflicts = live["invalid.conflicts"]
+    assert live_invalid_conflicts["isError"] is True
+    assert live_invalid_conflicts["raw"].startswith("Error executing tool conflicts: ")
     for key, entry in sorted(entries.items()):
         assert set(entry) >= {"raw", "transcript_sha256", "observed", "isError"}
         assert entry["transcript_sha256"] == _sha(entry["raw"]), (

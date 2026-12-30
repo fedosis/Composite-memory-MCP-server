@@ -200,6 +200,7 @@ async def _seed(root, report):
         },
         "reflect": {"mode": "overview", "limit": 2},
         "tag": {"action": "resolve", "name": "v1-missing-tag"},
+        "conflicts": {"action": "list"},
     }
 
 
@@ -410,7 +411,7 @@ def _trace_parts(trace, root, name):
 
 
 _ALL_OWNERS_TOOLS = {"search", "get_context", "get_belief", "route", "semantic_search", "graph_search"}
-_CONTRACT_STRIPPED = frozenset({"tag"})
+_CONTRACT_STRIPPED = frozenset({"tag", "conflicts"})
 
 
 def _contract(init, listing):

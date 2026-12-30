@@ -25,6 +25,7 @@ from storage.models.belief import BeliefORM
 from storage.outbox import OutboxRepository
 from storage.repositories import (
     BeliefRepository,
+    ConflictRepository,
     DecisionRepository,
     EvidenceRepository,
     FactRepository,
@@ -296,6 +297,17 @@ def _owner_scope(owner: str | None) -> dict[str, str]:
     return {"owner": owner} if owner is not None else {}
 
 
+async def _record_fact_conflicts(session: AsyncSession, fact: Fact) -> None:
+    """Insert pending conflict rows for a stored fact in the caller's transaction."""
+    await ConflictRepository(session).record_fact_write(
+        fact_id=fact.id,
+        subject=fact.subject,
+        predicate=fact.predicate,
+        object=fact.object,
+        owner=getattr(fact, "_owner", None),
+    )
+
+
 async def _resolve_learn_tags(tag_repo: TagRepository, raw_tags: list[str] | None) -> tuple[list[str], list[str]]:
     tag_ids: list[str] = []
     names: list[str] = []
@@ -416,6 +428,7 @@ class MemoryIngestionService:
                 source=source,
                 previous_confidence=existing.confidence,
             )
+            await _record_fact_conflicts(session, stored_fact)
             return {"receipt": stored_receipt, "fact": stored_fact}
 
         # Create fact. The savepoint makes a concurrent duplicate
@@ -467,6 +480,7 @@ class MemoryIngestionService:
                 source=source,
                 previous_confidence=keeper.confidence,
             )
+            await _record_fact_conflicts(session, stored_fact)
             return {"receipt": stored_receipt, "fact": stored_fact}
 
         # Create receipt
@@ -519,6 +533,7 @@ class MemoryIngestionService:
                 "source": source,
             },
         )
+        await _record_fact_conflicts(session, stored_fact)
         return {"receipt": stored_receipt, "fact": stored_fact}
 
     async def learn(
@@ -730,6 +745,7 @@ class MemoryIngestionService:
                             source=source,
                             previous_confidence=existing.confidence,
                         )
+                        await _record_fact_conflicts(session, stored_fact)
                         facts_result.append({
                             "receipt": stored_receipt.model_dump(mode="json"),
                             "item": stored_fact.model_dump(mode="json"),
@@ -792,6 +808,7 @@ class MemoryIngestionService:
                             source=source,
                             previous_confidence=keeper_fact.confidence,
                         )
+                        await _record_fact_conflicts(session, stored_fact)
                         facts_result.append({
                             "receipt": stored_receipt.model_dump(mode="json"),
                             "item": stored_fact.model_dump(mode="json"),
@@ -823,6 +840,7 @@ class MemoryIngestionService:
                             "source": source,
                         },
                     )
+                    await _record_fact_conflicts(session, stored_fact)
 
                     facts_result.append({
                         "receipt": stored_receipt.model_dump(mode="json"),
@@ -1345,6 +1363,7 @@ async def _remote_fact(
             source=source,
             previous_confidence=existing.confidence,
         )
+        await _record_fact_conflicts(session, item)
         reinforced.append(str(item.id))
         return item, receipt
     fact = Fact(
@@ -1374,12 +1393,14 @@ async def _remote_fact(
             source=source,
             previous_confidence=keeper.confidence,
         )
+        await _record_fact_conflicts(session, item)
         reinforced.append(str(item.id))
         return item, receipt
     receipt = await _receipt(session, item.id, "fact", source, confidence, now, candidate.get("_admission"))
     await _outbox(
         session, outbox, "fact", item.id, "index_fact", {"subject": s, "predicate": p, "object": o, "source": source}
     )
+    await _record_fact_conflicts(session, item)
     return item, receipt
 
 
