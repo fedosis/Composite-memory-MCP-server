@@ -209,7 +209,10 @@ def is_eligible(record: CanonicalProjectionRecord) -> bool:
 
 def map_projection_record(record: CanonicalProjectionRecord) -> MappedProjection:
     """Create the exact shared vector projection for a canonical row."""
+    from storage.outbox import projection_owner_value
+
     payload = record.payload
+    owner = projection_owner_value(payload.get("owner"), payload.get("creator_kind"))
     if record.record_type == "fact":
         value = {
             "subject": payload["subject"],
@@ -217,6 +220,7 @@ def map_projection_record(record: CanonicalProjectionRecord) -> MappedProjection
             "object": payload["object"],
             "source": payload.get("source", ""),
             "memory_type": "fact",
+            "owner": owner,
         }
         return MappedProjection(
             f"{payload['subject']} {payload['predicate']} {payload['object']}",
@@ -230,6 +234,7 @@ def map_projection_record(record: CanonicalProjectionRecord) -> MappedProjection
             "tags": payload.get("tags", []),
             "source": payload.get("source", ""),
             "memory_type": "belief",
+            "owner": owner,
         }
         return MappedProjection(str(payload["proposition"]), deterministic_vector_id("belief", record.record_id), value)
     return MappedProjection()
@@ -1340,7 +1345,7 @@ def _owned_vector_read(path, records, dimension, end):
                 for record in records if is_eligible(record) and record.record_type in {"fact", "belief"}}
     database = lancedb.connect(str(path))
     table = database.open_table("memories")
-    if not {"id", "vector", "_metadata"}.issubset(table.schema.names):
+    if not {"id", "vector", "_metadata", "owner"}.issubset(table.schema.names):
         raise MaintenanceError("E_VECTOR_BACKEND")
     vector = table.schema.field("vector").type
     if not pa.types.is_fixed_size_list(vector) or vector.list_size != dimension:
@@ -1354,7 +1359,14 @@ def _owned_vector_read(path, records, dimension, end):
             verified += batch.nbytes
             for row in batch.to_pylist():
                 payload, key = json.loads(row["_metadata"]), row["id"]
-                if key in seen or key not in expected or _payload_error(payload) or payload != expected[key]:
+                if (
+                    key in seen
+                    or key not in expected
+                    or not isinstance(row.get("owner"), str)
+                    or row.get("owner") != payload.get("owner")
+                    or _payload_error(payload)
+                    or payload != expected[key]
+                ):
                     raise MaintenanceError("E_VECTOR_BACKEND")
                 if len(row["vector"]) != dimension or any(not math.isfinite(v) for v in row["vector"]):
                     raise MaintenanceError("E_VECTOR_BACKEND")
@@ -1385,7 +1397,7 @@ def _owned_stage(path, records, targets, embedder, dimension, end):
 
         database = lancedb.connect(str(path / "vector"))
         schema = pa.schema([("id", pa.string()), ("vector", pa.list_(pa.float32(), dimension)),
-                            ("_metadata", pa.string())])
+                            ("_metadata", pa.string()), ("owner", pa.string())])
         table = database.create_table("memories", schema=schema)
         batch, size = [], 0
 
@@ -1394,7 +1406,8 @@ def _owned_stage(path, records, targets, embedder, dimension, end):
             vectors = embedder.embed_batch([item.vector_text for item in batch])
             if len(vectors) != len(batch) or any(len(vector) != dimension for vector in vectors):
                 raise MaintenanceError("E_VECTOR_BACKEND")
-            table.add([{"id": item.point_id, "vector": vector, "_metadata": _owned_json(dict(item.payload)).decode()}
+            table.add([{"id": item.point_id, "vector": vector, "_metadata": _owned_json(dict(item.payload)).decode(),
+                        "owner": dict(item.payload)["owner"]}
                        for item, vector in zip(batch, vectors)])
 
         for record in records:

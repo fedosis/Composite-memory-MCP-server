@@ -22,6 +22,7 @@ from functools import wraps
 from time import monotonic
 from typing import TYPE_CHECKING, AsyncContextManager, Literal
 
+from sqlalchemy import bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
     from memory_server.runtime.runtime import CMMSRuntime, NativeRecord
 
 from storage.base import Base
-from storage.outbox import OutboxEntry, OutboxRepository
+from storage.outbox import OutboxEntry, OutboxRepository, projection_owner_value
 from storage.sqlite_support import apply_sqlite_pragmas_async, install_busy_timeout_listener, validate_busy_timeout_ms
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,58 @@ def _provider_write_error(message: str) -> Exception:
     from memory_server.providers.exceptions import ProviderWriteError
 
     return ProviderWriteError(message)
+
+
+async def _canonical_owner(session: AsyncSession, record_type: str, record_id: str) -> str | None:
+    table = {"fact": "facts", "belief": "beliefs"}.get(record_type)
+    if table is None:
+        return None
+    try:
+        row = (
+            await session.execute(
+                text(f"SELECT owner, creator_kind FROM {table} WHERE id = :record_id"),
+                {"record_id": record_id},
+            )
+        ).mappings().first()
+    except SQLAlchemyError:
+        return None
+    if row is None:
+        return None
+    return projection_owner_value(row.get("owner"), row.get("creator_kind"))
+
+
+async def _entry_owner(worker, session: AsyncSession | None, record_type: str, record_id: str) -> str | None:
+    if record_type not in {"fact", "belief"}:
+        return None
+    if session is not None:
+        return await _canonical_owner(session, record_type, record_id)
+    factory = getattr(worker, "_session_factory", None)
+    if factory is None:
+        return None
+    async with factory() as owned_session:
+        return await _canonical_owner(owned_session, record_type, record_id)
+
+
+async def _fact_owners(worker, record_ids: list[str]) -> dict[str, str]:
+    factory = getattr(worker, "_session_factory", None)
+    if factory is None or not record_ids:
+        return {}
+    async with factory() as session:
+        try:
+            rows = (
+                await session.execute(
+                    text("SELECT id, owner, creator_kind FROM facts WHERE id IN :ids").bindparams(
+                        bindparam("ids", expanding=True)
+                    ),
+                    {"ids": record_ids},
+                )
+            ).mappings().all()
+        except SQLAlchemyError:
+            return {}
+    return {
+        str(row["id"]): projection_owner_value(row.get("owner"), row.get("creator_kind"))
+        for row in rows
+    }
 
 
 class OutboxClaimError(Exception):
@@ -565,6 +618,7 @@ class OutboxWorker:
             for p in payloads
         ]
         record_ids = [e.record_id for e in chunk]
+        owners = await _fact_owners(self, record_ids)
 
         # Embed all texts in one batch call (sync, run in thread)
         if self._embedder:
@@ -582,18 +636,18 @@ class OutboxWorker:
                     point_uuid = str(
                         uuid.uuid5(uuid.NAMESPACE_DNS, f"fact:{record_ids[i]}")
                     )
+                    vector_payload = {
+                        "subject": payload.get("subject", ""),
+                        "predicate": payload.get("predicate", ""),
+                        "object": payload.get("object", ""),
+                        "source": payload.get("source", ""),
+                        "memory_type": "fact",
+                    }
+                    owner = owners.get(str(record_ids[i]))
+                    if owner is not None:
+                        vector_payload["owner"] = owner
                     points.append(
-                        {
-                            "id": point_uuid,
-                            "vector": vectors[i],
-                            "payload": {
-                                "subject": payload.get("subject", ""),
-                                "predicate": payload.get("predicate", ""),
-                                "object": payload.get("object", ""),
-                                "source": payload.get("source", ""),
-                                "memory_type": "fact",
-                            },
-                        }
+                        {"id": point_uuid, "vector": vectors[i], "payload": vector_payload}
                     )
                 ok = await self._qdrant.upsert_batch(points)
                 if ok is False:
@@ -682,13 +736,13 @@ class OutboxWorker:
         """
         try:
             if entry.operation == "index_fact":
-                await self._process_index_fact(entry)
+                await self._process_index_fact(entry, session=session)
             elif entry.operation == "index_decision":
                 await self._process_index_decision(entry)
             elif entry.operation == "index_skill":
                 await self._process_index_skill(entry)
             elif entry.operation == "index_belief":
-                await self._process_index_belief(entry)
+                await self._process_index_belief(entry, session=session)
             elif entry.operation == "relation_sync":
                 return await self._process_relation_sync(session, repo, entry)
             else:
@@ -926,7 +980,7 @@ class OutboxWorker:
             raise asyncio.CancelledError
         return owned.result()
 
-    async def _process_index_fact(self, entry: OutboxEntry) -> None:
+    async def _process_index_fact(self, entry: OutboxEntry, session: AsyncSession | None = None) -> None:
         """Process an index_fact entry: embed + upsert to Qdrant + sync to graph.
 
         Idempotent: Qdrant upsert replaces by point_id, graph sync is additive.
@@ -938,6 +992,7 @@ class OutboxWorker:
         obj = payload.get("object", "")
         source = payload.get("source", "")
         fact_id = entry.record_id
+        owner = await _entry_owner(self, session, "fact", fact_id)
 
         fact_text = f"{subject} {predicate} {obj}"
 
@@ -949,16 +1004,19 @@ class OutboxWorker:
             if self._qdrant:
                 import uuid
                 point_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"fact:{fact_id}"))
+                vector_payload = {
+                    "subject": subject,
+                    "predicate": predicate,
+                    "object": obj,
+                    "source": source,
+                    "memory_type": "fact",
+                }
+                if owner is not None:
+                    vector_payload["owner"] = owner
                 ok = await self._qdrant.upsert(
                     point_id=point_uuid,
                     vector=vector,
-                    payload={
-                        "subject": subject,
-                        "predicate": predicate,
-                        "object": obj,
-                        "source": source,
-                        "memory_type": "fact",
-                    },
+                    payload=vector_payload,
                 )
                 if ok is False:
                     raise _provider_write_error(
@@ -1014,7 +1072,7 @@ class OutboxWorker:
             steps=payload.get("steps", []),
         )
 
-    async def _process_index_belief(self, entry: OutboxEntry) -> None:
+    async def _process_index_belief(self, entry: OutboxEntry, session: AsyncSession | None = None) -> None:
         """Process an index_belief entry: embed + upsert to Qdrant.
 
         Beliefs are vector-indexed ONLY — graph sync is intentionally
@@ -1033,6 +1091,7 @@ class OutboxWorker:
         tags = payload.get("tags", [])
         source = payload.get("source", "system")
         belief_id = entry.record_id
+        owner = await _entry_owner(self, session, "belief", belief_id)
 
         # Embed and index into Qdrant
         if self._embedder and proposition:
@@ -1040,16 +1099,19 @@ class OutboxWorker:
 
             if self._qdrant:
                 point_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"belief:{belief_id}"))
+                vector_payload = {
+                    "proposition": proposition,
+                    "confidence": confidence,
+                    "tags": tags,
+                    "source": source,
+                    "memory_type": "belief",
+                }
+                if owner is not None:
+                    vector_payload["owner"] = owner
                 ok = await self._qdrant.upsert(
                     point_id=point_uuid,
                     vector=vector,
-                    payload={
-                        "proposition": proposition,
-                        "confidence": confidence,
-                        "tags": tags,
-                        "source": source,
-                        "memory_type": "belief",
-                    },
+                    payload=vector_payload,
                 )
                 if ok is False:
                     raise _provider_write_error(

@@ -86,6 +86,21 @@ def _storage_time(value: str) -> datetime:
     return parsed.astimezone(timezone.utc).replace(tzinfo=None)
 
 
+def projection_owner_value(owner: str | None, creator_kind: str | None) -> str:
+    """Map canonical owner columns to the vector projection owner value."""
+    if creator_kind == "legacy_label" and owner is None:
+        return "all"
+    if (
+        creator_kind == "known_identity"
+        and type(owner) is str
+        and owner
+        and owner != "all"
+        and "~" not in owner
+    ):
+        return owner
+    return "~unclassified"
+
+
 
 # ──────────────────────────────────────────────────────────────────────
 # ORM Model

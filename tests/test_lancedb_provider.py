@@ -638,6 +638,7 @@ def _make_validation_store(path: Path, rows, dimension=3, table="memories"):
             pa.field("id", pa.utf8()),
             pa.field("vector", pa.list_(pa.float32(), dimension)),
             pa.field("_metadata", pa.utf8()),
+            pa.field("owner", pa.utf8()),
         ]
     )
     table_obj = db.create_table(table, schema=schema)
@@ -959,6 +960,7 @@ async def test_s305_seam_consumes_the_duplicate_id_diagnostic(tmp_path: Path) ->
         "id": pa.array([point_id, point_id], type=pa.utf8()),
         "vector": pa.array([[0.1, 0.2, 0.3, 0.4], [0.1, 0.2, 0.3, 0.4]], type=pa.list_(pa.float32())),
         "_metadata": pa.array([payload, payload], type=pa.utf8()),
+        "owner": pa.array(["~unclassified", "~unclassified"], type=pa.utf8()),
     }))
     graph_path.parent.mkdir(parents=True, exist_ok=True)
     graph_path.write_text(json.dumps({

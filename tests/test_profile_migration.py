@@ -516,7 +516,7 @@ def test_s301_exact_vector_mapping() -> None:
     assert mapped.point_id == str(uuid5(NAMESPACE_DNS, "fact:f1"))
     assert mapped.payload == {
         "subject": "Widget", "predicate": "uses", "object": "Caddy",
-        "source": "s", "memory_type": "fact",
+        "source": "s", "memory_type": "fact", "owner": "~unclassified",
     }
 
 
@@ -528,7 +528,10 @@ def test_s301_belief_mapping_has_vector_payload_and_no_graph_projection() -> Non
     mapped = projection_rebuild.map_projection_record(record)
     assert mapped.vector_text == "Sky is blue"
     assert mapped.point_id == str(uuid5(NAMESPACE_DNS, "belief:b1"))
-    assert set(mapped.payload) == {"proposition", "confidence", "tags", "source", "memory_type"}
+    assert set(mapped.payload) == {
+        "proposition", "confidence", "tags", "source", "memory_type", "owner",
+    }
+    assert mapped.payload["owner"] == "~unclassified"
     graph = projection_rebuild.build_shared_projection_graph([record])
     assert all(node.type != "belief" for node in graph.get_all_nodes())
 

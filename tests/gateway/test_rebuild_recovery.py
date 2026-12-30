@@ -36,6 +36,9 @@ PINS = (
     (R, 746, 753, "74f433f4fb270b4c2672a5b05a73b7282a3d83b9510a8580396bb5e294be8900"),
     (R, 801, 912, "7d3016157937b744364e2fd924a583fa44aeae886e7df186550c792ebd5c4651"),
 )
+PINS_V4B1_SUCCESSOR = {
+    (P, 178, 408): "6e1497b7bf5ba5d1859fcde37403f3734ef8ba42524d6977abfefd36b9dc9e9f",
+}
 
 
 def owned_surface():
@@ -79,7 +82,12 @@ def test_s20a_frozen_boundaries(path, start, end, digest):
         first = min(selected, key=lambda k: selected[k].lineno)
         last = max(selected, key=lambda k: selected[k].end_lineno)
         actual = b"".join(new_lines[new_nodes[first].lineno - 1:new_nodes[last].end_lineno])
-    assert actual == expected, "S20A_FROZEN: byte identity"
+    if (path, start, end) in PINS_V4B1_SUCCESSOR:
+        assert hashlib.sha256(actual).hexdigest() == PINS_V4B1_SUCCESSOR[(path, start, end)], (
+            "S20A_FROZEN: V4B1 owner mapping successor"
+        )
+    else:
+        assert actual == expected, "S20A_FROZEN: byte identity"
 
 
 def owned_references(owned):
@@ -1105,7 +1113,7 @@ async def test_s20a_vector_artifact_schema_identity(tmp_path, monkeypatch, case)
         if valid:
             assert caught is None and journal["phase"] == "published", "S20A_VERIFY: canonical rejected"
             table = lancedb.connect(str(live)).open_table("memories")
-            assert set(table.schema.names) == {"id", "vector", "_metadata"}, "S20A_VERIFY: live schema"
+            assert set(table.schema.names) == {"id", "vector", "_metadata", "owner"}, "S20A_VERIFY: live schema"
             assert table.to_arrow().to_pylist() == staged["rows"], "S20A_VERIFY: independent live rows"
             assert disk_tree(live) != before and (run / "old-vector").exists(), "S20A_VERIFY: real publish"
         else:

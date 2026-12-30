@@ -35,13 +35,14 @@ DEFAULT_VECTOR_SIZE = 384
 _PAYLOAD_CONTRACT = {
     "fact": {
         "subject": str, "predicate": str, "object": str, "source": str,
-        "memory_type": "fact",
+        "memory_type": "fact", "owner": str,
     },
     "belief": {
         "proposition": str, "confidence": "number", "tags": "string-list",
-        "source": str, "memory_type": "belief",
+        "source": str, "memory_type": "belief", "owner": str,
     },
 }
+_OPTIONAL_PAYLOAD_KEYS = frozenset({"owner"})
 
 
 def _payload_error(payload: object) -> str | None:
@@ -56,7 +57,7 @@ def _payload_error(payload: object) -> str | None:
     if any(actual == set(other) for name, other in _PAYLOAD_CONTRACT.items() if name != memory_type):
         return "mismatched memory_type"
     unknown = sorted(actual - expected)
-    missing = sorted(expected - actual)
+    missing = sorted((expected - _OPTIONAL_PAYLOAD_KEYS) - actual)
     if unknown:
         return "unknown payload keys: " + ", ".join(unknown)
     if missing:
@@ -64,6 +65,8 @@ def _payload_error(payload: object) -> str | None:
     if payload["memory_type"] != memory_type:
         return "mismatched memory_type"
     for key, expected_type in contract.items():
+        if key not in payload:
+            continue
         value = payload[key]
         if key == "memory_type":
             valid = value == expected_type
@@ -413,6 +416,7 @@ class LanceDBProvider:
                 pa.field("id", pa.utf8()),
                 pa.field("vector", pa.list_(pa.float32(), self._vector_size)),
                 pa.field("_metadata", pa.utf8()),  # JSON-encoded payload
+                pa.field("owner", pa.utf8()),
             ])
             await self._blocking(
                 db.create_table, name, schema=schema, exist_ok=True,
@@ -438,6 +442,20 @@ class LanceDBProvider:
         db = await self._get_db()
         await self._ensure_table(table_name)
         return await self._blocking(db.open_table, table_name)
+
+    async def supports_owner_filter(self, collection: str | None = None) -> bool:
+        """True iff the target table has a filterable string owner column."""
+        try:
+            table = await self._get_table(collection)
+            schema = await self._run(lambda: table.schema)
+            if "owner" not in schema.names:
+                return False
+            import pyarrow as pa
+
+            field_type = schema.field("owner").type
+            return bool(pa.types.is_string(field_type) or pa.types.is_large_string(field_type))
+        except Exception:
+            return False
 
     # ------------------------------------------------------------------
     # Table (collection) management
@@ -473,6 +491,7 @@ class LanceDBProvider:
                 pa.field("id", pa.utf8()),
                 pa.field("vector", pa.list_(pa.float32(), vs)),
                 pa.field("_metadata", pa.utf8()),
+                pa.field("owner", pa.utf8()),
             ])
             await self._blocking(
                 db.create_table, name, schema=schema, exist_ok=True,
@@ -553,12 +572,24 @@ class LanceDBProvider:
             table = await self._get_table(collection)
             import pyarrow as pa
 
+            schema = await self._run(lambda: table.schema)
+            if "owner" not in schema.names:
+                raise ProviderWriteError(
+                    "E_PROJECTION_UNAVAILABLE: vector projection lacks owner schema"
+                )
+            payload_dict = payload or {}
+            owner_value = (
+                payload_dict["owner"]
+                if isinstance(payload_dict.get("owner"), str)
+                else "~unclassified"
+            )
             data = pa.table({
                 "id": pa.array([pid], type=pa.utf8()),
                 "vector": pa.array([vector or []], type=pa.list_(pa.float32())),
                 "_metadata": pa.array(
-                    [json.dumps(payload or {})], type=pa.utf8()
+                    [json.dumps(payload_dict)], type=pa.utf8()
                 ),
+                "owner": pa.array([owner_value], type=pa.utf8()),
             })
             # True upsert by id: merge_insert replaces matching rows and
             # inserts new ones. Plain add(mode="append") would create
@@ -597,6 +628,12 @@ class LanceDBProvider:
             table = await self._get_table(collection)
             import pyarrow as pa
 
+            schema = await self._run(lambda: table.schema)
+            if "owner" not in schema.names:
+                raise ProviderWriteError(
+                    "E_PROJECTION_UNAVAILABLE: vector projection lacks owner schema"
+                )
+
             # Deduplicate by id within the batch: merge_insert does not
             # collapse duplicate keys inside a single payload, so two entries
             # for the same id in one batch would insert both rows. Last
@@ -609,11 +646,17 @@ class LanceDBProvider:
             ids = [str(p.get("id", str(uuid.uuid4()))) for p in points]
             vectors = [p.get("vector", []) for p in points]
             metadatas = [json.dumps(p.get("payload", {})) for p in points]
+            owners = []
+            for p in points:
+                raw_payload = p.get("payload")
+                value = raw_payload.get("owner") if isinstance(raw_payload, dict) else None
+                owners.append(value if isinstance(value, str) else "~unclassified")
 
             data = pa.table({
                 "id": pa.array(ids, type=pa.utf8()),
                 "vector": pa.array(vectors, type=pa.list_(pa.float32())),
                 "_metadata": pa.array(metadatas, type=pa.utf8()),
+                "owner": pa.array(owners, type=pa.utf8()),
             })
             # True upsert by id — same reasoning as upsert(): avoid
             # duplicate rows when an entry is reprocessed after a retry.
@@ -713,6 +756,8 @@ class LanceDBProvider:
                 else:
                     payload = {}
 
+                if isinstance(payload, dict):
+                    payload = {k: v for k, v in payload.items() if k != "owner"}
                 parsed.append({
                     "id": str(r.get("id", "")),
                     "score": similarity,
@@ -771,6 +816,8 @@ class LanceDBProvider:
                 else:
                     payload = {}
 
+                if isinstance(payload, dict):
+                    payload = {k: v for k, v in payload.items() if k != "owner"}
                 parsed.append({
                     "id": str(r.get("id", "")),
                     "payload": payload,
@@ -890,13 +937,18 @@ class LanceDBProvider:
             table = await self._run(db.open_table, table_name)
             schema = table.schema
             names = set(schema.names)
-            if not {"id", "vector", "_metadata"}.issubset(names):
+            if not {"id", "vector", "_metadata", "owner"}.issubset(names):
                 errors.append("schema is missing required fields")
             vector_field = schema.field("vector") if "vector" in names else None
             if vector_field is None or not pa.types.is_fixed_size_list(vector_field.type):
                 errors.append("vector field is not fixed-size")
             elif vector_field.type.list_size != expected_vector_size:
                 errors.append(f"vector dimension {vector_field.type.list_size} != {expected_vector_size}")
+            owner_field = schema.field("owner") if "owner" in names else None
+            if owner_field is not None and not (
+                pa.types.is_string(owner_field.type) or pa.types.is_large_string(owner_field.type)
+            ):
+                errors.append("owner field is not a string column")
             arrow = await self._run(table.to_arrow)
             ids = [str(value) for value in arrow.column("id").to_pylist()] if "id" in names else []
             ids_digest = self._ids_digest(ids)

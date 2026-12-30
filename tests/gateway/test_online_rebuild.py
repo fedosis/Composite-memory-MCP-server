@@ -1058,7 +1058,7 @@ async def test_s20a_selected_verification_real_artifacts(tmp_path, monkeypatch, 
                 rows, schema = table.to_arrow().to_pylist(), table.schema
                 if case == "vector-shape":
                     schema = pa.schema([("id", pa.string()), ("vector", pa.list_(pa.float32(), dimension - 1)),
-                                        ("_metadata", pa.string())])
+                                        ("_metadata", pa.string()), ("owner", pa.string())])
                     rows[0]["vector"] = rows[0]["vector"][:-1]
                 elif case == "vector-id":
                     rows[0]["id"] = "unexpected-vector-id"

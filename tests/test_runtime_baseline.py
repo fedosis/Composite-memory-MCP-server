@@ -215,7 +215,6 @@ def expected_current_mcp_tools(historical_tools):
 
 PROJECTION_MIGRATION_HINT = "Run `memory-server migrate-profile-storage` to rebuild unavailable projections."
 OWNER_SCOPED_PROJECTION_MESSAGES = {
-    "happy.3.semantic_search": "E_PROJECTION_UNAVAILABLE: owner-scoped semantic projection unavailable",
     "happy.4.graph_search": "E_PROJECTION_UNAVAILABLE: owner-scoped graph projection unavailable",
     "happy.5.route": "E_PROJECTION_UNAVAILABLE: owner-scoped hybrid projection unavailable",
     "happy.11.graph_search": "E_PROJECTION_UNAVAILABLE: owner-scoped graph projection unavailable",

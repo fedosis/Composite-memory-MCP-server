@@ -31,6 +31,25 @@ OWNER_SCOPED_PROJECTION_ERROR = (
     "E_PROJECTION_UNAVAILABLE: owner-scoped semantic projection unavailable"
 )
 
+
+def _owner_scope_filter(owner_scope: str) -> dict[str, Any]:
+    return {
+        "should": [
+            {"key": "owner", "match": {"value": "all"}},
+            {"key": "owner", "match": {"value": owner_scope}},
+        ]
+    }
+
+
+async def _owner_capable(provider: Any, collection: str) -> bool:
+    probe = getattr(provider, "supports_owner_filter", None)
+    if not callable(probe):
+        return False
+    try:
+        return bool(await probe(collection))
+    except Exception:
+        return False
+
 # Union type for vector providers. Keep runtime as Any so importing the router
 # does not import optional vector backend packages in clean base installs.
 if TYPE_CHECKING:
@@ -107,7 +126,7 @@ class EmbeddingRouter:
             - {"semantic_results": list[dict], "total": int}
             - {"error": str}
         """
-        if owner_scope is not None:
+        if owner_scope is not None and not await _owner_capable(self._vector_provider, self._collection):
             raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
         if not query or not query.strip():
             return {"error": "Empty query"}
@@ -128,7 +147,7 @@ class EmbeddingRouter:
 
         # Step 2: Semantic search
         logger.info("routing semantic search")
-        results = await self.search(query, top_k=top_k, score_threshold=score_threshold)
+        results = await self.search(query, top_k=top_k, score_threshold=score_threshold, owner_scope=owner_scope)
         return {
             "semantic_results": results,
             "total": len(results),
@@ -152,7 +171,7 @@ class EmbeddingRouter:
         Returns:
             List of result dicts with keys: id, score, payload.
         """
-        if owner_scope is not None:
+        if owner_scope is not None and not await _owner_capable(self._vector_provider, self._collection):
             raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
         if not query or not query.strip():
             return []
@@ -164,19 +183,26 @@ class EmbeddingRouter:
         # Search vector store — a search failure degrades to a logged []
         # instead of escaping to server/hermes. Embed failures above stay
         # outside the try and keep propagating.
+        search_kwargs: dict[str, Any] = {
+            "collection": self._collection,
+            "vector": vector,
+            "limit": top_k,
+            "score_threshold": score_threshold,
+        }
+        if owner_scope is not None:
+            search_kwargs["filter_"] = _owner_scope_filter(owner_scope)
         try:
-            results = await self._vector_provider.search(
-                collection=self._collection,
-                vector=vector,
-                limit=top_k,
-                score_threshold=score_threshold,
-            )
+            results = await self._vector_provider.search(**search_kwargs)
         except ProviderSearchError as exc:
+            if owner_scope is not None:
+                raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
             logger.warning(
                 "embedding search failed (%s)", type(exc).__name__
             )
             return []
         except Exception as exc:
+            if owner_scope is not None:
+                raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
             logger.warning(
                 "embedding search failed (unexpected %s)",
                 type(exc).__name__,
@@ -193,16 +219,19 @@ class EmbeddingRouter:
         self, query: str, *, top_k: int, score_threshold: float | None,
         native: NativeSubmitter, owner_scope: str | None = None,
     ) -> SourceOutcome:
-        if owner_scope is not None:
+        if owner_scope is not None and not await _owner_capable(self._vector_provider, self._collection):
             raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
         # Submission is an authority boundary, not a backend failure.
         handle = await native(self._embedder.embed, query, kind="retrieval-embed")
         try:
             vector = await handle.result()
-            results = await self._vector_provider.search(
-                collection=self._collection, vector=vector, limit=top_k,
-                score_threshold=score_threshold,
-            )
+            search_kwargs: dict[str, Any] = {
+                "collection": self._collection, "vector": vector, "limit": top_k,
+                "score_threshold": score_threshold,
+            }
+            if owner_scope is not None:
+                search_kwargs["filter_"] = _owner_scope_filter(owner_scope)
+            results = await self._vector_provider.search(**search_kwargs)
         except Exception as exc:
             # LanceDB may wrap a submission failure. Authority stays authoritative
             # even across that public exception chain; never classify it as data.
@@ -215,6 +244,8 @@ class EmbeddingRouter:
                                               or code in {"E_PROFILE_BUSY", "E_RATE_LIMIT"}):
                     raise cause
                 cause = cause.__cause__
+            if owner_scope is not None:
+                raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
             return SourceOutcome("failed", (), "E_VECTOR_BACKEND")
         if type(results) not in (list, tuple) or len(results) > top_k:
             return SourceOutcome("failed", (), "E_VECTOR_BACKEND")
