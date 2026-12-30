@@ -212,6 +212,8 @@ def _clone(seed, root):
 
 
 def _observe_cli():
+    from contextlib import contextmanager
+
     from storage.outbox import OutboxRepository
     from storage.repositories import FactRepository, ReceiptRepository
 
@@ -310,32 +312,57 @@ def _observe_cli():
                 emit("sql", database=conn.engine.url.database, statement=statement,
                      parameters=repr(params), executemany=executemany)
 
-        handlers = product.mcp._mcp_server.request_handlers
-        original = handlers[types.CallToolRequest]
+        @contextmanager
+        def observe_calls(server):
+            handlers = server._mcp_server.request_handlers
+            original = handlers[types.CallToolRequest]
 
-        async def delegate(request):
-            nonlocal serial
-            serial += 1
-            token = scope.set(serial)
-            try:
-                emit("begin", name=request.params.name, params=_dump(request.params))
-                return await original(request)
-            except BaseException as exc:
-                emit("exception", type=type(exc).__name__)
-                raise
-            finally:
+            async def delegate(request):
+                nonlocal serial
+                serial += 1
+                token = scope.set(serial)
                 try:
-                    emit("end", name=request.params.name)
+                    emit("begin", name=request.params.name, params=_dump(request.params))
+                    return await original(request)
+                except BaseException as exc:
+                    emit("exception", type=type(exc).__name__)
+                    raise
                 finally:
-                    scope.reset(token)
+                    try:
+                        emit("end", name=request.params.name)
+                    finally:
+                        scope.reset(token)
 
-        handlers[types.CallToolRequest] = delegate
+            handlers[types.CallToolRequest] = delegate
+            try:
+                yield
+            finally:
+                handlers[types.CallToolRequest] = original
+
+        direct_mcp = getattr(product, "_DirectMCP", None)
+        registered = product.mcp._mcp_server.request_handlers[types.CallToolRequest]
         event.listen(Engine, "before_cursor_execute", observe_sql)
         emit("observer_ready", executable=sys.executable, proc_exe=os.readlink("/proc/self/exe"),
-             transport=product.__file__, argv=sys.argv, registered=original.__qualname__)
+             transport=product.__file__, argv=sys.argv, registered=registered.__qualname__)
         sys.setprofile(profile)
         try:
-            app()
+            if direct_mcp is None:
+                # BASE serves the already registered global FastMCP instance.
+                with observe_calls(product.mcp):
+                    app()
+            else:
+                original_run = direct_mcp.run
+
+                def observe_run(server, *args, **kwargs):
+                    # Observe the instance selected by the CLI after tool registration.
+                    with observe_calls(server):
+                        return original_run(server, *args, **kwargs)
+
+                direct_mcp.run = observe_run
+                try:
+                    app()
+                finally:
+                    del direct_mcp.run  # Restore the inherited FastMCP.run.
         except SystemExit as exc:
             emit("cli_exit", code=exc.code)
             raise
@@ -347,7 +374,6 @@ def _observe_cli():
         finally:
             sys.setprofile(None)
             event.remove(Engine, "before_cursor_execute", observe_sql)
-            handlers[types.CallToolRequest] = original
 
 
 def _events(root):
@@ -681,14 +707,93 @@ async def _matrix(work, report):
         else:
             raise RuntimeError("BASE unstarted admission control did not refuse")
 
+    candidate_rows = {}
+    grammar = []
+    failures = {}
+    if not base:
+        async def cell(label, name, args, argv, *, accepted=False):
+            root = report / label
+            _clone(seed, root)
+            row = await _wire(root, name, args, argv=argv, contract=oracle)
+            if not accepted:
+                violations = _violations(row)
+            else:
+                violations = []
+                reply = row["response"]
+                if (reply.get("isError", False) is not False
+                    or reply["content"] != [{"type": "text", "text": '{"status": "ok"}'}]
+                    or not {"admit", "release_admitted", "tool_body:ping"} <= _tags(row)):
+                    violations.append("positive ping result and admission/body")
+                if _sql(row) or row["unscoped_sql"] or row["at_call"] != row["after"]:
+                    violations.append("positive ping SQL or committed change")
+            if violations:
+                failures[label] = violations
+
+        for label, argv in (
+            ("invalid-id", [*serve, "--client-id", "desk/a"]),
+            ("reserved-id", [*serve, "--client-id", "all"]),
+            ("bare", driver),
+        ):
+            candidate_rows[label] = {}
+            for name, args in matrix.items():
+                if label == "bare" and name == "ping":
+                    evidence = "control-bare"
+                else:
+                    evidence = f"matrix-{label}-{name}"
+                    await cell(evidence, name, args, argv)
+                candidate_rows[label][name] = f"{evidence}/wire.json"
+
+        for i, (value, accepted) in enumerate((
+            ("desk-a", True), ("a", True), ("a" + "b" * 63, True), ("a.b_c-d", True),
+            ("a" + "b" * 64, False), ("", False), ("Desk", False), ("-desk", False),
+            (" desk", False), ("desk ", False), ("desk\n", False), ("dé", False),
+            ("direct:desk-a", False), ("profile:desk-a", False), ("system:desk-a", False),
+        )):
+            label = f"grammar-{i:02}"
+            # Unambiguous literal value even for a leading dash or empty string.
+            await cell(label, "ping", {}, [*serve, f"--client-id={value}"], accepted=accepted)
+            grammar.append({"value": value, "accepted": accepted, "wire": f"{label}/wire.json"})
+
+        root = report / "grammar-missing-value"
+        _clone(seed, root)
+
+        def data_snapshot():
+            return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in (root / "data").iterdir()}
+
+        before = _readback(root)
+        # The readback itself can create SQLite WAL/SHM sidecars.
+        before_files = data_snapshot()
+        argv = [*serve, "--client-id"]
+        result = subprocess.run(
+            argv, cwd=root / "stdio", env=_env(root), input=b"", capture_output=True, timeout=35,
+        )
+        (root / "stdout.log").write_bytes(result.stdout)
+        (root / "stderr.log").write_bytes(result.stderr)
+        after = _readback(root)
+        after_files = data_snapshot()
+        trace = _events(root)
+        _write(root / "parse.json", {"argv": argv, "exit": result.returncode, "before": before,
+                                      "after": after, "trace": trace})
+        if not (
+            result.returncode == 2 and not result.stdout
+            and b"--client-id" in result.stderr and b"requires an argument" in result.stderr
+            and [e["kind"] for e in trace] == ["observer_ready", "cli_exit"]
+            and trace[-1]["code"] == 2 and before == after and before_files == after_files
+            and (root / "data/graph.json").read_bytes() == (seed / "data/graph.json").read_bytes()
+        ):
+            failures[root.name] = ["missing-value CLI usage exit and no runtime side effects"]
+
     _held_store(seed, report / "control-held", serve, report)
-    failures = {
+    failures.update({
         label: violations
         for label, row in {**rows, "bare": controls["bare"], "spoof": controls["spoof"]}.items()
         if (violations := _violations(row))
-    }
+    })
     _write(report / "matrix-ledger.json", {
         "ordered_tools": list(rows), "matrix_rows": len(rows),
+        "candidate_matrix": candidate_rows, "grammar": grammar,
+        "missing_value": None if base else "grammar-missing-value/parse.json",
         "base_positive": base_positive, "violations": failures,
         "mandatory_diagnostics": {
             "seed": "seed.json", "held_store": "held-store.json",
@@ -827,6 +932,111 @@ def test_migration_round_trip_pre_new_write(tmp_path):
     finally:
         event.remove(Engine, "before_cursor_execute", record)
     assert not attempted and snapshot() == occupied
+    asyncio.run(_check_sqlite_omission_matrix(tmp_path))
+
+
+def _insert_named(conn, table, values):
+    columns = ",".join(values)
+    binds = ",".join("?" for _ in values)
+    conn.execute(f"INSERT INTO {table} ({columns}) VALUES ({binds})", tuple(values.values()))
+
+
+async def _check_sqlite_omission_matrix(root):
+    from storage.models.belief import BeliefORM
+    from storage.models.decision import DecisionORM
+    from storage.models.fact import FactORM
+    from storage.repositories import BeliefRepository, DecisionRepository, FactRepository
+
+    from memory_server.models import Belief, Decision, Fact
+    from memory_server.providers.sqlite_provider import SQLiteProvider
+
+    table_models = {
+        "facts": (FactORM, Fact, FactRepository, "get"),
+        "decisions": (DecisionORM, Decision, DecisionRepository, "get"),
+        "beliefs": (BeliefORM, Belief, BeliefRepository, "get_by_id"),
+    }
+    label = "direct:desk-a"
+    stamp = "2026-01-01 00:00:00"
+
+    def fields(table, key):
+        data = dict(id=key, creator=label, source=label)
+        if table == "facts":
+            return dict(data, subject=key, predicate="uses", object="sqlite")
+        if table == "decisions":
+            return dict(data, context="v1 omission", choice=key, reason="sqlite")
+        return dict(data, proposition=f"v1 omission {key}")
+
+    def insert(conn, table, key):
+        data = dict(fields(table, key), created_at=stamp, updated_at=stamp, confidence=1.0,
+                    verification_status="candidate", lifecycle_state="active")
+        if table == "beliefs":
+            data.update(version=1, source_ids="[]", tags="[]", last_reinforced_at=stamp)
+        else:
+            data.update(version="1", dedup_key=key)
+            if table == "decisions":
+                data["rejected_alternatives"] = "[]"
+        _insert_named(conn, table, data)
+
+    ledger = {}
+    for schema in ("migrated", "fresh"):
+        folder = root / f"omission-{schema}"
+        folder.mkdir()
+        db = folder / "memory.db"
+        if schema == "migrated":
+            ini = _v1_ini(db)
+            _v1_run(ini, "upgrade", "0007")
+            with closing(sqlite3.connect(db)) as conn, conn:
+                for table in table_models:
+                    insert(conn, table, f"historical-{table}")
+            _v1_run(ini, "upgrade", "0008")
+
+        provider = SQLiteProvider(f"sqlite+aiosqlite:///{db}")
+        try:
+            await provider.initialize()
+            with closing(sqlite3.connect(db)) as conn, conn:
+                for table in table_models:
+                    insert(conn, table, f"{schema}-{table}-raw")
+            async with provider._session_factory() as session, session.begin():
+                for table, (orm, domain, repo, _) in table_models.items():
+                    key = f"{schema}-{table}-orm"
+                    data = fields(table, key)
+                    if table != "beliefs":
+                        data["dedup_key"] = key
+                    session.add(orm(**data))
+                    await session.flush()
+                    await repo(session).create(domain(**fields(table, f"{schema}-{table}-repo")))
+
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+                stamped = conn.execute("SELECT 1 FROM sqlite_schema WHERE name='alembic_version'").fetchone()
+                if schema == "migrated":
+                    assert stamped and conn.execute("SELECT version_num FROM alembic_version").fetchall() == [("0008",)]
+                else:
+                    assert stamped is None
+                for table, (orm, _, repo, getter) in table_models.items():
+                    expected = {
+                        f"{schema}-{table}-{writer}": "unclassified" for writer in ("raw", "orm", "repo")
+                    }
+                    if schema == "migrated":
+                        expected[f"historical-{table}"] = "legacy_label"
+                    rows = conn.execute(f"SELECT id,creator,source,creator_kind,owner FROM {table}").fetchall()
+                    assert sorted(rows) == sorted((key, label, label, kind, None) for key, kind in expected.items())
+                    async with provider._session_factory() as reader:
+                        for key, creator, source, kind, owner in rows:
+                            model = await reader.get(orm, key)
+                            public = await getattr(repo(reader), getter)(key)
+                            assert (model.id, model.creator, model.source, model.creator_kind, model.owner) == (
+                                key, creator, source, kind, owner,
+                            )
+                            assert (public.id, public.creator, public.source, public._creator_kind, public._owner) == (
+                                key, creator, source, kind, owner,
+                            )
+                            writer = "historical" if kind == "legacy_label" else key.rsplit("-", 1)[1]
+                            ledger[f"{schema}/{table}/{writer}"] = [key, creator, source, kind, owner]
+        finally:
+            await provider.close()
+            _write(root / "omission-matrix.json", ledger)
+    omitted = [row[0] for row in ledger.values() if row[3] == "unclassified"]
+    assert len(omitted) == len(set(omitted)) == 18
 
 
 def _remember_rows(db, record_id):
@@ -1241,3 +1451,245 @@ def test_identified_remember_sqlite_search(tmp_path):
             await provider.close()
 
     asyncio.run(scenario())
+    asyncio.run(_check_search_before_cutoff(tmp_path))
+
+
+def _fact_read_kind(statement):
+    if re.search(r"\bfacts_fts\s+MATCH\b", statement):
+        return "MATCH"
+    if re.search(r"\bFROM facts\s+WHERE\b", statement):
+        return "LIKE" if " LIKE " in statement else "no-text"
+    return None
+
+
+async def _check_search_before_cutoff(root):
+    import pytest
+    from sqlalchemy.exc import OperationalError
+
+    from memory_server.providers.sqlite_provider import SQLiteProvider
+
+    ledger = {}
+    try:
+        for caller, peer in (("desk-a", "desk-b"), ("desk-b", "desk-a")):
+            folder = root / f"cutoff-{caller}"
+            folder.mkdir()
+            db = folder / "seed.db"
+            ini = _v1_ini(db)
+            _v1_run(ini, "upgrade", "0007")
+            with closing(sqlite3.connect(db)) as conn, conn:
+                _historical_v1_fact(conn)
+            _v1_run(ini, "upgrade", "0008")
+            scope = f"direct:{caller}"
+            source = "cutoff-selected"
+            with closing(sqlite3.connect(db)) as conn, conn:
+                for key, owner, repetitions, padding, day, state, origin in (
+                    (caller, scope, 3, 0, 3, "active", source),
+                    (peer, f"direct:{peer}", 9, 0, 5, "active", source),
+                    ("inactive", scope, 16, 0, 6, "archived", source),
+                    ("unclassified", None, 6, 1, 4, "active", "cutoff-other"),
+                ):
+                    stamp = f"2026-01-0{day}"
+                    _insert_named(conn, "facts", dict(
+                        id=key, subject=("v1orchid " * repetitions + "padding " * padding).strip(),
+                        predicate="uses", object=key, dedup_key=key, confidence=1,
+                        creator=owner or scope, source=origin, created_at=stamp, updated_at=stamp,
+                        verification_status="candidate", lifecycle_state=state, version="1",
+                        owner=owner, creator_kind="known_identity" if owner else "unclassified",
+                    ))
+            with closing(sqlite3.connect(db)) as conn:
+                assert conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+
+            for branch in ("MATCH", "LIKE", "interrupt") if caller == "desk-a" else ("MATCH", "LIKE"):
+                copy = folder / f"{branch}.db"
+                shutil.copyfile(db, copy)
+                provider = SQLiteProvider(f"sqlite+aiosqlite:///{copy}")
+                engine = None
+                calls = ledger[f"{caller}/{branch}"] = {}
+                seen = []
+                armed = False
+
+                def observe(conn, cursor, statement, params, context, many):
+                    if (kind := _fact_read_kind(statement)) is not None:
+                        seen.append((kind, statement, params))
+                        if armed and kind == "MATCH" and "facts.owner = ?" in statement:
+                            conn.connection.dbapi_connection.run_async(
+                                lambda connection: connection.set_progress_handler(lambda: 1, 1),
+                            )
+
+                async def check(name, ids, branches, *, scoped=True, query="v1orchid", **filters):
+                    seen.clear()
+                    rows = await provider.search_facts(
+                        text=query, limit=2, owner_scope=scope if scoped else None, **filters,
+                    )
+                    actual = [row.id for row in rows]
+                    calls[name] = {"ids": actual, "sql": list(seen), "filters": filters}
+                    assert actual == ids and [item[0] for item in seen] == branches, calls[name]
+                    for kind, statement, params in seen:
+                        assert re.search(r"ORDER BY\s+.+\s+LIMIT\s+\?", statement, re.S), statement
+                        assert (params[-1] if kind == "MATCH" else params[-2]) == 2, params
+                        if query:
+                            assert (f'"{query}"*' if kind == "MATCH" else f"%{query}%") in params
+                        where = statement.split("WHERE", 1)[1].split("ORDER BY", 1)[0]
+                        assert ("facts.owner = ?" in where) == scoped, where
+                        if scoped:
+                            assert "facts.owner IS NULL" in where and "facts.creator_kind" in where
+                            assert scope in params
+                        else:
+                            assert scope not in params
+                        if kind == "MATCH":
+                            assert params[7:9] == (filters.get("source"),) * 2
+                            state = None if filters.get("include_inactive") else "active"
+                            assert params[13:17] == (state,) * 4
+                        else:
+                            assert ("facts.lifecycle_state IN" in where) == (not filters.get("include_inactive"))
+                            if not filters.get("include_inactive"):
+                                assert {"active", "candidate", "validated"} <= set(params)
+                            assert ("facts.source = ?" in where) == ("source" in filters)
+                            if "source" in filters:
+                                assert filters["source"] in params
+
+                try:
+                    await provider.initialize()
+                    if branch == "LIKE":
+                        with closing(sqlite3.connect(copy)) as conn, conn:
+                            conn.execute("DROP TABLE facts_fts")
+                    engine = provider.engine.sync_engine
+                    event.listen(engine, "before_cursor_execute", observe)
+                    if branch == "interrupt":
+                        await check("healthy", [caller, "common"], ["MATCH"])
+                        seen.clear()
+                        armed = True
+                        with pytest.raises(OperationalError) as error:
+                            await provider.search_facts(text="v1orchid", limit=2, owner_scope=scope)
+                        orig = error.value.orig
+                        calls["interrupted"] = {"sql": list(seen), "code": getattr(orig, "sqlite_errorcode", None),
+                                                "name": getattr(orig, "sqlite_errorname", None)}
+                        assert isinstance(orig, sqlite3.OperationalError)
+                        assert (orig.sqlite_errorcode, orig.sqlite_errorname) == (
+                            sqlite3.SQLITE_INTERRUPT,
+                            "SQLITE_INTERRUPT",
+                        )
+                        [(kind, statement, params)] = seen
+                        assert kind == "MATCH" and (statement, params) == (error.value.statement, error.value.params)
+                        assert (kind, statement, params) == calls["healthy"]["sql"][0]
+                    else:
+                        await check("unscoped", [peer, "unclassified"], [branch], scoped=False)
+                        await check("scoped", [caller, "common"], [branch], include_inactive=False)
+                        await check("inactive", ["inactive", caller], [branch], include_inactive=True)
+                        await check("source", [caller], [branch], source=source, include_inactive=False)
+                        await check(
+                            "source-inactive", ["inactive", caller], [branch], source=source, include_inactive=True
+                        )
+                        if branch == "MATCH":
+                            await check("zero-fts", [caller, "common"], ["MATCH", "LIKE"], query="orchid")
+                        await check("no-text", [caller, "common"], ["no-text"], query=None)
+                finally:
+                    if engine is not None:
+                        event.remove(engine, "before_cursor_execute", observe)
+                    # No operation reuses the armed DBAPI connection; dispose it.
+                    await provider.close()
+    finally:
+        _write(root / "pre-cutoff-search.json", ledger)
+
+
+def test_facts_fts_rebuild_preserves_historical_match(tmp_path):
+    from memory_server.models import Fact
+    from memory_server.providers.sqlite_provider import SQLiteProvider
+
+    db = tmp_path / "facts.db"
+    historical = "synthetic-historical"
+    new = "synthetic-new"
+    match_sql = "SELECT facts.id FROM facts_fts JOIN facts ON facts.rowid=facts_fts.rowid WHERE facts_fts MATCH ?"
+    source_probe = "SELECT 1 FROM facts LIMIT 1"
+    docsize_probe = "SELECT 1 FROM facts_fts_docsize LIMIT 1"
+    rebuild = "INSERT INTO facts_fts(facts_fts) VALUES ('rebuild')"
+    ledger = {}
+
+    def ids(conn):
+        return sorted(row[0] for row in conn.execute(match_sql, ("v1orchid",)))
+
+    async def open_and_check(path, label, check):
+        provider = SQLiteProvider(f"sqlite+aiosqlite:///{path}")
+        trace = []
+        ledger[label] = trace
+
+        def observe(conn, cursor, statement, params, context, many):
+            if conn.engine.url.database == str(path):
+                trace.append((statement, params))
+
+        event.listen(Engine, "before_cursor_execute", observe)
+        try:
+            await provider.initialize()
+            await check(provider, [statement for statement, _ in trace])
+        finally:
+            event.remove(Engine, "before_cursor_execute", observe)
+            await provider.close()
+
+    def fact(key, obj):
+        return Fact(id=key, subject="v1orchid", predicate="uses", object=obj, confidence=1.0, source="manual")
+
+    async def empty(provider, statements):
+        assert source_probe in statements and docsize_probe not in statements and rebuild not in statements
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute("SELECT 1 FROM facts LIMIT 1").fetchall() == []
+            assert conn.execute(docsize_probe).fetchall() == []
+        await provider.create_fact(fact(historical, "historical"))
+
+    async def rebuilt(provider, statements):
+        await provider.create_fact(fact(new, "new"))
+        with closing(sqlite3.connect(db)) as conn:
+            raw = ids(conn)
+            indexed = sorted(row[0] for row in conn.execute(
+                "SELECT facts.id FROM facts_fts_docsize JOIN facts ON facts_fts_docsize.id=facts.rowid",
+            ))
+        trace = ledger["rebuild"]
+        start = len(trace)
+        found = sorted(row.id for row in await provider.search_facts(text="v1orchid"))
+        reads = [kind for statement, _ in trace[start:] if (kind := _fact_read_kind(statement))]
+        ledger["rebuilt-ids"] = {"raw": raw, "indexed": indexed, "found": found, "reads": reads}
+        assert raw == found == [historical, new], "CMMS_FTS_REBUILD_HISTORICAL_FACT_LOST"
+        assert indexed == [historical, new] and reads == ["MATCH"]
+        assert statements.index(source_probe) < statements.index(docsize_probe) < statements.index(rebuild)
+        assert statements.count(rebuild) == 1
+
+    async def scenario():
+        await open_and_check(db, "fresh-empty", empty)
+        with closing(sqlite3.connect(db)) as conn, conn:
+            assert ids(conn) == [historical]
+            for name in ("facts_ai", "facts_ad", "facts_au"):
+                conn.execute(f"DROP TRIGGER {name}")
+            conn.execute("DROP TABLE facts_fts")
+            assert conn.execute("SELECT id FROM facts").fetchall() == [(historical,)]
+            assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='facts_fts'").fetchall()
+        await open_and_check(db, "rebuild", rebuilt)
+
+        async def warm(provider, statements):
+            assert statements.index(source_probe) < statements.index(docsize_probe) and rebuild not in statements
+            with closing(sqlite3.connect(db)) as conn:
+                assert ids(conn) == [historical, new]
+
+        await open_and_check(db, "warm", warm)
+        folder = tmp_path / "migrated"
+        folder.mkdir()
+        migrated = folder / "memory.db"
+        ini = _v1_ini(migrated)
+        _v1_run(ini, "upgrade", "0007")  # Includes the actual 0002 FTS schema and triggers.
+        with closing(sqlite3.connect(migrated)) as conn, conn:
+            _historical_v1_fact(conn)
+        _v1_run(ini, "upgrade", "0008")
+        with closing(sqlite3.connect(migrated)) as conn:
+            assert conn.execute(docsize_probe).fetchall() == [(1,)]
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [("0008",)]
+            assert ids(conn) == ["common"]
+
+        async def migrated_control(provider, statements):
+            assert statements.index(source_probe) < statements.index(docsize_probe) and rebuild not in statements
+            with closing(sqlite3.connect(migrated)) as conn:
+                assert ids(conn) == ["common"]
+
+        await open_and_check(migrated, "migrated", migrated_control)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        _write(tmp_path / "facts-fts-rebuild.json", ledger)

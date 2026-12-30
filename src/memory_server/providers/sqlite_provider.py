@@ -262,11 +262,9 @@ class SQLiteProvider:
                 "INSERT INTO facts_fts(rowid, subject, predicate, object) "
                 "VALUES (new.rowid, new.subject, new.predicate, new.object); END"
             )
-            if await self._fts_rebuild_required(
-                conn,
-                source_table="facts",
-                fts_table="facts_fts",
-            ):
+            if (await conn.exec_driver_sql("SELECT 1 FROM facts LIMIT 1")).first() and not (
+                await conn.exec_driver_sql("SELECT 1 FROM facts_fts_docsize LIMIT 1")
+            ).first():
                 await conn.exec_driver_sql("INSERT INTO facts_fts(facts_fts) VALUES ('rebuild')")
             # Create beliefs FTS5 virtual table
             await conn.exec_driver_sql(
