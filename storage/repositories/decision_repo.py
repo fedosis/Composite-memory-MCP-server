@@ -109,6 +109,9 @@ class DecisionRepository:
         creator: Optional[str] = None,
         text: Optional[str] = None,
         limit: int = 50,
+        *,
+        owner_scope: str | None = None,
+        active_only: bool = False,
     ) -> list[Decision]:
         stmt = select(DecisionORM)
         if context is not None:
@@ -130,6 +133,13 @@ class DecisionRepository:
                 | DecisionORM.choice.like(pattern)
                 | DecisionORM.reason.like(pattern)
             )
+        if owner_scope is not None:
+            stmt = stmt.where(
+                ((DecisionORM.creator_kind == "legacy_label") & DecisionORM.owner.is_(None))
+                | ((DecisionORM.creator_kind == "known_identity") & (DecisionORM.owner == owner_scope))
+            )
+        if active_only:
+            stmt = stmt.where(DecisionORM.lifecycle_state.in_(ACTIVE_LIFECYCLE_STATES))
         # Deterministic ordering: newest first, id DESC as final tie-break so
         # rows sharing a created_at (same ingestion batch) have a stable order.
         stmt = stmt.order_by(

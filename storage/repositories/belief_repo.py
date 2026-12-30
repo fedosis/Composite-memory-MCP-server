@@ -20,16 +20,16 @@ unavailable, and must never silently fall back or permanently cache
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from datetime import datetime, timezone
 from typing import Optional
 
 from pydantic import ValidationError
-from sqlalchemy import cast, exists, select, text
+from sqlalchemy import exists, select, text
 from sqlalchemy.exc import OperationalError as SQLAlchemyOperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.types import String
 
 from memory_server.models.belief import Belief
 from storage.dedup import ACTIVE_LIFECYCLE_STATES
@@ -39,21 +39,59 @@ from storage.repositories.lifecycle_repo import _cas_transition
 logger = logging.getLogger(__name__)
 
 # FTS5 MATCH query wrapper
-FTS5_SEARCH_SQL = text("""
-    SELECT beliefs.id, beliefs.proposition, beliefs.confidence,
-           beliefs.source, beliefs.creator, beliefs.source_ids,
-           beliefs.tags, beliefs.created_at, beliefs.updated_at,
-           beliefs.last_reinforced_at, beliefs.version,
-           beliefs.verification_status, beliefs.lifecycle_state
+_FTS5_COLUMNS = (
+    "beliefs.id, beliefs.proposition, beliefs.confidence, beliefs.source, "
+    "beliefs.creator, beliefs.source_ids, beliefs.tags, beliefs.created_at, "
+    "beliefs.updated_at, beliefs.last_reinforced_at, beliefs.version, "
+    "beliefs.verification_status, beliefs.lifecycle_state, beliefs.owner, "
+    "beliefs.creator_kind"
+)
+
+FTS5_SEARCH_SQL = text(f"""
+    SELECT {_FTS5_COLUMNS}
     FROM beliefs_fts
     JOIN beliefs ON beliefs_fts.rowid = beliefs.rowid
     WHERE beliefs_fts MATCH :query
       AND (:source_id IS NULL OR EXISTS
            (SELECT 1 FROM evidence WHERE evidence.belief_id = beliefs.id
             AND evidence.source_id = :source_id))
+      AND (:owner_scope IS NULL OR ((beliefs.creator_kind = 'legacy_label' AND beliefs.owner IS NULL)
+           OR (beliefs.creator_kind = 'known_identity' AND beliefs.owner = :owner_scope)))
+      AND (:lifecycle_state IS NULL OR beliefs.lifecycle_state = :lifecycle_state)
+      AND (:min_confidence IS NULL OR beliefs.confidence >= :min_confidence)
+      AND (:source IS NULL OR beliefs.source = :source)
+      AND (:creator IS NULL OR beliefs.creator = :creator)
     ORDER BY rank
     LIMIT :limit
 """)
+
+
+def _fts5_search_statement(tags: Optional[list[str]]):
+    """Return the FTS statement with exact any-of JSON tag membership pushed into SQL."""
+    params: dict[str, str] = {}
+    statement = FTS5_SEARCH_SQL.text
+    if tags:
+        params = {f"tag{index}": tag for index, tag in enumerate(dict.fromkeys(tags))}
+        binds = ", ".join(f":{name}" for name in params)
+        statement = statement.replace(
+            "ORDER BY rank",
+            "AND EXISTS (SELECT 1 FROM json_each(beliefs.tags) AS belief_tag "
+            f"WHERE belief_tag.value IN ({binds}))\n    ORDER BY rank",
+        )
+    return text(statement), params
+
+
+def _fts_belief(row) -> Belief:
+    values = dict(row)
+    for key in ("source_ids", "tags"):
+        if isinstance(values.get(key), str):
+            values[key] = json.loads(values[key])
+    owner = values.pop("owner")
+    creator_kind = values.pop("creator_kind")
+    belief = Belief(**values)
+    belief._owner = owner
+    belief._creator_kind = creator_kind
+    return belief
 
 # Narrow catch tuple for the FTS fallback (see module docstring).
 _FTS_FALLBACK_ERRORS = (SQLAlchemyOperationalError, sqlite3.OperationalError)
@@ -162,6 +200,8 @@ class BeliefRepository:
         creator: Optional[str] = None,
         source_id: Optional[str] = None,
         limit: int = 10,
+        *,
+        owner_scope: str | None = None,
     ) -> list[Belief]:
         """Search beliefs with FTS5 full-text search or LIKE/WHERE fallback."""
         # Try FTS5 first if proposition text search is requested
@@ -169,16 +209,24 @@ class BeliefRepository:
             fts5_q = self._fts5_query(proposition)
             if fts5_q:
                 try:
+                    sql, tag_params = _fts5_search_statement(tags)
                     result = await self._session.execute(
-                        FTS5_SEARCH_SQL,
-                        {"query": fts5_q, "limit": limit, "source_id": source_id},
+                        sql,
+                        {
+                            "query": fts5_q,
+                            "limit": limit,
+                            "source_id": source_id,
+                            "owner_scope": owner_scope,
+                            "lifecycle_state": lifecycle_state,
+                            "min_confidence": min_confidence,
+                            "source": source,
+                            "creator": creator,
+                            **tag_params,
+                        },
                     )
                     rows = result.mappings().all()
                     if rows:
-                        beliefs = [Belief(**row) for row in rows]
-                        # Apply in-memory filters
-                        return self._apply_filters(beliefs, tags, lifecycle_state,
-                                                     min_confidence, source, creator, limit)
+                        return [_fts_belief(row) for row in rows]
                 except _FTS_FALLBACK_ERRORS as exc:
                     if _is_expected_fts_failure(exc):
                         logger.debug(
@@ -202,32 +250,40 @@ class BeliefRepository:
 
         # Fallback: standard query
         stmt = select(BeliefORM)
-        conditions = []
+        params: dict[str, str] = {}
         if proposition is not None:
             pattern = f"%{proposition}%"
-            conditions.append(BeliefORM.proposition.like(pattern))
-        if tags is not None:
-            # SQLite JSON — cast to text for LIKE fallback
-            for tag in tags:
-                conditions.append(cast(BeliefORM.tags, String).like(f"%{tag}%"))
+            stmt = stmt.where(BeliefORM.proposition.like(pattern))
+        if tags:
+            tag_params = {f"tag{index}": tag for index, tag in enumerate(dict.fromkeys(tags))}
+            binds = ", ".join(f":{name}" for name in tag_params)
+            stmt = stmt.where(
+                text("EXISTS (SELECT 1 FROM json_each(beliefs.tags) AS belief_tag "
+                     f"WHERE belief_tag.value IN ({binds}))")
+            )
+            params.update(tag_params)
         if lifecycle_state is not None:
-            conditions.append(BeliefORM.lifecycle_state == lifecycle_state)
+            stmt = stmt.where(BeliefORM.lifecycle_state == lifecycle_state)
         if min_confidence is not None:
-            conditions.append(BeliefORM.confidence >= min_confidence)
+            stmt = stmt.where(BeliefORM.confidence >= min_confidence)
         if source is not None:
-            conditions.append(BeliefORM.source == source)
+            stmt = stmt.where(BeliefORM.source == source)
         if creator is not None:
-            conditions.append(BeliefORM.creator == creator)
+            stmt = stmt.where(BeliefORM.creator == creator)
         if source_id is not None:
-            conditions.append(exists().where(EvidenceORM.belief_id == BeliefORM.id,
-                                             EvidenceORM.source_id == source_id))
-
-        for cond in conditions:
-            stmt = stmt.where(cond)
+            stmt = stmt.where(
+                exists().where(EvidenceORM.belief_id == BeliefORM.id,
+                               EvidenceORM.source_id == source_id)
+            )
+        if owner_scope is not None:
+            stmt = stmt.where(
+                ((BeliefORM.creator_kind == "legacy_label") & BeliefORM.owner.is_(None))
+                | ((BeliefORM.creator_kind == "known_identity") & (BeliefORM.owner == owner_scope))
+            )
+        stmt = stmt.order_by(BeliefORM.created_at.desc())
         if limit > 0:
             stmt = stmt.limit(limit)
-        stmt = stmt.order_by(BeliefORM.created_at.desc())
-        result = await self._session.execute(stmt)
+        result = await self._session.execute(stmt, params)
         return [row.to_pydantic() for row in result.scalars().all()]
 
     async def find_active_exact(
@@ -255,33 +311,6 @@ class BeliefRepository:
             if row.proposition.strip().lower() == norm:
                 return row.to_pydantic()
         return None
-
-    def _apply_filters(
-        self,
-        beliefs: list[Belief],
-        tags: Optional[list[str]] = None,
-        lifecycle_state: Optional[str] = None,
-        min_confidence: Optional[float] = None,
-        source: Optional[str] = None,
-        creator: Optional[str] = None,
-        limit: int = 10,
-    ) -> list[Belief]:
-        """Apply in-memory filters to FTS5 results."""
-        filtered = beliefs
-        if tags:
-            tag_set = set(tags)
-            filtered = [b for b in filtered if tag_set.intersection(b.tags)]
-        if lifecycle_state is not None:
-            filtered = [b for b in filtered if b.lifecycle_state == lifecycle_state]
-        if min_confidence is not None:
-            filtered = [b for b in filtered if b.confidence >= min_confidence]
-        if source is not None:
-            filtered = [b for b in filtered if b.source == source]
-        if creator is not None:
-            filtered = [b for b in filtered if b.creator == creator]
-        if limit > 0:
-            filtered = filtered[:limit]
-        return filtered
 
     async def update_confidence(self, belief_id: str, new_confidence: float) -> Optional[Belief]:
         """Update the confidence of a belief."""

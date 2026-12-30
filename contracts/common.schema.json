@@ -75,7 +75,16 @@
         "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
         "source": { "type": "string" },
         "created_at": { "$ref": "#/definitions/rfc3339_timestamp" },
-        "updated_at": { "$ref": "#/definitions/rfc3339_timestamp" }
+        "updated_at": { "$ref": "#/definitions/rfc3339_timestamp" },
+        "owner": {
+          "type": ["string", "null"],
+          "description": "Raw owner partition when a read is identified or all_owners; null for legacy common rows"
+        },
+        "creator_kind": {
+          "type": "string",
+          "enum": ["unclassified", "legacy_label", "known_identity"],
+          "description": "Ownership classification of the row"
+        }
       },
       "required": ["id", "subject", "predicate", "object", "confidence", "source", "created_at"]
     },
@@ -102,7 +111,16 @@
         "last_reinforced_at": { "$ref": "#/definitions/rfc3339_timestamp" },
         "version": { "type": "integer", "minimum": 1 },
         "verification_status": { "type": "string" },
-        "lifecycle_state": { "type": "string" }
+        "lifecycle_state": { "type": "string" },
+        "owner": {
+          "type": ["string", "null"],
+          "description": "Raw owner partition when a read is identified or all_owners; null for legacy common rows"
+        },
+        "creator_kind": {
+          "type": "string",
+          "enum": ["unclassified", "legacy_label", "known_identity"],
+          "description": "Ownership classification of the row"
+        }
       },
       "required": ["id", "proposition", "confidence", "source", "creator", "created_at", "lifecycle_state"]
     },

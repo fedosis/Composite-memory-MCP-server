@@ -6,6 +6,7 @@ and returns matched facts with confidence scores.
 
 from typing import Optional
 
+from memory_server.api.retrieval_filter import response_row
 from memory_server.models import Fact
 from memory_server.providers.sqlite_provider import SQLiteProvider
 
@@ -19,6 +20,7 @@ async def search(
     include_inactive: bool = False,
     *,
     owner_scope: str | None = None,
+    all_owners: bool = False,
 ) -> dict:
     """Search facts by keyword text with optional filters.
 
@@ -33,6 +35,8 @@ async def search(
     Returns:
         Dict with 'results' (list of fact dicts) and 'total' (int).
     """
+    if all_owners and owner_scope is not None:
+        raise ValueError("E_VALIDATION")
     from memory_server.settings import get_settings
 
     if limit is None:
@@ -43,7 +47,7 @@ async def search(
         predicate=predicate,
         limit=limit,
         include_inactive=include_inactive,
-        owner_scope=owner_scope,
+        owner_scope=None if all_owners else owner_scope,
     )
 
     from storage.repositories.relation_repo import RelationRepository
@@ -51,8 +55,9 @@ async def search(
     async with await provider._get_session() as session:
         targets = await RelationRepository(session)._superseded_targets([f.id for f in facts])
     results = []
+    include_owner = all_owners or owner_scope is not None
     for fact in facts:
-        item = fact.model_dump(mode="json")
+        item = response_row(fact, include_owner=include_owner)
         if fact.id in targets:
             item["superseded_by"] = targets[fact.id]
         results.append(item)

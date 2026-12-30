@@ -34,6 +34,7 @@ from memory_server.api.retrieval_filter import (
     load_retired,
     rebuild_route_payload,
     rebuild_semantic_payload,
+    response_row,
 )
 from memory_server.api.search import search as search_fn
 from memory_server.application.application import MemoryApplication
@@ -612,6 +613,7 @@ async def search_tool(
     predicate: str = "",
     limit: int = get_settings().search_default_limit,
     include_inactive: bool = False,
+    all_owners: bool = False,
 ) -> str:
     """Search stored facts by keyword text with optional filters.
 
@@ -625,6 +627,7 @@ async def search_tool(
     with collector.tool_call("search") as _ctx:
         provider = await _get_provider()
         identity = _request_identity.get()
+        owner_scope = identity.canonical if identity is not None and not all_owners else None
         result = await search_fn(
             provider,
             query=query,
@@ -632,7 +635,8 @@ async def search_tool(
             predicate=predicate if predicate else None,
             limit=limit,
             include_inactive=include_inactive,
-            owner_scope=identity.canonical if identity is not None else None,
+            owner_scope=owner_scope,
+            all_owners=all_owners,
         )
         return json.dumps(result)
 
@@ -643,6 +647,7 @@ async def get_context_tool(
     task: str,
     subject: str = "",
     max_results: int = get_settings().context_default_limit,
+    all_owners: bool = False,
 ) -> str:
     """Retrieve structured context about a task.
 
@@ -657,7 +662,13 @@ async def get_context_tool(
         if app is None:
             raise RuntimeNotReadyError()
         result = await app.retrieval.get_context(
-            ContextCommand(task=task, subject=subject or None, max_results=max_results),
+            ContextCommand(
+                task=task,
+                subject=subject or None,
+                max_results=max_results,
+                caller_identity=_request_identity.get(),
+                all_owners=all_owners,
+            ),
         )
         return json.dumps(result)
 
@@ -1132,6 +1143,7 @@ async def get_belief_tool(
     creator: str = "",
     source_id: str = "",
     limit: int = get_settings().belief_search_limit,
+    all_owners: bool = False,
 ) -> str:
     """Search beliefs with optional filters.
 
@@ -1148,6 +1160,8 @@ async def get_belief_tool(
     collector = get_collector()
     with collector.tool_call("get_belief") as _ctx:
         provider = await _get_provider()
+        identity = _request_identity.get()
+        owner_scope = identity.canonical if identity is not None and not all_owners else None
 
         parsed_tags = json.loads(tags) if tags else None
 
@@ -1160,11 +1174,14 @@ async def get_belief_tool(
             creator=creator or None,
             source_id=source_id or None,
             limit=min(limit, 100),
+            owner_scope=owner_scope,
         )
 
         serialized = {
             "total": len(results),
-            "beliefs": [b.model_dump(mode="json") for b in results],
+            "beliefs": [
+                response_row(b, include_owner=identity is not None or all_owners) for b in results
+            ],
             "query": {
                 "proposition": proposition,
                 "lifecycle_state": lifecycle_state,

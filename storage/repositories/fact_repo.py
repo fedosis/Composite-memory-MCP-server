@@ -42,7 +42,7 @@ FTS5_SEARCH_SQL = text("""
     SELECT facts.id, facts.subject, facts.predicate,
            facts.object, facts.confidence, facts.source, facts.creator,
            facts.created_at, facts.updated_at, facts.verification_status,
-           facts.lifecycle_state, facts.version
+           facts.lifecycle_state, facts.version, facts.owner, facts.creator_kind
     FROM facts_fts
     JOIN facts ON facts_fts.rowid = facts.rowid
     WHERE facts_fts MATCH :query
@@ -71,8 +71,6 @@ _CONTEXT_FTS5_SEARCH_SQL = text(FTS5_SEARCH_SQL.text.replace("ORDER BY rank", "O
 
 def _scoped_fts_sql(sql):
     return text(sql.text.replace(
-        "facts.lifecycle_state, facts.version", "facts.lifecycle_state, facts.version, facts.owner, facts.creator_kind",
-    ).replace(
         "ORDER BY rank",
         "AND ((facts.creator_kind = 'legacy_label' AND facts.owner IS NULL) "
         "OR (facts.creator_kind = 'known_identity' AND facts.owner = :owner_scope))\n    ORDER BY rank",
@@ -260,10 +258,12 @@ class FactRepository:
                     if rows:
                         facts = []
                         for row in rows:
-                            fact = Fact(**row)
-                            if owner_scope is not None:
-                                fact._owner = row["owner"]
-                                fact._creator_kind = row["creator_kind"]
+                            data = dict(row)
+                            owner = data.pop("owner")
+                            creator_kind = data.pop("creator_kind")
+                            fact = Fact(**data)
+                            fact._owner = owner
+                            fact._creator_kind = creator_kind
                             facts.append(fact)
                         return facts
                 except _FTS_FALLBACK_ERRORS as exc:

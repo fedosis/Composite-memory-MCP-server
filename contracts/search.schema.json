@@ -16,6 +16,11 @@
     "type": "object",
     "properties": {
       "include_inactive": { "type": "boolean", "default": false },
+      "all_owners": {
+        "type": "boolean",
+        "description": "Return rows from every owner partition (explicit all-owners read); default false",
+        "default": false
+      },
       "query": {
         "type": "string",
         "description": "Free-text keyword to search across subject, predicate, object",

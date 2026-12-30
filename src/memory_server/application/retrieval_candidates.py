@@ -35,13 +35,19 @@ def _valid_triple(triple, active_indexed):
     return all(type(value) is str and value and (not active_indexed or len(value) <= 8192) for value in triple)
 
 
-async def _resolve_rows(provider, session, triples, expected, *, include_inactive, active_indexed):
+async def _resolve_rows(provider, session, triples, expected, *, include_inactive, active_indexed, owner_scope=None):
     if active_indexed:
         rows = await provider.resolve_fact_rows(
-            session, triples, include_inactive=include_inactive, active_indexed=True
+            session,
+            triples,
+            include_inactive=include_inactive,
+            active_indexed=True,
+            owner_scope=owner_scope,
         )
     else:
-        rows = await provider.resolve_fact_rows(session, triples, include_inactive=include_inactive)
+        rows = await provider.resolve_fact_rows(
+            session, triples, include_inactive=include_inactive, owner_scope=owner_scope
+        )
     seen, groups = set(), {triple: [] for triple in triples}
     for row in rows:
         triple = (row.subject, row.predicate, row.object)
@@ -73,6 +79,7 @@ async def resolve_semantic(
     include_inactive: bool,
     eligible: Callable[[str, float], bool],
     active_indexed: bool = False,
+    owner_scope: str | None = None,
 ) -> list[tuple[str, float]]:
     if outcome is None or outcome.state != "ok":
         return []
@@ -95,7 +102,13 @@ async def resolve_semantic(
         valid.append((ident, float(score), triple))
     triples = tuple(dict.fromkeys(item[2] for item in valid))
     groups = await _resolve_rows(
-        provider, session, triples, expected, include_inactive=include_inactive, active_indexed=active_indexed
+        provider,
+        session,
+        triples,
+        expected,
+        include_inactive=include_inactive,
+        active_indexed=active_indexed,
+        owner_scope=owner_scope,
     )
     candidates = {}
     for ident, score, triple in valid:
@@ -119,6 +132,7 @@ async def resolve_graph(
     include_inactive: bool,
     eligible: Callable[[str, float], bool],
     active_indexed: bool = False,
+    owner_scope: str | None = None,
 ) -> list[tuple[str, float]]:
     if outcome is None or outcome.state != "ok":
         return []
@@ -134,7 +148,13 @@ async def resolve_graph(
         if len(triples) < limit:
             triples.append(triple)
     groups = await _resolve_rows(
-        provider, session, tuple(triples), expected, include_inactive=include_inactive, active_indexed=active_indexed
+        provider,
+        session,
+        tuple(triples),
+        expected,
+        include_inactive=include_inactive,
+        active_indexed=active_indexed,
+        owner_scope=owner_scope,
     )
     candidates = {}
     for triple in triples:

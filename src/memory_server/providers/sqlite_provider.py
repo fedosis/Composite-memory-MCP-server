@@ -63,6 +63,8 @@ class FactRow:
     lifecycle_state: str
     confidence: float
     created_at: datetime
+    owner: str | None = None
+    creator_kind: str | None = None
 
 
 DiagnosticTable = Literal["facts", "beliefs", "decisions", "skills", "receipts"]
@@ -589,6 +591,7 @@ class SQLiteProvider:
         *,
         include_inactive: bool,
         active_indexed: bool = False,
+        owner_scope: str | None = None,
     ) -> tuple[FactRow, ...]:
         if (
             type(triples) is not tuple
@@ -596,23 +599,35 @@ class SQLiteProvider:
             or type(include_inactive) is not bool
             or type(active_indexed) is not bool
             or (active_indexed and include_inactive)
+            or (owner_scope is not None and (type(owner_scope) is not str or not owner_scope))
             or any(type(t) is not tuple or len(t) != 3 or any(type(v) is not str or not v for v in t) for t in triples)
         ):
             raise ValueError("invalid resolver input")
         triples = tuple(dict.fromkeys(triples))
         if not triples:
             return ()
-        columns = "id, subject, predicate, object, lifecycle_state, confidence, created_at"
+        columns = "id, subject, predicate, object, lifecycle_state, confidence, created_at, owner, creator_kind"
+
+        def owner_predicate(prefix: str = "") -> str:
+            if owner_scope is None:
+                return ""
+            return (
+                f" AND (({prefix}creator_kind = 'legacy_label' AND {prefix}owner IS NULL) "
+                f"OR ({prefix}creator_kind = 'known_identity' AND {prefix}owner = :owner_scope))"
+            )
+
         if active_indexed:
             keys = dict.fromkeys(fact_dedup_key(*triple) for triple in triples)
             params = {f"k{i}": key for i, key in enumerate(keys)}
             binds = ", ".join(f":{name}" for name in params)
+            if owner_scope is not None:
+                params["owner_scope"] = owner_scope
             rows = (
                 await session.execute(
                     text(
                         f"SELECT {columns} FROM facts INDEXED BY uq_facts_spo_active "
                         "WHERE lifecycle_state IN ('candidate', 'validated', 'active') "
-                        f"AND dedup_key IN ({binds}) ORDER BY created_at DESC, id ASC"
+                        f"AND dedup_key IN ({binds}){owner_predicate()} ORDER BY created_at DESC, id ASC"
                     ),
                     params,
                 )
@@ -624,6 +639,8 @@ class SQLiteProvider:
             for i, triple in enumerate(triples)
             for name, value in zip(("s", "p", "o"), triple, strict=True)
         }
+        if owner_scope is not None:
+            params["owner_scope"] = owner_scope
 
         def terms(prefix):
             return " OR ".join(
@@ -632,15 +649,16 @@ class SQLiteProvider:
             )
 
         active = "('candidate','validated','active')"
-        a = f"SELECT {columns} FROM facts WHERE ({terms('')}) AND lifecycle_state IN {active}"
+        a = f"SELECT {columns} FROM facts WHERE ({terms('')}) AND lifecycle_state IN {active}{owner_predicate()}"
         rows = list((await session.execute(text(a + " ORDER BY created_at DESC, id ASC"), params)).mappings())
         if include_inactive:
             b = (
                 f"SELECT {columns} FROM ("
                 "SELECT f.id, f.subject, f.predicate, f.object, f.lifecycle_state, f.confidence, f.created_at, "
+                "f.owner, f.creator_kind, "
                 "ROW_NUMBER() OVER (PARTITION BY f.subject, f.predicate, f.object "
                 "ORDER BY f.created_at DESC, f.id ASC) AS rn "
-                f"FROM facts f WHERE ({terms('f.')}) AND f.lifecycle_state NOT IN {active}"
+                f"FROM facts f WHERE ({terms('f.')}) AND f.lifecycle_state NOT IN {active}{owner_predicate('f.')}"
                 ") WHERE rn <= :k ORDER BY created_at DESC, id ASC"
             )
             rows.extend((await session.execute(text(b), {**params, "k": RESOLVER_INACTIVE_PER_TRIPLE})).mappings())
@@ -659,6 +677,8 @@ class SQLiteProvider:
             lifecycle_state=row["lifecycle_state"],
             confidence=row["confidence"],
             created_at=datetime.fromisoformat(self._utc(row["created_at"])),
+            owner=row["owner"],
+            creator_kind=row["creator_kind"],
         )
 
     async def read_fact_records(self, session: AsyncSession, ids: tuple[str, ...]):
@@ -1195,11 +1215,21 @@ class SQLiteProvider:
         source: Optional[str] = None,
         text: Optional[str] = None,
         limit: int = 50,
+        *,
+        owner_scope: str | None = None,
+        active_only: bool = False,
     ) -> list[Decision]:
         async with await self._get_session() as session:
             repo = await self._get_decision_repo(session)
             return await repo.search(
-                context=context, choice=choice, reason=reason, source=source, text=text, limit=limit
+                context=context,
+                choice=choice,
+                reason=reason,
+                source=source,
+                text=text,
+                limit=limit,
+                owner_scope=owner_scope,
+                active_only=active_only,
             )
 
     async def delete_decision(self, decision_id: str) -> bool:
@@ -1465,6 +1495,8 @@ class SQLiteProvider:
         source_id: Optional[str] = None,
         limit: int = 10,
         include_inactive: bool = False,
+        *,
+        owner_scope: str | None = None,
     ) -> list[Belief]:
         """Search beliefs with various filters."""
         async with await self._get_session() as session:
@@ -1481,6 +1513,7 @@ class SQLiteProvider:
                 creator=creator,
                 source_id=source_id,
                 limit=limit,
+                owner_scope=owner_scope,
             )
 
     async def update_belief_confidence(self, belief_id: str, new_confidence: float) -> Optional[Belief]:

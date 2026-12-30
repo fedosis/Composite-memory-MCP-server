@@ -180,6 +180,8 @@ class SearchCommand:
     predicate: str | None = None
     limit: int | None = None
     include_inactive: bool = False
+    caller_identity: DirectCallerIdentity | None = None
+    all_owners: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,6 +190,8 @@ class ContextCommand:
     subject: str | None = None
     max_results: int | None = None
     include_inactive: bool = False
+    caller_identity: DirectCallerIdentity | None = None
+    all_owners: bool = False
 
 
 @dataclass(frozen=True, slots=True)

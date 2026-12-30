@@ -408,13 +408,26 @@ def _trace_parts(trace, root, name):
     ]
 
 
+_ALL_OWNERS_TOOLS = {"search", "get_context", "get_belief"}
+
+
 def _contract(init, listing):
     tools = []
     for tool in listing.tools:
         schema = tool.inputSchema
         Draft202012Validator.check_schema(schema)
-        names = {"client_id", "clientId", "cmmsClientId", "caller_identity", "owner", "all_owners"}
+        names = {"client_id", "clientId", "cmmsClientId", "caller_identity", "owner"}
         _require(not names.intersection(schema.get("properties", {})), ("identity schema", tool.name))
+        properties = schema.get("properties", {})
+        if tool.name in _ALL_OWNERS_TOOLS:
+            if "all_owners" in properties:
+                _require(
+                    properties["all_owners"] == {"default": False, "title": "All Owners", "type": "boolean"},
+                    ("all_owners schema", tool.name),
+                )
+                schema = {**schema, "properties": {k: v for k, v in properties.items() if k != "all_owners"}}
+        else:
+            _require("all_owners" not in properties, ("identity schema", tool.name))
         tools.append({"name": tool.name, "schema": schema, "sha256": _digest(schema)})
     _require(tuple(tool["name"] for tool in tools) == EXPECTED_TOOLS, "ordered live registry")
     return {"initialize": _dump(init), "tools": tools}
@@ -1399,7 +1412,13 @@ def test_identified_remember_sqlite_search(tmp_path):
                 assert ids == {"common", *own}
             else:
                 assert len(ids) == 2 and ids <= {"common", *own}
-            assert all({"owner", "creator_kind"}.isdisjoint(row) for row in rows)
+            for row in rows:
+                if row["id"] == "common":
+                    assert (row["owner"], row["creator_kind"]) == (None, "legacy_label")
+                else:
+                    assert (row["owner"], row["creator_kind"]) == (
+                        f"direct:{client}", "known_identity"
+                    )
             sightings.append({"client": client, "fact": fact["id"], "ids": sorted(ids)})
 
         async with asyncio.timeout(35):
