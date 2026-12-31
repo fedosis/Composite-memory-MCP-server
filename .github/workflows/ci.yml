@@ -21,6 +21,7 @@ jobs:
 
   unit-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     env:
       CMMS_TEST_HERMES_ROOT: ${{ github.workspace }}/hermes-host
     steps:
@@ -41,7 +42,7 @@ jobs:
           test -f "$CMMS_TEST_HERMES_ROOT/agent/memory_provider.py"
           PYTHONPATH="$CMMS_TEST_HERMES_ROOT" python -c 'from agent.memory_provider import MemoryProvider; import plugins.memory'
       - name: Run unit tests
-        run: pytest tests/ -q -k "not integration and not e2e and not benchmark and not loadtest and not migration"
+        run: pytest tests/ -q -k "not integration and not e2e and not benchmark and not loadtest and not migration" --maxfail=120 --tb=short
 
   integration-tests:
     runs-on: ubuntu-latest
