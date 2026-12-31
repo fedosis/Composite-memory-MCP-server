@@ -91,7 +91,7 @@ Hermes native mode provides lifecycle hooks (`prefetch`, `sync_turn`, session bo
 
 ## Tool inventory
 
-CMMS v0.12.0 registers sixteen MCP tools in `src/memory_server/transports/mcp_stdio.py`; the native Hermes provider exposes fifteen of them (`add_relation` is MCP-only):
+CMMS v0.12.0 registers eighteen MCP tools in `src/memory_server/transports/mcp_stdio.py`; the native Hermes provider exposes fifteen of them (`add_relation`, `tag`, and `conflicts` are MCP-only):
 
 | Tool | Purpose |
 |------|---------|
@@ -111,6 +111,8 @@ CMMS v0.12.0 registers sixteen MCP tools in `src/memory_server/transports/mcp_st
 | `get_belief` | Search/filter stored beliefs. |
 | `resolve_conflict` | Resolve belief conflicts manually or by deterministic confidence threshold. |
 | `reflect` | Analyze the belief store in overview, contradictions, decay, topics, evidence audit, or confidence modes. |
+| `tag` | Manage canonical tags: resolve, create, rename, or add an alias; MCP only. |
+| `conflicts` | List caller-profile pending conflicts or mark one resolved; MCP only. |
 
 ## Architecture summary
 

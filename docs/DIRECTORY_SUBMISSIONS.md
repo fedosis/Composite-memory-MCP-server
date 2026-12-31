@@ -17,7 +17,7 @@ CMMS is designed for agents that need more structure than generic vector-only me
 ## Feature bullets
 
 - MCP stdio server: run with `memory-server serve`.
-- 16 registered MCP tools: `ping`, `search`, `get_context`, `remember`, `learn`, `semantic_search`, `graph_search`, `add_relation`, `invalidate`, `route`, `audit`, `metrics`, `set_belief`, `get_belief`, `resolve_conflict`, `reflect`.
+- 18 registered MCP tools: `ping`, `search`, `get_context`, `remember`, `learn`, `semantic_search`, `graph_search`, `add_relation`, `invalidate`, `route`, `audit`, `metrics`, `set_belief`, `get_belief`, `resolve_conflict`, `reflect`, `tag`, `conflicts`.
 - Local-first SQLite storage for facts, beliefs, receipts, lifecycle, and audit data.
 - Provenance receipts with source, timestamp, confidence, and lifecycle status.
 - Optional vector retrieval: LanceDB default code path, Qdrant configurable with `MEMORY_VECTOR_BACKEND=qdrant`.

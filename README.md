@@ -154,6 +154,8 @@ tools, connect through an MCP-compatible client and call the `ping` tool.
 | `set_belief` / `get_belief` | Belief store management |
 | `resolve_conflict` | Resolve belief conflicts |
 | `reflect` | 6-mode belief store analysis |
+| `tag` | Manage canonical tags: resolve, create, rename, add alias |
+| `conflicts` | List caller-profile pending conflicts or mark one resolved |
 
 ### Claim stacks (provenance chains + typed relations + lifecycle)
 
@@ -299,9 +301,9 @@ each profile that uses CMMS. Provider activation is separate: see
 
 ## API Reference
 
-The MCP stdio surface exposes sixteen tools in v0.12.0 (`add_relation` and
-`invalidate` included); the native Hermes provider exposes the fifteen CMMS
-tools without `add_relation`:
+The MCP stdio surface exposes eighteen tools (`add_relation`, `invalidate`,
+`tag`, and `conflicts` included); the native Hermes provider exposes fifteen of
+them, without `add_relation`, `tag`, and `conflicts`:
 
 | # | Tool | v0.7 | Description |
 |---|------|------|-------------|
@@ -321,6 +323,8 @@ tools without `add_relation`:
 | 14 | `get_belief` | ✓ | Search beliefs with filters |
 | 15 | `resolve_conflict` | ✓ | Resolve belief conflicts (manual + auto) |
 | 16 | `reflect` | ✓ | 6-mode belief store analysis |
+| 17 | `tag` | — | Canonical tags: resolve, create, rename, add alias |
+| 18 | `conflicts` | — | List caller-profile pending conflicts or mark resolved |
 
 ### v0.7 New Features
 
@@ -725,31 +729,41 @@ WAL mode allows simultaneous reads while a single writer is active, which is cri
 ### Alembic Migrations
 
 The only supported entrypoint is `alembic.ini` (`alembic/env.py`). It loads
-both revision directories and exposes exactly one head, `0007`. The revision
-path continues from the `0005` bridge through `0006` read indexes to `0007`
-relation read indexes. The old `migrations/env.py` fails with instructions to
-use the official configuration; old revision files and identifiers remain available.
+both revision directories and exposes exactly one head, `0014`. The revision
+path continues from the `0005` bridge through `0006` read indexes and `0007`
+relation read indexes, then `0008` owner identity, `0009` owner fact dedup,
+`0010` owner decision dedup, `0011` canonical tags, `0012` pending conflicts,
+`0013` fact/decision tags, and `0014` admin audit. The old `migrations/env.py`
+fails with instructions to use the official configuration; old revision files
+and identifiers remain available.
 
 **PR-3 is not permission to upgrade production.** The historical decision and
 fact dedup migrations still delete duplicate rows and owned records. PR-4 must
 address that destructive behavior. Test only disposable databases or a verified
 SQLite backup; never run `stamp head` to bypass schema work.
 
-Installed-revision transition map (all finish at `0007`):
+Installed-revision transition map (all finish at `0014`):
 
 | Installed revision | Work remaining through the official entrypoint |
 |---|---|
-| empty/unversioned compatible runtime schema | `70e6afc8d15d`, both branches below, B2, bridge, `0006`, `0007` |
-| `70e6afc8d15d` | `5d4e3c2b1a0f → 6a7b8c9d0e1f` and `0001 → 0002 → 0003 → 0004`, then B2/bridge, `0006`, `0007` |
-| `0001` | `0002 → 0003 → 0004`, missing outbox/decision branch, B2/bridge, `0006`, `0007` |
-| `0002` | `0003 → 0004`, missing outbox/decision branch, B2/bridge, `0006`, `0007` |
-| `0003` | `0004`, missing outbox/decision branch, B2/bridge, `0006`, `0007` |
-| `0004` | missing outbox/decision branch, B2/bridge, `0006`, `0007` |
-| `5d4e3c2b1a0f` | `6a7b8c9d0e1f`, missing `0001–0004`, B2/bridge, `0006`, `0007` |
-| `6a7b8c9d0e1f` | missing `0001–0004`, B2/bridge, `0006`, `0007` |
-| `b2f3a4c5d6e7` (B2) | additive `0005` reconciliation, then `0006` and `0007` |
-| `0005` | `0006 → 0007` |
-| `0006` | `0007` |
+| empty/unversioned compatible runtime schema | `70e6afc8d15d`, both branches below, B2, bridge, `0006`, `0007`–`0014` |
+| `70e6afc8d15d` | `5d4e3c2b1a0f → 6a7b8c9d0e1f` and `0001 → 0002 → 0003 → 0004`, then B2/bridge, `0006`, `0007`–`0014` |
+| `0001` | `0002 → 0003 → 0004`, missing outbox/decision branch, B2/bridge, `0006`, `0007`–`0014` |
+| `0002` | `0003 → 0004`, missing outbox/decision branch, B2/bridge, `0006`, `0007`–`0014` |
+| `0003` | `0004`, missing outbox/decision branch, B2/bridge, `0006`, `0007`–`0014` |
+| `0004` | missing outbox/decision branch, B2/bridge, `0006`, `0007`–`0014` |
+| `5d4e3c2b1a0f` | `6a7b8c9d0e1f`, missing `0001–0004`, B2/bridge, `0006`, `0007`–`0014` |
+| `6a7b8c9d0e1f` | missing `0001–0004`, B2/bridge, `0006`, `0007`–`0014` |
+| `b2f3a4c5d6e7` (B2) | additive `0005` reconciliation, then `0006`, `0007`–`0014` |
+| `0005` | `0006`, `0007`–`0014` |
+| `0006` | `0007`–`0014` |
+| `0007` | `0008 → 0009 → 0010 → 0011 → 0012 → 0013 → 0014` |
+| `0008` | `0009 → 0010 → 0011 → 0012 → 0013 → 0014` |
+| `0009` | `0010 → 0011 → 0012 → 0013 → 0014` |
+| `0010` | `0011 → 0012 → 0013 → 0014` |
+| `0011` | `0012 → 0013 → 0014` |
+| `0012` | `0013 → 0014` |
+| `0013` | `0014` |
 
 `0001` is now a compatibility checkpoint following the explicit historical
 initial DDL (`70e6afc8d15d`), not an import of today's ORM. B2 follows `0004`

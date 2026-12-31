@@ -23,13 +23,15 @@ creator and initial owner (`direct:desk-a` for this example). `source` is
 independent and does not confer ownership. Direct SQL `search` sees own facts
 plus migrated common facts, not other clients' or unclassified facts. A different
 ID changes grouping and scope, not existing rows. The ID is not a credential and
-never expands store admission. Any future `all_owners` mode would still require
-an ID and stay inside the admitted store; no such mode is implemented here.
+never expands store admission. The explicit `all_owners` read mode added by
+later owner-tags slices still requires an ID and stays inside the admitted store.
 
-This is a staged, noncolliding `remember` proof: global uniqueness and legacy
-reinforcement behavior are unchanged. Other writers and read surfaces do not
-adopt this scope. It does not qualify a standalone deployment or establish full
-backend parity.
+This V1 section describes a staged, noncolliding `remember` proof: global
+uniqueness and legacy reinforcement behavior were left unchanged at that point.
+Later owner-tags slices extend owner scope and owner-partitioned dedup to
+decisions, beliefs, learned writes, retrieval and the HTTP gateway; see
+`docs/RELEASE_NOTES_OWNER_TAGS.md`. It does not qualify a standalone deployment
+or establish full backend parity.
 
 Save the following as `probe_stdio.py` and pass the absolute path of the
 `memory-server` executable and an existing disposable scratch directory. The
@@ -485,7 +487,7 @@ archive(fact_id)
 ~/memory-server/
 ├── src/memory_server/
 │   ├── __init__.py
-│   ├── server.py        # FastMCP server + 16 tools
+│   ├── server.py        # FastMCP server + 18 tools
 │   ├── cli.py            # Typer CLI entry point
 │   ├── models/          # Pydantic data models
 │   │   ├── entity.py, fact.py, decision.py, skill.py, receipt.py
