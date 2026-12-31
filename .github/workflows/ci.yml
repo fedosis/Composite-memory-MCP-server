@@ -20,6 +20,7 @@ jobs:
         run: ruff check src/
 
   unit-tests:
+    timeout-minutes: 50
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

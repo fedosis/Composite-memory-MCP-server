@@ -25,6 +25,11 @@ trap cleanup EXIT
 ARGS=("$@")
 [ ${#ARGS[@]} -eq 0 ] && ARGS=(tests/)
 
+if [[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_JOB:-} == unit-tests ]]; then
+  export PYTHONUNBUFFERED=1
+  ARGS+=(-vvv -o faulthandler_timeout=120)
+fi
+
 cd "$REPO"
 exec env \
   HOME="$SCRATCH/home" \
