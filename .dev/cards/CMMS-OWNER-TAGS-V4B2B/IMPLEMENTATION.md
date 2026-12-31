@@ -60,3 +60,12 @@ Runner: `env -i HOME=<scratch>/home TMPDIR=<scratch>/tmp XDG_CACHE_HOME=<scratch
 | I | `gitleaks dir --no-banner --redact .` | 1 pre-existing canary finding `tests/gateway/test_telemetry.py:27` (`generic-api-key`), none in changed paths | `abca27ccac562681d36a9d6825ab93152dea4e343d027a1584c04cdd64bb7a85` |
 
 No live CMMS, no push/merge/deploy, no production migration. Parent V4 remains incomplete pending resolve of the read-only hash-pin amend and V4B2b independent review.
+
+## Delta follow-up (approved 22-path allowlist)
+
+- **Delta card inputs:** `PLAN.md` `60f25e32bb25d90febc98e9140a971dc90f4fbbc8a2acb0b369f2ecb926f59a7`; `DETAIL.md` `d5ab945e1fdef450d03b65630a9000a07afdcb2220916706cb4167ee8a7f7a20`; `SPEC.md` `e1923a2e4ca860bd519ebec86657d93d2435209e61267ccc8cfa8bb25dd89ab83`; `ORCHESTRATION_PLAN.md` `4a2f8351d22fe600ebca18639c446487b52c7e93117797ce49e6a16ad70af84b`.
+- **Update applied:** `tests/test_v4b2_graph_ownership.py` changed ONLY the `gateway_paths` tree-sha literal from `6566d5595bdfc3eb964abfe4614d7ec22dd7b4bfa2719669efc245e04734349a` to `43fe186ce57369584cccfa0ceebe63da88593d1142d7f16235f5a838566ac401`. Nothing else in that file changed.
+- **Product follow-up commit:** `4a9923f02adedbd1ee91c1caaf7efa8f00c8c709` (tree `8850bb042f9c422fdc9ad5014b5c8e0b092de510`).
+- **Totals after delta:** 18 changed paths (6 product + 12 tests; within amended 22-path allowlist); 2006 insertions / 144 deletions = **1862 net LOC** (unchanged net, <=2200).
+- **Gate (c) rerun (green):** all 9 owner/retrieval suites passed — **104 passed, 2 skipped, 0 failed**; log SHA-256 `3091ea4e5416ce9f0bc0ed3a0baeb8116c88ab46908eeee113a2777545a5ad60`. The prior stale read-only tree-pin STOP gap is resolved by the approved delta.
+- **Final status:** gates (a), (b), (c), (d), (e) recorded above/delta; only pre-existing baseline failures (`C00` runtime-baseline fixture errors and f1 pair) and `EVIDENCE_GAP` for V1 clean capsule remain. No live CMMS, no push/merge/deploy; head `0012`; `belief_service.py` unchanged.
