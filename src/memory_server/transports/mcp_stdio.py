@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import importlib
 import inspect
 import json
 import logging
@@ -62,6 +63,7 @@ from memory_server.paths import (
     serialize_layout_redacted,
     validate_write_target,
 )
+from memory_server.providers.embedding_provider import SentenceTransformerEmbeddingProvider
 from memory_server.providers.graph_provider import SimpleGraph
 from memory_server.providers.sqlite_provider import SQLiteProvider
 from memory_server.router.graph_router import GraphRouter
@@ -251,6 +253,16 @@ class MCPComposition:
         )
 
         if worker is not None:
+            if isinstance(dependencies.embedder, SentenceTransformerEmbeddingProvider):
+                handle = await self.runtime.submit_native(
+                    importlib.import_module, "sentence_transformers", kind="mcp-embedding-import"
+                )
+                try:
+                    await handle.result()
+                except ImportError:
+                    logger.warning(
+                        "SentenceTransformer startup pre-import failed; lazy error/retry path remains enabled"
+                    )
             self.worker_task = self.runtime.spawn_owned_task(worker.run, kind="mcp-worker-parent")
             self.runtime.dependencies.hooks.worker_task = self.worker_task
 

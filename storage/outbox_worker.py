@@ -280,6 +280,7 @@ class OutboxWorker:
         self._active_claim = None
         self._retained_claims = set()
         self._stop_requested = False
+        self._run_wakeup: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
         self._maintenance_paused = False
         self._maintenance_pause_ack = False
         self._last_compact_at: float = 0.0
@@ -301,6 +302,14 @@ class OutboxWorker:
         cleanly instead of polling a disposed engine forever.
         """
         self._stop_requested = True
+        wakeup = self._run_wakeup
+        if wakeup is not None:
+            loop, event = wakeup
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
 
     async def initialize(self) -> None:
         """Initialize the worker — create session factory from existing engine."""
@@ -336,33 +345,47 @@ class OutboxWorker:
 
     async def run(self) -> None:
         """Main loop — poll outbox until ``stop()`` is requested."""
+        loop = asyncio.get_running_loop()
+        wakeup_event = asyncio.Event()
+        wakeup = (loop, wakeup_event)
+        self._run_wakeup = wakeup
         logger.info(
             "Outbox worker started, polling every %ss",
             self._poll_interval_seconds,
         )
-        while not self._stop_requested:
-            if self._maintenance_paused:
-                self._maintenance_pause_ack = True
-                await asyncio.sleep(0.05)
-                continue
-            try:
-                processed = await self._poll_once()
-            except Exception:
-                logger.error("Outbox worker poll cycle failed: %s", "E_OUTBOX", exc_info=False, stack_info=False)
-                processed = 0
-            # Adaptive backoff: keep draining while there is work, only sleep
-            # the full interval when the queue is empty. With a large backlog
-            # this avoids wasting ~50% of wall time in asyncio.sleep.
-            # Compaction is attempted every cycle (throttled internally by
-            # the compact interval) — gating it on an empty queue meant a
-            # permanent backlog skipped it forever, letting LanceDB versions
-            # accumulate unboundedly.
-            await self._maybe_compact()
-            if processed == 0:
-                await asyncio.sleep(self._poll_interval_seconds)
-            else:
-                await asyncio.sleep(0)
-        logger.info("Outbox worker stopped")
+        try:
+            while not self._stop_requested:
+                if self._maintenance_paused:
+                    self._maintenance_pause_ack = True
+                    await asyncio.sleep(0.05)
+                    continue
+                try:
+                    processed = await self._poll_once()
+                except Exception:
+                    logger.error("Outbox worker poll cycle failed: %s", "E_OUTBOX", exc_info=False, stack_info=False)
+                    processed = 0
+                # Adaptive backoff: keep draining while there is work, only sleep
+                # the full interval when the queue is empty. With a large backlog
+                # this avoids wasting ~50% of wall time in asyncio.sleep.
+                # Compaction is attempted every cycle (throttled internally by the
+                # compact interval) — gating it on an empty queue meant a
+                # permanent backlog skipped it forever, letting LanceDB versions
+                # accumulate unboundedly.
+                await self._maybe_compact()
+                if processed == 0:
+                    if self._stop_requested:
+                        break
+                    try:
+                        async with asyncio.timeout(self._poll_interval_seconds):
+                            await wakeup_event.wait()
+                    except TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(0)
+            logger.info("Outbox worker stopped")
+        finally:
+            if self._run_wakeup is wakeup:
+                self._run_wakeup = None
 
     async def _blocking(self, function, /, *args, kind: str, **kwargs):
         submitter = self._native_submitter
