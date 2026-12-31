@@ -27,7 +27,7 @@ owner-aware gateway access, and local administrative controls. Migration head is
 - Default identified reads return the caller's own rows plus legacy-common rows,
   with filters applied in SQL before ranking/limit. An explicit `all_owners`
   flag is available on `search`, `get_context`, `get_belief`,
-  `semantic_search`, `graph_search`, and `route`; it requires a caller ID and
+  `semantic_search`, `graph_search`, and `route`; it takes effect only for identified callers (inert otherwise) and
   stays inside the admitted store.
 - Read results expose owner/creator metadata where the surface supports it.
   Owner labels are grouping/visibility scope, not an access-control boundary.
@@ -95,8 +95,9 @@ owner-aware gateway access, and local administrative controls. Migration head is
   metadata: LanceDB schema v2 with an `owner` column, Qdrant payload `owner`
   field plus capability marker/index, and graph nodes/edges with an `owners`
   attribute. `all_owners` and unidentified callers keep legacy unscoped
-  behavior. `get_context` secondary lanes also fail explicitly when an
-  owner-scoped projection is unavailable.
+  behavior. `get_context` drops an unavailable owner-scoped secondary lane and
+  degrades to the owner-scoped SQL lanes (same behavior as a missing
+  projection); only the dedicated tools fail explicitly.
 - `get_context` with a tag filter uses the SQL lanes only (facts and decisions);
   semantic/graph secondary lanes are not consulted for tagged requests.
 - Gateway diagnostics routes listed above return 503 `E_CAPABILITY_UNAVAILABLE`
