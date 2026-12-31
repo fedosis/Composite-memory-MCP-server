@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -17,7 +18,10 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_DIR = REPO_ROOT / "plugin-dist" / "memory_server_proxy"
 
-for _p in (str(REPO_ROOT / "plugin-dist"), "/home/shtorm/.hermes/hermes-agent"):
+for _p in (
+    str(REPO_ROOT / "plugin-dist"),
+    os.environ.get("CMMS_TEST_HERMES_ROOT", "/home/shtorm/.hermes/hermes-agent"),
+):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 

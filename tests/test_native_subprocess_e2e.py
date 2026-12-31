@@ -35,7 +35,7 @@ from tests._native_helpers import (
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1] / "plugin-dist"
 # The standalone artifact implements Hermes' MemoryProvider interface.
-for plugin_path in (str(PLUGIN_DIR), "/home/shtorm/.hermes/hermes-agent"):
+for plugin_path in (str(PLUGIN_DIR), os.environ.get("CMMS_TEST_HERMES_ROOT", "/home/shtorm/.hermes/hermes-agent")):
     if plugin_path not in sys.path:
         sys.path.insert(0, plugin_path)
 from memory_server_proxy.provider import MemoryServerProxyProvider  # noqa: E402

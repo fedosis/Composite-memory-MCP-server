@@ -1,0 +1,1 @@
+Independent PLAN APPROVE, session local-dd2f1808a60e0a772caf0cae723b09d372204ce64f5ce71e891b0099eba890aa, observed opencode-go/glm-5.3 fallback false. All three V1 findings closed; exact v2 freeze rematched by parent. DETAIL still requires independent review.

@@ -8,6 +8,7 @@ imported host ``agent.memory_provider``.
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -15,7 +16,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-HERMES_AGENT = Path("/home/shtorm/.hermes/hermes-agent")
+HERMES_AGENT = Path(os.environ.get("CMMS_TEST_HERMES_ROOT", "/home/shtorm/.hermes/hermes-agent"))
 PLUGIN_SRC = REPO_ROOT / "plugin-dist" / "memory_server_proxy"
 
 for _p in (str(REPO_ROOT / "plugin-dist"), str(HERMES_AGENT)):

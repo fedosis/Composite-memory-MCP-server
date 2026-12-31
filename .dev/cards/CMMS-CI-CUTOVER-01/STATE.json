@@ -1,0 +1,39 @@
+{
+  "id": "CMMS-CI-CUTOVER-01",
+  "state": "IMPLEMENTING",
+  "risk": "S2",
+  "base": "19bcc7cf574b820a031bd13f0d25e8ca5ae0f0ec",
+  "allowed_paths": [
+    "pyproject.toml",
+    ".github/workflows/ci.yml",
+    "tests/test_proxy_provider.py",
+    "tests/test_proxy_hermes_loader_compat.py",
+    "tests/test_native_subprocess_e2e.py",
+    "tests/test_proxy_packaging.py",
+    ".dev/cards/CMMS-CI-CUTOVER-01/"
+  ],
+  "tools": "graph=none context7=not-needed",
+  "reason": "First independent PLAN review CHANGES: fourth proxy packaging test and loader precheck corrected; delta review pending",
+  "plan_review": {
+    "verdict": "APPROVE",
+    "session": "local-dd2f1808a60e0a772caf0cae723b09d372204ce64f5ce71e891b0099eba890aa",
+    "observed_provider": "opencode-go",
+    "model": "glm-5.3"
+  },
+  "detail_review": {
+    "verdict": "APPROVE",
+    "session": "local-4328956aa1ffab2d84b66d11daf05e8e5b5590734f465dfc544d8b3f621d35cd",
+    "observed_provider": "opencode-go",
+    "model": "glm-5.3",
+    "fallback_active": false,
+    "freeze": "DETAIL_FREEZE_v2.sha256"
+  },
+  "smoke_amendment_reviews": {
+    "plan": "local-70b227d48edd48103c2875fc71571cafae42ec18065e1ce041ba2681522bd034",
+    "detail": "local-17866a20afebf69b6f70a5ae065f383481bb15ed7cd813c876a98ad0adceb055",
+    "provider": "opencode-go",
+    "model": "glm-5.3",
+    "fallback_active": false,
+    "freeze": "CI_SMOKE_FREEZE.sha256"
+  }
+}

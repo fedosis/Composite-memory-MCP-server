@@ -1,0 +1,3 @@
+# Orchestration
+
+SPEC/PLAN freeze -> independent PLAN APPROVE -> DETAIL freeze -> independent DETAIL APPROVE -> author edits in isolated worktree -> local targeted tests + secret scan -> commit -> CI six jobs same SHA -> independent code APPROVE -> READY -> separately authorized cutover. Gate dependencies are hard; route probes and reference checks may run in parallel. On a changed input, re-freeze and re-review affected gate. Orchestrator writes card state, worker owns code/test edits and commit. Exact author: openai-codex/gpt-6-sol-900k; reviewer: opencode-go/glm-5.3 (probe and attest observed provider, no fallback). Owner decision if scope/budget expands, route unavailable, CI remains red, or security authority changes.
