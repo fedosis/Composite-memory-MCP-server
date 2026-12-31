@@ -95,7 +95,7 @@ jobs:
         env:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
-        run: PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH" ./scripts/run-tests.sh tests/ -q -k "not integration and not e2e and not benchmark and not loadtest and not migration" --basetemp="$CMMS_C00_SCRATCH/pytest"
+        run: TMPDIR="$CMMS_C00_SCRATCH" PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH" ./scripts/run-tests.sh tests/ -q -k "not integration and not e2e and not benchmark and not loadtest and not migration"
 
   integration-tests:
     runs-on: ubuntu-latest
