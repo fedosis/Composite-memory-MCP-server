@@ -1,0 +1,1 @@
+{"id":"CMMS-CI-DIAG-04","risk":"S1","state":"READY_FOR_DIAGNOSTIC_EDIT","base":"9a8ef45ffcd36019efdf115bb64bd852d6f6d926","allowed_paths":[".github/workflows/ci.yml",".dev/cards/CMMS-CI-DIAG-04/"],"release_authority":false,"diagnostic_only":true,"budget":"<=5 workflow changed lines; <=30m CI unit job"}

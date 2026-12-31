@@ -21,6 +21,7 @@ jobs:
 
   unit-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       CMMS_TEST_HERMES_ROOT: ${{ github.workspace }}/hermes-host
       S16A_BASE_ROOT: ${{ github.workspace }}/s16a-base
@@ -91,7 +92,7 @@ jobs:
         env:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
-        run: ./scripts/run-tests.sh tests/ -q -k "not integration and not e2e and not benchmark and not loadtest and not migration"
+        run: ./scripts/run-tests.sh tests/ -vvvv -k "not integration and not e2e and not benchmark and not loadtest and not migration"
 
   integration-tests:
     runs-on: ubuntu-latest
@@ -155,7 +156,7 @@ jobs:
         env:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
-        run: ./scripts/run-tests.sh tests/ -q -k "integration or e2e or benchmark"
+        run: PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH" ./scripts/run-tests.sh tests/ -q -k "integration or e2e or benchmark"
 
   contract-tests:
     runs-on: ubuntu-latest
