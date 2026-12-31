@@ -59,6 +59,10 @@ from memory_server.runtime.daemon_cli import daemon as daemon_command  # noqa: E
 
 app.command(name="daemon")(daemon_command)
 
+from memory_server.admin_cli import app as admin_app  # noqa: E402
+
+app.add_typer(admin_app, name="admin")
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

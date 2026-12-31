@@ -1395,9 +1395,9 @@ def test_native_plugin_head_pins_unchanged():
     for schema in schema_v1.tool_schemas():
         props = schema["parameters"]["properties"]
         assert "owner" not in props and "all_owners" not in props
-    assert profile_migration.ACCEPTED_SQLITE_SCHEMA_REVISIONS == frozenset({"0013"})
+    assert profile_migration.ACCEPTED_SQLITE_SCHEMA_REVISIONS == frozenset({"0014"})
     graph = ScriptDirectory.from_config(Config(str(root / "alembic.ini")))
-    assert graph.get_heads() == ["0013"]
+    assert graph.get_heads() == ["0014"]
     belief_service = root / "src/memory_server/application/belief_service.py"
     assert hashlib.sha256(belief_service.read_bytes()).hexdigest() == (
         "504ffe854ffe5741e172d8c09766f76279876aa032b707747ae2f53e5cd716e2"

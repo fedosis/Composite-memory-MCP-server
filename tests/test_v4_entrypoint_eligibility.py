@@ -545,9 +545,9 @@ def test_v4_head_0012_migration_delta():
     from memory_server import profile_migration
 
     root = Path(__file__).resolve().parents[1]
-    assert profile_migration.ACCEPTED_SQLITE_SCHEMA_REVISIONS == frozenset({"0013"})
+    assert profile_migration.ACCEPTED_SQLITE_SCHEMA_REVISIONS == frozenset({"0014"})
     graph = ScriptDirectory.from_config(Config(str(root / "alembic.ini")))
-    assert graph.get_heads() == ["0013"]
+    assert graph.get_heads() == ["0014"]
     assert sorted(path.name for path in (root / "alembic/versions").glob("*.py")) == [
         "0001_initial.py",
         "0002_add_fts5.py",
@@ -562,6 +562,7 @@ def test_v4_head_0012_migration_delta():
         "0011_canonical_tags.py",
         "0012_pending_conflicts.py",
         "0013_fact_decision_tags.py",
+        "0014_admin_audit.py",
     ]
     assert sorted(path.name for path in (root / "migrations/versions").glob("*.py")) == [
         "5d4e3c2b1a0f_add_outbox_entries_table.py",
@@ -570,7 +571,7 @@ def test_v4_head_0012_migration_delta():
         "7a1b2c3d4e5f_canonical_decision_context.py",
         "b2f3a4c5d6e7_add_fact_dedup_key.py",
     ]
-    allowed = {"alembic/versions/0013_fact_decision_tags.py"}
+    allowed = {"alembic/versions/0014_admin_audit.py"}
     for args in (
         ["git", "diff", "--name-only", "HEAD", "--", "alembic/versions", "migrations/versions"],
         ["git", "diff", "--cached", "--name-only", "HEAD", "--", "alembic/versions", "migrations/versions"],

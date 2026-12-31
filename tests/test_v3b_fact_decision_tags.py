@@ -398,10 +398,10 @@ async def test_v3b_migration_0013_shape_idempotent_failclosed_and_downgrade(tmp_
     with sqlite3.connect(wrong_down_db) as c:
         names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert set(TAG_TABLES) <= names
-    assert profile_migration.ACCEPTED_SQLITE_SCHEMA_REVISIONS == frozenset({"0013"})
+    assert profile_migration.ACCEPTED_SQLITE_SCHEMA_REVISIONS == frozenset({"0014"})
     graph = ScriptDirectory.from_config(Config(str(PROD / "alembic.ini")))
-    assert graph.get_heads() == ["0013"]
-    assert "0013_fact_decision_tags.py" in {path.name for path in (PROD / "alembic/versions").glob("*.py")}
+    assert graph.get_heads() == ["0014"]
+    assert "0014_admin_audit.py" in {path.name for path in (PROD / "alembic/versions").glob("*.py")}
 @pytest.mark.asyncio
 async def test_v3b_registry_reuse_and_fact_decision_memberships(tmp_path):
     provider = _provider(tmp_path / "n2.db")

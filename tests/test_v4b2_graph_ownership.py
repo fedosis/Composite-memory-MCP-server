@@ -1462,13 +1462,13 @@ async def test_v4b2_rebuild_reindex_owned_graph_and_deferred_head_0012():
     assert schema_v1.schema_hash() == (
         "566f54db869829a6438f11d5d3ed24b20ace69062c8dea096f9220958da813b8"
     )
-    assert profile_migration.ACCEPTED_SQLITE_SCHEMA_REVISIONS == frozenset({"0013"})
+    assert profile_migration.ACCEPTED_SQLITE_SCHEMA_REVISIONS == frozenset({"0014"})
     assert ScriptDirectory.from_config(Config(str(root / "alembic.ini"))).get_heads() == [
-        "0013"
+        "0014"
     ]
     assert sorted(
         path.name for path in (root / "alembic/versions").glob("*.py")
-    )[-1] == "0013_fact_decision_tags.py"
-    assert not any((root / "alembic/versions").glob("0014*.py"))
-    assert not any((root / "migrations/versions").glob("0014*.py"))
+    )[-1] == "0014_admin_audit.py"
+    assert not any((root / "alembic/versions").glob("0015*.py"))
+    assert not any((root / "migrations/versions").glob("0015*.py"))
     assert len(list((root / "migrations/versions").glob("*.py"))) == 5

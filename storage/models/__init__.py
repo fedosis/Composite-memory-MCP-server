@@ -3,6 +3,7 @@
 from storage.base import Base
 
 # Import all models to register them with Base.metadata (for Alembic)
+from storage.models.admin_audit import AdminAuditORM  # noqa: F401, E402
 from storage.models.belief import BeliefORM, EvidenceORM  # noqa: F401, E402
 from storage.models.decision import DecisionORM  # noqa: F401, E402
 from storage.models.entity import EntityORM  # noqa: F401, E402
@@ -19,6 +20,7 @@ from storage.outbox import OutboxEntryORM  # noqa: F401, E402
 
 __all__ = [
     "Base",
+    "AdminAuditORM",
     "BeliefORM",
     "DecisionORM",
     "EntityORM",

@@ -416,7 +416,7 @@ def _write_v4b_snapshot(path: Path) -> None:
             lifecycle_state TEXT);
         CREATE TABLE skills (id TEXT PRIMARY KEY, purpose TEXT, steps TEXT, lifecycle_state TEXT);
         CREATE TABLE outbox_entries (id TEXT PRIMARY KEY, status TEXT, created_at TEXT);
-        INSERT INTO alembic_version VALUES ('0013');
+        INSERT INTO alembic_version VALUES ('0014');
         INSERT INTO facts VALUES ('f1', 'Widget', 'uses', 'Caddy', 's', 'active', 'direct:desk-a', 'known_identity');
         INSERT INTO facts VALUES ('f2', 'Common', 'uses', 'Thing', 's', 'active', NULL, 'legacy_label');
         INSERT INTO beliefs VALUES ('b1', 'Sky is blue', 0.8, 's', '["tag"]', 'active', NULL, 'legacy_label');
@@ -589,12 +589,12 @@ async def test_v4b_deferred_surfaces_and_head_0012_unchanged(monkeypatch):
     from memory_server.transports import mcp_stdio
 
     root = Path(__file__).resolve().parents[1]
-    assert profile_migration.ACCEPTED_SQLITE_SCHEMA_REVISIONS == frozenset({"0013"})
-    assert ScriptDirectory.from_config(Config(str(root / "alembic.ini"))).get_heads() == ["0013"]
+    assert profile_migration.ACCEPTED_SQLITE_SCHEMA_REVISIONS == frozenset({"0014"})
+    assert ScriptDirectory.from_config(Config(str(root / "alembic.ini"))).get_heads() == ["0014"]
     assert sorted(path.name for path in (root / "alembic/versions").glob("*.py"))[-1] == (
-        "0013_fact_decision_tags.py"
+        "0014_admin_audit.py"
     )
-    assert not any((root / "alembic/versions").glob("0014*.py"))
+    assert not any((root / "alembic/versions").glob("0015*.py"))
     assert _sha256(root / "tests/fixtures/runtime_contracts.json") == (
         "2ef6273139a33ac232c408a64ed3ee6ce34f07db994a654f9cf8d648da7dd00b"
     )
