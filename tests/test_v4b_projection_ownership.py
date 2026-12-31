@@ -641,17 +641,16 @@ async def test_v4b_deferred_surfaces_and_head_0012_unchanged(monkeypatch):
         def release_admitted(self, token):
             pass
 
+    from memory_server.runtime.errors import RuntimeNotReadyError
+
     monkeypatch.setattr(
-        mcp_stdio, "_runtime_or_raise",
+        mcp_stdio,
+        "_runtime_or_raise",
         lambda: SimpleNamespace(runtime=Runtime(), app=None),
     )
     token = mcp_stdio._request_identity.set(DirectCallerIdentity("direct:desk-a"))
     try:
-        payload = json.loads(await mcp_stdio.graph_search_tool(query="v4b"))
+        with pytest.raises(RuntimeNotReadyError):
+            await mcp_stdio.graph_search_tool(query="v4b")
     finally:
         mcp_stdio._request_identity.reset(token)
-    assert payload == {
-        "error": "E_PROJECTION_UNAVAILABLE",
-        "message": "E_PROJECTION_UNAVAILABLE: owner-scoped graph projection unavailable",
-        "hint": mcp_stdio.PROJECTION_MIGRATION_HINT,
-    }

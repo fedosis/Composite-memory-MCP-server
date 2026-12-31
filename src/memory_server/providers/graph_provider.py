@@ -121,6 +121,85 @@ def _charge_pair() -> None:
     _charge("pairs")
 
 
+OWNER_ATTRIBUTE = "owners"
+ALL_OWNERS_TOKEN = "all"
+UNCLASSIFIED_OWNER = "~unclassified"
+OWNER_FILTER_RAW_SCAN_LIMIT = 100_000
+
+
+def _owner_list_valid(value: Any) -> bool:
+    return (
+        type(value) is list
+        and bool(value)
+        and all(type(token) is str and bool(token) for token in value)
+    )
+
+
+def _owner_list(attributes: Any) -> list[str] | None:
+    if not isinstance(attributes, dict) or not _owner_list_valid(attributes.get(OWNER_ATTRIBUTE)):
+        return None
+    return list(attributes[OWNER_ATTRIBUTE])
+
+
+def owner_visible(attributes: Any, owner_scope: str | None) -> bool:
+    """True iff owner_scope is None or attributes['owners'] holds all/scope."""
+    if owner_scope is None:
+        return True
+    owners = _owner_list(attributes)
+    if owners is None:
+        return False
+    return ALL_OWNERS_TOKEN in owners or owner_scope in owners
+
+
+def owner_merge(attributes: dict[str, Any], token: str) -> list[str]:
+    """Return sorted-unique owners union; malformed/missing current owners -> []."""
+    owners = set(_owner_list(attributes) or ())
+    if type(token) is str and token:
+        owners.add(token)
+    return sorted(owners)
+
+
+def public_attributes(attributes: Any) -> dict[str, Any]:
+    """Shallow-copy caller-visible attributes with internal owners removed."""
+    if not isinstance(attributes, dict):
+        return {} if attributes is None else attributes
+    return {key: value for key, value in attributes.items() if key != OWNER_ATTRIBUTE}
+
+
+def graph_has_owner_metadata(graph: "SimpleGraph") -> bool:
+    """True iff any node or edge already carries a well-formed owners list."""
+    if any(_owner_list(node.attributes) is not None for node in graph._nodes.values()):
+        return True
+    return any(
+        _owner_list(edge.attributes) is not None
+        for targets in graph._edges.values()
+        for group in targets.values()
+        for edge in group
+    )
+
+
+def _node_visible(graph: "SimpleGraph", node_id: str, owner_scope: str | None) -> bool:
+    if owner_scope is None:
+        return True
+    node = graph._nodes.get(node_id)
+    return node is not None and owner_visible(node.attributes, owner_scope)
+
+
+def _edge_visible(graph: "SimpleGraph", edge: "GraphEdge", owner_scope: str | None) -> bool:
+    if owner_scope is None:
+        return True
+    if not isinstance(edge, GraphEdge) or not owner_visible(edge.attributes, owner_scope):
+        return False
+    return _node_visible(graph, edge.source_id, owner_scope) and _node_visible(
+        graph, edge.target_id, owner_scope
+    )
+
+
+def _charge_raw(dimension: str, raw: int) -> None:
+    if raw > OWNER_FILTER_RAW_SCAN_LIMIT:
+        raise GraphBudgetExceeded(dimension, OWNER_FILTER_RAW_SCAN_LIMIT, raw)
+
+
 @dataclass
 class GraphNode:
     """A node in the knowledge graph representing an entity."""
@@ -658,6 +737,44 @@ class SimpleGraph:
         self._persist_if_needed()
         return node
 
+    def supports_owner_filter(self) -> bool:
+        """True iff graph is empty or every node and edge has valid owners."""
+        if not self._nodes and not any(self._edges.values()):
+            return True
+        if any(_owner_list(node.attributes) is None for node in self._nodes.values()):
+            return False
+        return all(
+            _owner_list(edge.attributes) is not None
+            for targets in self._edges.values()
+            for group in targets.values()
+            for edge in group
+        )
+
+    def merge_node_owners(self, node_id: str, owner: str) -> None:
+        node = self._nodes.get(node_id)
+        if node is None:
+            raise KeyError(f"Node '{node_id}' not found")
+        node.attributes[OWNER_ATTRIBUTE] = owner_merge(node.attributes, owner)
+        if self._snapshot_path is not None:
+            self._journal.append(("merge_node_owners", node_id, owner))
+        self._persist_if_needed()
+
+    def merge_edge_owners(self, source_id: str, target_id: str, relation: str, owner: str) -> None:
+        matched = [
+            edge
+            for edge in self._edges.get(source_id, {}).get(target_id, ())
+            if edge.relation == relation
+        ]
+        if not matched:
+            raise KeyError(f"Edge {source_id}->{target_id} ({relation}) not found")
+        for edge in matched:
+            edge.attributes[OWNER_ATTRIBUTE] = owner_merge(edge.attributes, owner)
+        if self._snapshot_path is not None:
+            self._journal.append(
+                ("merge_edge_owners", source_id, target_id, relation, owner)
+            )
+        self._persist_if_needed()
+
     def get_node(self, id: str) -> Optional[GraphNode]:
         """Get a node by id.
 
@@ -691,12 +808,54 @@ class SimpleGraph:
             self._journal.append(("delete_node", id))
         self._persist_if_needed()
 
-    def get_all_nodes(self, *, scan_limit: int | None = None, partial: bool = False) -> list[GraphNode]:
+    def get_all_nodes(
+        self,
+        *,
+        scan_limit: int | None = None,
+        partial: bool = False,
+        owner_scope: str | None = None,
+    ) -> list[GraphNode]:
         """Get all nodes in the graph.
 
         Returns:
             List of all GraphNode objects.
         """
+        if owner_scope is not None:
+            raw = 0
+            visible_nodes: list[GraphNode] = []
+            for node in self._nodes.values():
+                raw += 1
+                _charge_raw("nodes", raw)
+                if not owner_visible(node.attributes, owner_scope):
+                    continue
+                visible_nodes.append(node)
+            if partial:
+                remaining = _remaining("nodes")
+                limit = scan_limit if scan_limit is not None else remaining
+                if limit is None:
+                    raise ValueError("partial graph scan requires a node budget")
+                nodes: list[GraphNode] = []
+                for node in islice(visible_nodes, max(0, limit)):
+                    _charge("nodes")
+                    nodes.append(node)
+                return nodes
+            if scan_limit is not None or _TRAVERSAL_BUDGET.get() is not None:
+                if scan_limit is not None and len(visible_nodes) > scan_limit:
+                    budget = _TRAVERSAL_BUDGET.get()
+                    used = budget.nodes if budget is not None else 0
+                    limit = budget.max_nodes if budget is not None else scan_limit
+                    raise GraphBudgetExceeded("nodes", limit, used + len(visible_nodes))
+                nodes = []
+                for node in visible_nodes:
+                    if scan_limit is not None and len(nodes) >= scan_limit:
+                        budget = _TRAVERSAL_BUDGET.get()
+                        limit = budget.max_nodes if budget is not None else scan_limit
+                        used = budget.nodes if budget is not None else len(nodes)
+                        raise GraphBudgetExceeded("nodes", limit, used + 1)
+                    _charge("nodes")
+                    nodes.append(node)
+                return nodes
+            return list(visible_nodes)
         if partial:
             remaining = _remaining("nodes")
             limit = scan_limit if scan_limit is not None else remaining
@@ -912,11 +1071,14 @@ class SimpleGraph:
         if target_id not in self._nodes:
             raise KeyError(f"Target node '{target_id}' not found")
 
+        owned = attributes or {}
+        if graph_has_owner_metadata(self) and not _owner_list_valid(owned.get(OWNER_ATTRIBUTE)):
+            owned = {**owned, OWNER_ATTRIBUTE: [UNCLASSIFIED_OWNER]}
         edge = GraphEdge(
             source_id=source_id,
             target_id=target_id,
             relation=relation,
-            attributes=attributes or {},
+            attributes=owned,
         )
 
         if source_id not in self._edges:
@@ -1126,6 +1288,7 @@ class SimpleGraph:
         bucket = graph._edges.get(s, {}).get(t, ())
         if len(bucket) > 16:
             raise error("RELATION_PROJECTION_LIMIT")
+        stamp = graph_has_owner_metadata(graph)
         missing = {ident: kind for ident, kind in ((s, sk), (t, tk)) if ident not in graph._nodes}
         retained = [edge for edge in bucket if edge.relation != k]
         count = (
@@ -1138,8 +1301,14 @@ class SimpleGraph:
             raise error("RELATION_PROJECTION_LIMIT")
         if live:
             for ident, kind in missing.items():
-                graph._nodes[ident] = GraphNode(ident, kind, "[MASKED]", {})
-            retained.append(GraphEdge(s, t, k, {"canonical": True}))
+                node_attributes = {OWNER_ATTRIBUTE: [UNCLASSIFIED_OWNER]} if stamp else {}
+                graph._nodes[ident] = GraphNode(ident, kind, "[MASKED]", node_attributes)
+            edge_attributes = (
+                {"canonical": True, OWNER_ATTRIBUTE: [UNCLASSIFIED_OWNER]}
+                if stamp
+                else {"canonical": True}
+            )
+            retained.append(GraphEdge(s, t, k, edge_attributes))
         if retained:
             graph._edges.setdefault(s, {})[t] = retained
         elif s in graph._edges:
@@ -1209,8 +1378,15 @@ class SimpleGraph:
 
     def _verify_relation_tuple(self, raw, s, t, k, live, sk, tk):
         matches = [e for e in raw["edges"] if (e["source_id"], e["target_id"], e["relation"]) == (s, t, k)]
-        if len(matches) != int(live) or (live and matches[0]["attributes"] != {"canonical": True}):
+        if len(matches) != int(live):
             raise self.StrictRelationProjectionError("RELATION_READBACK_FAILED")
+        if live:
+            edge_attributes = matches[0]["attributes"]
+            if edge_attributes not in (
+                {"canonical": True},
+                {"canonical": True, OWNER_ATTRIBUTE: [UNCLASSIFIED_OWNER]},
+            ):
+                raise self.StrictRelationProjectionError("RELATION_READBACK_FAILED")
         for ident, kind in ((s, sk), (t, tk)):
             node = raw["nodes"].get(ident)
             if (live and node is None) or (node is not None and node["type"] != kind):
@@ -1225,6 +1401,7 @@ class SimpleGraph:
         *,
         edge_limit: int | None = None,
         partial: bool = False,
+        owner_scope: str | None = None,
     ) -> list[tuple[GraphNode, GraphEdge]]:
         """Get all neighbors of a node, optionally filtered by relation.
 
@@ -1235,6 +1412,42 @@ class SimpleGraph:
         Returns:
             List of (neighbor_node, edge) tuples.
         """
+        if owner_scope is not None:
+            if node_id not in self._nodes or not _node_visible(self, node_id, owner_scope):
+                return []
+            if edge_limit is not None or _TRAVERSAL_BUDGET.get() is not None:
+                return self._get_neighbors_bounded(
+                    node_id, relation, edge_limit, partial=partial, owner_scope=owner_scope
+                )
+            neighbors: list[tuple[GraphNode, GraphEdge]] = []
+            raw = 0
+            if node_id in self._edges:
+                for target_id, edges in self._edges[node_id].items():
+                    for edge in edges:
+                        raw += 1
+                        _charge_raw("edges", raw)
+                        if relation is not None and edge.relation != relation:
+                            continue
+                        if not _edge_visible(self, edge, owner_scope):
+                            continue
+                        target_node = self._nodes.get(target_id)
+                        if target_node is not None:
+                            neighbors.append((target_node, edge))
+            for source_id, targets in self._edges.items():
+                if source_id == node_id:
+                    continue
+                if node_id in targets:
+                    for edge in targets[node_id]:
+                        raw += 1
+                        _charge_raw("edges", raw)
+                        if relation is not None and edge.relation != relation:
+                            continue
+                        if not _edge_visible(self, edge, owner_scope):
+                            continue
+                        source_node = self._nodes.get(source_id)
+                        if source_node is not None:
+                            neighbors.append((source_node, edge))
+            return neighbors
         if edge_limit is not None or _TRAVERSAL_BUDGET.get() is not None:
             return self._get_neighbors_bounded(node_id, relation, edge_limit, partial=partial)
         if node_id not in self._nodes:
@@ -1269,16 +1482,39 @@ class SimpleGraph:
         edge_limit: int | None,
         *,
         partial: bool = False,
+        owner_scope: str | None = None,
     ) -> list[tuple[GraphNode, GraphEdge]]:
         if partial:
-            return self._get_neighbors_partial(node_id, relation, edge_limit)
+            return self._get_neighbors_partial(node_id, relation, edge_limit, owner_scope=owner_scope)
         if node_id not in self._nodes:
             return []
         neighbors: list[tuple[GraphNode, GraphEdge]] = []
         inspected = 0
+        raw = 0
 
         def inspect(edge: GraphEdge, neighbor_id: str) -> None:
-            nonlocal inspected
+            nonlocal inspected, raw
+            if owner_scope is not None:
+                raw += 1
+                _charge_raw("edges", raw)
+                if not isinstance(edge, GraphEdge):
+                    return
+                neighbor_node = self._nodes.get(neighbor_id)
+                if not _edge_visible(self, edge, owner_scope):
+                    return
+                if neighbor_node is None or not owner_visible(neighbor_node.attributes, owner_scope):
+                    return
+                inspected += 1
+                if edge_limit is not None and inspected > edge_limit:
+                    budget = _TRAVERSAL_BUDGET.get()
+                    used = budget.edges if budget is not None else inspected - 1
+                    limit = budget.max_edges if budget is not None else edge_limit
+                    raise GraphBudgetExceeded("edges", limit, used + 1)
+                _charge("edges")
+                if relation is not None and edge.relation != relation:
+                    return
+                neighbors.append((neighbor_node, edge))
+                return
             inspected += 1
             if edge_limit is not None and inspected > edge_limit:
                 budget = _TRAVERSAL_BUDGET.get()
@@ -1307,8 +1543,72 @@ class SimpleGraph:
         return neighbors
 
     def _get_neighbors_partial(
-        self, node_id: str, relation: str | None, edge_limit: int | None
+        self,
+        node_id: str,
+        relation: str | None,
+        edge_limit: int | None,
+        *,
+        owner_scope: str | None = None,
     ) -> list[tuple[GraphNode, GraphEdge]]:
+        if owner_scope is not None:
+            if node_id not in self._nodes or not _node_visible(self, node_id, owner_scope):
+                return []
+            neighbors: list[tuple[GraphNode, GraphEdge]] = []
+            inspected = 0
+            raw = 0
+
+            def visible_charged(items):
+                nonlocal inspected
+                iterator = iter(items)
+                while (edge_limit is None or inspected < edge_limit) and _remaining("edges") != 0:
+                    try:
+                        item = next(iterator)
+                    except StopIteration:
+                        return
+                    _charge("edges")
+                    inspected += 1
+                    yield item
+
+            outgoing: list[tuple[str, list[GraphEdge]]] = []
+            for target_id, edges in self._edges.get(node_id, {}).items():
+                raw += 1
+                _charge_raw("edges", raw)
+                visible_edges: list[GraphEdge] = []
+                for edge in edges:
+                    raw += 1
+                    _charge_raw("edges", raw)
+                    if isinstance(edge, GraphEdge) and _edge_visible(self, edge, owner_scope):
+                        visible_edges.append(edge)
+                if visible_edges:
+                    outgoing.append((target_id, visible_edges))
+            incoming: list[tuple[str, list[GraphEdge]]] = []
+            for source_id, targets in self._edges.items():
+                if source_id == node_id:
+                    continue
+                if node_id in targets:
+                    raw += 1
+                    _charge_raw("edges", raw)
+                    visible_edges = []
+                    for edge in targets[node_id]:
+                        raw += 1
+                        _charge_raw("edges", raw)
+                        if isinstance(edge, GraphEdge) and _edge_visible(self, edge, owner_scope):
+                            visible_edges.append(edge)
+                    if visible_edges:
+                        incoming.append((source_id, visible_edges))
+            for target_id, edges in visible_charged(outgoing):
+                for edge in visible_charged(edges):
+                    if relation is None or edge.relation == relation:
+                        neighbors.append((self._nodes[target_id], edge))
+                    if (edge_limit is not None and inspected >= edge_limit) or _remaining("edges") == 0:
+                        return neighbors
+            for source_id, targets in visible_charged(incoming):
+                for edge in visible_charged(targets):
+                    if relation is None or edge.relation == relation:
+                        neighbors.append((self._nodes[source_id], edge))
+                    if (edge_limit is not None and inspected >= edge_limit) or _remaining("edges") == 0:
+                        return neighbors
+            return neighbors
         if node_id not in self._nodes:
             return []
         neighbors: list[tuple[GraphNode, GraphEdge]] = []
@@ -1360,6 +1660,7 @@ class SimpleGraph:
         max_depth: int = 4,
         *,
         node_limit: int | None = None,
+        owner_scope: str | None = None,
     ) -> list[list[GraphNode]]:
         """Find all simple paths between two nodes up to max_depth.
 
@@ -1380,6 +1681,47 @@ class SimpleGraph:
             List of simple paths, where each path is a list of GraphNode
             objects ordered from source to target.
         """
+        if owner_scope is not None:
+            if source_id not in self._nodes or target_id not in self._nodes:
+                return []
+            if not _node_visible(self, source_id, owner_scope) or not _node_visible(
+                self, target_id, owner_scope
+            ):
+                return []
+            if node_limit is not None or _TRAVERSAL_BUDGET.get() is not None:
+                return self._find_path_bounded(
+                    source_id, target_id, max_depth, node_limit, owner_scope=owner_scope
+                )
+            if source_id == target_id:
+                return [[self._nodes[source_id]]]
+            queue: deque[tuple[str, tuple[str, ...]]] = deque([(source_id, (source_id,))])
+            paths: list[list[GraphNode]] = []
+            raw = 0
+            while queue:
+                current, path = queue.popleft()
+                if len(path) - 1 >= max_depth:
+                    continue
+                for target_id_candidate, entries in self._edges.get(current, {}).items():
+                    if target_id_candidate in path:
+                        continue
+                    visible_edge = False
+                    for edge in entries:
+                        raw += 1
+                        _charge_raw("edges", raw)
+                        if _edge_visible(self, edge, owner_scope):
+                            visible_edge = True
+                    if not visible_edge:
+                        continue
+                    if target_id_candidate not in self._nodes or not _node_visible(
+                        self, target_id_candidate, owner_scope
+                    ):
+                        continue
+                    new_path = path + (target_id_candidate,)
+                    if target_id_candidate == target_id:
+                        paths.append([self._nodes[nid] for nid in new_path])
+                    elif len(new_path) - 1 < max_depth:
+                        queue.append((target_id_candidate, new_path))
+            return paths
         if node_limit is not None or _TRAVERSAL_BUDGET.get() is not None:
             return self._find_path_bounded(source_id, target_id, max_depth, node_limit)
 
@@ -1417,7 +1759,67 @@ class SimpleGraph:
         target_id: str,
         max_depth: int,
         node_limit: int | None,
+        *,
+        owner_scope: str | None = None,
     ) -> list[list[GraphNode]]:
+        if owner_scope is not None:
+            if source_id not in self._nodes or target_id not in self._nodes:
+                return []
+            if not _node_visible(self, source_id, owner_scope) or not _node_visible(
+                self, target_id, owner_scope
+            ):
+                return []
+            budget = _TRAVERSAL_BUDGET.get()
+            if budget is None:
+                with _bounded_traversal(node_limit, 1000, 100, max_depth):
+                    return self._find_path_bounded(
+                        source_id, target_id, max_depth, node_limit, owner_scope=owner_scope
+                    )
+
+            local_nodes = 0
+            raw = 0
+
+            def charge_node() -> None:
+                nonlocal local_nodes
+                if node_limit is not None and local_nodes >= node_limit:
+                    raise GraphBudgetExceeded("nodes", budget.max_nodes, budget.nodes + 1)
+                local_nodes += 1
+                _charge("nodes")
+
+            charge_node()
+            if source_id == target_id:
+                return [[self._nodes[source_id]]]
+            queue: deque[tuple[str, tuple[str, ...]]] = deque([(source_id, (source_id,))])
+            paths: list[list[GraphNode]] = []
+            while queue:
+                current, path = queue.popleft()
+                depth = len(path) - 1
+                for candidate, entries in self._edges.get(current, {}).items():
+                    eligible = (
+                        candidate not in path
+                        and candidate in self._nodes
+                        and _node_visible(self, candidate, owner_scope)
+                    )
+                    charged_node = False
+                    for _edge in entries:
+                        raw += 1
+                        _charge_raw("edges", raw)
+                        if not eligible or not _edge_visible(self, _edge, owner_scope):
+                            continue
+                        if not charged_node:
+                            charge_node()
+                            charged_node = True
+                        _charge("edges")
+                        if depth >= max_depth:
+                            raise GraphBudgetExceeded("depth", max_depth, max_depth + 1)
+                    if not charged_node:
+                        continue
+                    new_path = path + (candidate,)
+                    if candidate == target_id:
+                        paths.append([self._nodes[nid] for nid in new_path])
+                    else:
+                        queue.append((candidate, new_path))
+            return paths
         if source_id not in self._nodes or target_id not in self._nodes:
             return []
         budget = _TRAVERSAL_BUDGET.get()
@@ -1474,7 +1876,7 @@ class SimpleGraph:
         """
         return [n for n in self._nodes.values() if n.type == type]
 
-    def search_by_relation(self, relation: str) -> list[GraphEdge]:
+    def search_by_relation(self, relation: str, *, owner_scope: str | None = None) -> list[GraphEdge]:
         """Find all edges with a given relation.
 
         Args:
@@ -1484,6 +1886,16 @@ class SimpleGraph:
             List of matching GraphEdge objects.
         """
         edges: list[GraphEdge] = []
+        if owner_scope is not None:
+            raw = 0
+            for targets in self._edges.values():
+                for edge_list in targets.values():
+                    for edge in edge_list:
+                        raw += 1
+                        _charge_raw("edges", raw)
+                        if edge.relation == relation and _edge_visible(self, edge, owner_scope):
+                            edges.append(edge)
+            return edges
         for targets in self._edges.values():
             for edge_list in targets.values():
                 for edge in edge_list:
@@ -1999,6 +2411,29 @@ class SimpleGraph:
                 graph.delete_edge(source_id, target_id)
         elif kind == "reconcile_claim_relation":
             self._apply_claim_relation(graph, op)
+        elif kind == "merge_node_owners":
+            _, node_id, owner = op
+            node = graph._nodes.get(node_id)
+            if node is None:
+                logger.warning("Dropping pending node owner merge: %s removed concurrently", node_id)
+            else:
+                node.attributes[OWNER_ATTRIBUTE] = owner_merge(node.attributes, owner)
+        elif kind == "merge_edge_owners":
+            _, source_id, target_id, relation, owner = op
+            matched = [
+                edge
+                for edge in graph._edges.get(source_id, {}).get(target_id, ())
+                if edge.relation == relation
+            ]
+            if not matched:
+                logger.warning(
+                    "Dropping pending edge owner merge %s->%s (%s): edge removed concurrently",
+                    source_id,
+                    target_id,
+                    relation,
+                )
+            for edge in matched:
+                edge.attributes[OWNER_ATTRIBUTE] = owner_merge(edge.attributes, owner)
 
     def _write_snapshot(self, snapshot_path: Path) -> bool:
         """Atomically write the current state to *snapshot_path*.

@@ -246,32 +246,53 @@ def _node_id(router: GraphRouter, prefix: str, value: str) -> str:
 
 def build_shared_projection_graph(records: Sequence[CanonicalProjectionRecord]) -> SimpleGraph:
     """Build graph projections in pinned two phases without inventing nodes."""
+    from storage.outbox import projection_owner_value
+
     router = GraphRouter(graph=SimpleGraph())
     ordered = sorted((record for record in records if is_eligible(record)), key=lambda r: (r.record_type, r.record_id))
     facts = [r for r in ordered if r.record_type == "fact"]
     decisions = [r for r in ordered if r.record_type == "decision"]
     skills = [r for r in ordered if r.record_type == "skill"]
+    node_owners: dict[str, set[str]] = {}
+
+    def record_owner(record: CanonicalProjectionRecord) -> str:
+        if record.record_type == "skill":
+            return "~unclassified"
+        payload = record.payload
+        return projection_owner_value(payload.get("owner"), payload.get("creator_kind"))
+
+    def add_node_owner(node_id: str, token: str) -> None:
+        node_owners.setdefault(node_id, set()).add(token)
+
     for record in facts:
         payload = record.payload
+        token = record_owner(record)
         for name in (payload["subject"], payload["object"]):
             node_id = router._to_node_id(str(name))
+            add_node_owner(node_id, token)
             if router.graph.get_node(node_id) is None:
                 router.graph.add_node(id=node_id, type="entity", name=str(name))
     for record in decisions:
         payload = record.payload
+        token = record_owner(record)
         node_id = _node_id(router, "decision-", str(payload["choice"]))
+        add_node_owner(node_id, token)
         if router.graph.get_node(node_id) is None:
             router.graph.add_node(
                 id=node_id, type="decision", name=str(payload["choice"]), attributes={"reason": payload["reason"]}
             )
     for record in skills:
         payload = record.payload
+        token = record_owner(record)
         node_id = _node_id(router, "skill-", str(payload["purpose"]))
+        add_node_owner(node_id, token)
         if router.graph.get_node(node_id) is None:
             router.graph.add_node(
                 id=node_id, type="skill", name=str(payload["purpose"]), attributes={"steps": payload["steps"]}
             )
+
     seen: set[tuple[str, str, str]] = set()
+    edge_owners: dict[tuple[str, str, str], set[str]] = {}
     for record in facts:
         payload = record.payload
         key = (
@@ -279,19 +300,29 @@ def build_shared_projection_graph(records: Sequence[CanonicalProjectionRecord]) 
             router._to_node_id(str(payload["object"])),
             str(payload["predicate"]),
         )
+        edge_owners.setdefault(key, set()).add(record_owner(record))
         if key not in seen:
             seen.add(key)
             router.graph.add_edge(*key)
     for record in decisions:
         payload = record.payload
-        key = (
-            _node_id(router, "decision-", str(payload["choice"])),
-            router._to_node_id(str(payload["context"])),
-            "decides",
-        )
-        if key not in seen and router.graph.get_node(key[1]) is not None:
-            seen.add(key)
-            router.graph.add_edge(*key)
+        decision_id = _node_id(router, "decision-", str(payload["choice"]))
+        target_id = router._to_node_id(str(payload["context"]))
+        if router.graph.get_node(target_id) is not None:
+            token = record_owner(record)
+            add_node_owner(target_id, token)
+            key = (decision_id, target_id, "decides")
+            edge_owners.setdefault(key, set()).add(token)
+            if key not in seen:
+                seen.add(key)
+                router.graph.add_edge(*key)
+
+    for node in router.graph.get_all_nodes():
+        node.attributes["owners"] = sorted(node_owners.get(node.id, set()) or {"~unclassified"})
+    for (source_id, target_id, relation), tokens in edge_owners.items():
+        for edge in router.graph._edges.get(source_id, {}).get(target_id, ()):
+            if edge.relation == relation:
+                edge.attributes["owners"] = sorted(tokens)
     return router.graph
 
 

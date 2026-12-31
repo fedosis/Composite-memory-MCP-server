@@ -12,7 +12,13 @@ import logging
 from typing import Any
 
 from memory_server.providers import graph_provider as _graph_provider
-from memory_server.providers.graph_provider import GraphBudgetExceeded, SimpleGraph
+from memory_server.providers.graph_provider import (
+    OWNER_ATTRIBUTE,
+    UNCLASSIFIED_OWNER,
+    GraphBudgetExceeded,
+    SimpleGraph,
+    public_attributes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,9 +55,25 @@ class GraphRouter:
         self._graph = graph
         self._max_path_depth = max_path_depth
 
+    def supports_owner_filter(self) -> bool:
+        probe = getattr(self._graph, "supports_owner_filter", None)
+        if not callable(probe):
+            return False
+        try:
+            return probe() is True
+        except Exception:
+            return False
+
+    def _owner_token(self, owner: str | None) -> str | None:
+        if owner is not None:
+            return owner
+        if self.supports_owner_filter():
+            return UNCLASSIFIED_OWNER
+        return None
+
     # --- Entity extraction ---
 
-    def _extract_entities(self, text: str) -> list[dict[str, Any]]:
+    def _extract_entities(self, text: str, *, owner_scope: str | None = None) -> list[dict[str, Any]]:
         """Extract potential entity references from query text.
 
         Matches against known entity names (case-insensitive) in the graph.
@@ -67,21 +89,26 @@ class GraphRouter:
         text_lower = text.lower().strip()
 
         matched: list[dict[str, Any]] = []
-        for node in self._graph.get_all_nodes():
+        nodes = (
+            self._graph.get_all_nodes()
+            if owner_scope is None
+            else self._graph.get_all_nodes(owner_scope=owner_scope)
+        )
+        for node in nodes:
             if node.name.lower() in text_lower or node.id.lower() in text_lower:
                 matched.append(
                     {
                         "id": node.id,
                         "name": node.name,
                         "type": node.type,
-                        "attributes": node.attributes,
+                        "attributes": public_attributes(node.attributes),
                     }
                 )
         return matched
 
     # --- Query ---
 
-    def query(self, text: str) -> dict[str, Any]:
+    def query(self, text: str, *, owner_scope: str | None = None) -> dict[str, Any]:
         """Query the graph for entity relations.
 
         Steps:
@@ -101,7 +128,7 @@ class GraphRouter:
         if not text or not text.strip():
             return {"entities": [], "relations": [], "paths": []}
 
-        entities = self._extract_entities(text)
+        entities = self._extract_entities(text, owner_scope=owner_scope)
         if not entities:
             return {"entities": [], "relations": [], "paths": []}
 
@@ -109,7 +136,11 @@ class GraphRouter:
         relations: list[dict[str, Any]] = []
         seen_rel: set[str] = set()
         for entity in entities:
-            neighbors = self._graph.get_neighbors(entity["id"])
+            neighbors = (
+                self._graph.get_neighbors(entity["id"])
+                if owner_scope is None
+                else self._graph.get_neighbors(entity["id"], owner_scope=owner_scope)
+            )
             for neighbor_node, edge in neighbors:
                 rel_key = f"{edge.source_id}:{edge.target_id}:{edge.relation}"
                 if rel_key not in seen_rel:
@@ -130,11 +161,19 @@ class GraphRouter:
         if len(entities) >= 2:
             for i in range(len(entities)):
                 for j in range(i + 1, len(entities)):
-                    found_paths = self._graph.find_path(
-                        entities[i]["id"],
-                        entities[j]["id"],
-                        max_depth=self._max_path_depth,
-                    )
+                    if owner_scope is None:
+                        found_paths = self._graph.find_path(
+                            entities[i]["id"],
+                            entities[j]["id"],
+                            max_depth=self._max_path_depth,
+                        )
+                    else:
+                        found_paths = self._graph.find_path(
+                            entities[i]["id"],
+                            entities[j]["id"],
+                            max_depth=self._max_path_depth,
+                            owner_scope=owner_scope,
+                        )
                     for p in found_paths:
                         paths.append([{"id": n.id, "name": n.name, "type": n.type} for n in p])
 
@@ -153,6 +192,7 @@ class GraphRouter:
         max_pairs: int,
         max_depth: int,
         partial: bool = False,
+        owner_scope: str | None = None,
     ) -> dict[str, Any]:
         """Run the opt-in cumulative-budget graph traversal."""
         limits = (
@@ -168,17 +208,21 @@ class GraphRouter:
                 raise GraphBudgetExceeded(dimension, hard_cap, value)
 
         with _graph_provider._bounded_traversal(max_nodes, max_edges, max_pairs, max_depth):
-            entities = self._extract_entities_bounded(text, partial=partial)
+            entities = self._extract_entities_bounded(
+                text, partial=partial, owner_scope=owner_scope
+            )
             relations: list[dict[str, Any]] = []
             seen_rel: set[str] = set()
             for entity in entities:
                 if partial and _graph_provider._remaining("edges") == 0:
                     break
-                neighbors = self._graph.get_neighbors(
-                    entity["id"],
-                    edge_limit=_graph_provider._remaining("edges"),
-                    partial=partial,
-                )
+                neighbor_kwargs: dict[str, Any] = {
+                    "edge_limit": _graph_provider._remaining("edges"),
+                    "partial": partial,
+                }
+                if owner_scope is not None:
+                    neighbor_kwargs["owner_scope"] = owner_scope
+                neighbors = self._graph.get_neighbors(entity["id"], **neighbor_kwargs)
                 for neighbor_node, edge in neighbors:
                     if not all(
                         type(getattr(edge, field, None)) is str and getattr(edge, field)
@@ -207,23 +251,36 @@ class GraphRouter:
                 for i in range(len(entities)):
                     for j in range(i + 1, len(entities)):
                         _graph_provider._charge_pair()
+                        path_kwargs: dict[str, Any] = {
+                            "max_depth": max_depth,
+                            "node_limit": _graph_provider._remaining("nodes"),
+                        }
+                        if owner_scope is not None:
+                            path_kwargs["owner_scope"] = owner_scope
                         found_paths = self._graph.find_path(
                             entities[i]["id"],
                             entities[j]["id"],
-                            max_depth=max_depth,
-                            node_limit=_graph_provider._remaining("nodes"),
+                            **path_kwargs,
                         )
                         for path in found_paths:
                             paths.append([{"id": node.id, "name": node.name, "type": node.type} for node in path])
 
             return {"entities": entities, "relations": relations, "paths": paths}
 
-    def _extract_entities_bounded(self, text: str, *, partial: bool = False) -> list[dict[str, Any]]:
+    def _extract_entities_bounded(
+        self, text: str, *, partial: bool = False, owner_scope: str | None = None
+    ) -> list[dict[str, Any]]:
         if partial and (not text or not text.strip()):
             return []
         text_lower = text.lower().strip()
         matched: list[dict[str, Any]] = []
-        for node in self._graph.get_all_nodes(scan_limit=_graph_provider._remaining("nodes"), partial=partial):
+        node_kwargs: dict[str, Any] = {
+            "scan_limit": _graph_provider._remaining("nodes"),
+            "partial": partial,
+        }
+        if owner_scope is not None:
+            node_kwargs["owner_scope"] = owner_scope
+        for node in self._graph.get_all_nodes(**node_kwargs):
             if (
                 type(getattr(node, "name", None)) is not str
                 or not node.name
@@ -239,7 +296,7 @@ class GraphRouter:
                         "id": node.id,
                         "name": node.name,
                         "type": node.type,
-                        "attributes": node.attributes,
+                        "attributes": public_attributes(node.attributes),
                     }
                 )
         return matched
@@ -251,6 +308,8 @@ class GraphRouter:
         subject: str,
         predicate: str,
         object: str,
+        *,
+        owner: str | None = None,
     ) -> None:
         """Sync an extracted fact into the graph.
 
@@ -262,31 +321,43 @@ class GraphRouter:
             predicate: Relation/predicate.
             object: Object entity name.
         """
+        token = self._owner_token(owner)
         subj_id = self._to_node_id(subject)
         obj_id = self._to_node_id(object)
 
         # Add or skip existing nodes
-        if self._graph.get_node(subj_id) is None:
-            self._graph.add_node(
-                id=subj_id,
-                type="entity",
-                name=subject,
-            )
-        if self._graph.get_node(obj_id) is None:
-            self._graph.add_node(
-                id=obj_id,
-                type="entity",
-                name=object,
-            )
+        for node_id, name in ((subj_id, subject), (obj_id, object)):
+            if self._graph.get_node(node_id) is None:
+                if token is None:
+                    self._graph.add_node(id=node_id, type="entity", name=name)
+                else:
+                    self._graph.add_node(
+                        id=node_id,
+                        type="entity",
+                        name=name,
+                        attributes={OWNER_ATTRIBUTE: [token]},
+                    )
+            elif token is not None:
+                self._graph.merge_node_owners(node_id, token)
 
         # Add edge if it doesn't exist
         existing = self._graph.get_edge(subj_id, obj_id, relation=predicate)
         if existing is None:
-            self._graph.add_edge(
-                source_id=subj_id,
-                target_id=obj_id,
-                relation=predicate,
-            )
+            if token is None:
+                self._graph.add_edge(
+                    source_id=subj_id,
+                    target_id=obj_id,
+                    relation=predicate,
+                )
+            else:
+                self._graph.add_edge(
+                    source_id=subj_id,
+                    target_id=obj_id,
+                    relation=predicate,
+                    attributes={OWNER_ATTRIBUTE: [token]},
+                )
+        elif token is not None:
+            self._graph.merge_edge_owners(subj_id, obj_id, predicate, token)
 
     def sync_facts_batch(self, triples: list[dict[str, Any]]) -> None:
         """Sync a batch of facts into the graph with a single snapshot write.
@@ -323,6 +394,23 @@ class GraphRouter:
                 logger.warning("sync_facts_batch rejected invalid triple")
                 raise ValueError(f"invalid triple in sync_facts_batch: {triple!r}")
 
+        capable = self.supports_owner_filter()
+        node_owners: dict[str, set[str]] = {}
+        edge_owners: dict[tuple[str, str, str], set[str]] = {}
+        for triple in triples:
+            if capable:
+                raw_owner = triple.get("owner")
+                token = raw_owner if type(raw_owner) is str and raw_owner else UNCLASSIFIED_OWNER
+            else:
+                token = None
+            subj_id = self._to_node_id(triple.get("subject", ""))
+            obj_id = self._to_node_id(triple.get("object", ""))
+            relation = triple.get("predicate", "")
+            if token is not None:
+                node_owners.setdefault(subj_id, set()).add(token)
+                node_owners.setdefault(obj_id, set()).add(token)
+                edge_owners.setdefault((subj_id, obj_id, relation), set()).add(token)
+
         # Collect unique node ids/names up front.
         pending_nodes: dict[str, str] = {}
         for triple in triples:
@@ -334,8 +422,20 @@ class GraphRouter:
         with self._graph.suspend_persistence():
             # One pass to determine which nodes already exist, then add the rest.
             for nid, name in pending_nodes.items():
+                tokens = node_owners.get(nid)
                 if self._graph.get_node(nid) is None:
-                    self._graph.add_node(id=nid, type="entity", name=name)
+                    if tokens:
+                        self._graph.add_node(
+                            id=nid,
+                            type="entity",
+                            name=name,
+                            attributes={OWNER_ATTRIBUTE: sorted(tokens)},
+                        )
+                    else:
+                        self._graph.add_node(id=nid, type="entity", name=name)
+                elif tokens:
+                    for token in sorted(tokens):
+                        self._graph.merge_node_owners(nid, token)
 
             # Add edges, deduped by (source_id, target_id, relation).
             seen: set[tuple[str, str, str]] = set()
@@ -347,12 +447,24 @@ class GraphRouter:
                 if key in seen:
                     continue
                 seen.add(key)
+                tokens = edge_owners.get(key)
                 if self._graph.get_edge(source_id, target_id, relation=relation) is None:
-                    self._graph.add_edge(
-                        source_id=source_id,
-                        target_id=target_id,
-                        relation=relation,
-                    )
+                    if tokens:
+                        self._graph.add_edge(
+                            source_id=source_id,
+                            target_id=target_id,
+                            relation=relation,
+                            attributes={OWNER_ATTRIBUTE: sorted(tokens)},
+                        )
+                    else:
+                        self._graph.add_edge(
+                            source_id=source_id,
+                            target_id=target_id,
+                            relation=relation,
+                        )
+                elif tokens:
+                    for token in sorted(tokens):
+                        self._graph.merge_edge_owners(source_id, target_id, relation, token)
 
             # Single disk write for the whole batch. Inside the with-block on
             # purpose: if save_snapshot raises, suspend_persistence rolls the
@@ -366,6 +478,8 @@ class GraphRouter:
         choice: str,
         reason: str,
         entities: list[str],
+        *,
+        owner: str | None = None,
     ) -> None:
         """Sync an extracted decision into the graph.
 
@@ -376,31 +490,51 @@ class GraphRouter:
             reason: Decision reason.
             entities: List of entity names mentioned in the decision.
         """
+        token = self._owner_token(owner)
         decision_id = self._to_node_id(f"decision-{choice}")
         if self._graph.get_node(decision_id) is None:
+            attributes = {"reason": reason}
+            if token is not None:
+                attributes[OWNER_ATTRIBUTE] = [token]
             self._graph.add_node(
                 id=decision_id,
                 type="decision",
                 name=choice,
-                attributes={"reason": reason},
+                attributes=attributes,
             )
+        elif token is not None:
+            self._graph.merge_node_owners(decision_id, token)
 
         # Link to mentioned entities
         for entity_name in entities:
             entity_id = self._to_node_id(entity_name)
             if self._graph.get_node(entity_id) is not None:
+                if token is not None:
+                    self._graph.merge_node_owners(entity_id, token)
                 existing = self._graph.get_edge(decision_id, entity_id)
                 if existing is None:
-                    self._graph.add_edge(
-                        source_id=decision_id,
-                        target_id=entity_id,
-                        relation="decides",
-                    )
+                    if token is None:
+                        self._graph.add_edge(
+                            source_id=decision_id,
+                            target_id=entity_id,
+                            relation="decides",
+                        )
+                    else:
+                        self._graph.add_edge(
+                            source_id=decision_id,
+                            target_id=entity_id,
+                            relation="decides",
+                            attributes={OWNER_ATTRIBUTE: [token]},
+                        )
+                elif token is not None:
+                    self._graph.merge_edge_owners(decision_id, entity_id, "decides", token)
 
     def sync_skill(
         self,
         purpose: str,
         steps: list[str],
+        *,
+        owner: str | None = None,
     ) -> None:
         """Sync an extracted skill into the graph.
 
@@ -410,14 +544,20 @@ class GraphRouter:
             purpose: Skill purpose description.
             steps: List of steps for the skill.
         """
+        token = self._owner_token(owner)
         skill_id = self._to_node_id(f"skill-{purpose}")
         if self._graph.get_node(skill_id) is None:
+            attributes = {"steps": steps}
+            if token is not None:
+                attributes[OWNER_ATTRIBUTE] = [token]
             self._graph.add_node(
                 id=skill_id,
                 type="skill",
                 name=purpose,
-                attributes={"steps": steps},
+                attributes=attributes,
             )
+        elif token is not None:
+            self._graph.merge_node_owners(skill_id, token)
 
     # --- Graph access ---
 

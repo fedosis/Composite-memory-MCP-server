@@ -13,6 +13,7 @@ result set.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
@@ -26,6 +27,7 @@ from memory_server.providers.embedding_provider import (
     EmbeddingProvider,
 )
 from memory_server.providers.graph_provider import SimpleGraph
+from memory_server.router.embedding_router import _owner_scope_filter
 from memory_server.router.graph_router import GraphRouter
 from memory_server.router.ranking import RankMerger, RankResult
 from memory_server.router.rules import RoutingRuleSet
@@ -227,6 +229,50 @@ class HybridRouter:
         # Legacy compositions omit FTS; daemon composition supplies it explicitly.
         self._fts_provider = fts_provider
 
+    @staticmethod
+    def _accepts_owner_scope(function: Any) -> bool:
+        try:
+            parameters = inspect.signature(function).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        return any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            or (
+                parameter.name == "owner_scope"
+                and parameter.kind
+                in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            )
+            for parameter in parameters
+        )
+
+    async def _require_owner_capable(self, owner_scope: str) -> None:
+        vector_probe = getattr(self._vector_provider, "supports_owner_filter", None)
+        if not callable(vector_probe):
+            raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
+        try:
+            vector_ok = vector_probe(self._collection)
+            if inspect.isawaitable(vector_ok):
+                vector_ok = await vector_ok
+        except Exception:
+            vector_ok = False
+        if not vector_ok:
+            raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
+        graph_probe = getattr(self._graph_router, "supports_owner_filter", None)
+        if not callable(graph_probe):
+            raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
+        try:
+            graph_ok = graph_probe()
+            if inspect.isawaitable(graph_ok):
+                graph_ok = await graph_ok
+        except Exception:
+            graph_ok = False
+        if not graph_ok:
+            raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
+        if self._fts_provider is not None:
+            fts_search = getattr(self._fts_provider, "search_facts", None)
+            if not callable(fts_search) or not self._accepts_owner_scope(fts_search):
+                raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
+
     @property
     def fts_provider(self):
         """Get the FTS search provider (set externally)."""
@@ -265,7 +311,7 @@ class HybridRouter:
               - total: total unique results
         """
         if owner_scope is not None:
-            raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
+            await self._require_owner_capable(owner_scope)
         if type(top_k) is not int or not 1 <= top_k <= 100:
             return {"error": "E_VALIDATION"}
         if not query or not query.strip():
@@ -423,7 +469,7 @@ class HybridRouter:
             Unified ranked list of RankResult, deduplicated and sorted.
         """
         if owner_scope is not None:
-            raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR)
+            await self._require_owner_capable(owner_scope)
         candidate_limit = min(100, 2 * top_k)
         saw_oversized = False
         fts_results: list[RankResult] = []
@@ -433,7 +479,12 @@ class HybridRouter:
         # FTS keyword search (if provider is configured)
         if self._fts_provider is not None:
             try:
-                facts = await self._fts_provider.search_facts(text=query, limit=candidate_limit)
+                if owner_scope is None:
+                    facts = await self._fts_provider.search_facts(text=query, limit=candidate_limit)
+                else:
+                    facts = await self._fts_provider.search_facts(
+                        text=query, limit=candidate_limit, owner_scope=owner_scope
+                    )
                 if len(facts) > candidate_limit:
                     raise ValueError("FTS adapter exceeded candidate limit")
                 bounded_facts = []
@@ -449,18 +500,23 @@ class HybridRouter:
                     bounded_facts.append(fact)
                 fts_results = RankMerger.fts_from_facts(bounded_facts, query)
                 logger.debug("FTS returned %d results", len(fts_results))
-            except Exception:
+            except Exception as exc:
+                if owner_scope is not None:
+                    raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR) from exc
                 logger.warning("FTS search failed")
 
         # Semantic search (embedding-based)
         try:
             vector = self._embedder.embed(query)
-            qdrant_results = await self._vector_provider.search(
-                collection=self._collection,
-                vector=vector,
-                limit=candidate_limit,
-                score_threshold=score_threshold,
-            )
+            search_kwargs: dict[str, Any] = {
+                "collection": self._collection,
+                "vector": vector,
+                "limit": candidate_limit,
+                "score_threshold": score_threshold,
+            }
+            if owner_scope is not None:
+                search_kwargs["filter_"] = _owner_scope_filter(owner_scope)
+            qdrant_results = await self._vector_provider.search(**search_kwargs)
             if len(qdrant_results) > candidate_limit:
                 raise ValueError("semantic adapter exceeded candidate limit")
             semantic_rows = []
@@ -494,20 +550,24 @@ class HybridRouter:
             )
             semantic_results = RankMerger.semantic_from_vector(semantic_rows)
             logger.debug("Semantic search returned %d results", len(semantic_results))
-        except Exception:
+        except Exception as exc:
+            if owner_scope is not None:
+                raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR) from exc
             logger.warning("Semantic search failed")
 
         # Graph search (entity relation)
         try:
             budget = retrieval_graph_budget(candidate_limit)
-            graph_result = self._graph_router.query_bounded(
-                query,
-                max_nodes=budget.max_nodes,
-                max_edges=budget.max_edges,
-                max_pairs=budget.max_pairs,
-                max_depth=budget.max_depth,
-                partial=True,
-            )
+            graph_kwargs: dict[str, Any] = {
+                "max_nodes": budget.max_nodes,
+                "max_edges": budget.max_edges,
+                "max_pairs": budget.max_pairs,
+                "max_depth": budget.max_depth,
+                "partial": True,
+            }
+            if owner_scope is not None:
+                graph_kwargs["owner_scope"] = owner_scope
+            graph_result = self._graph_router.query_bounded(query, **graph_kwargs)
             entities = graph_result.get("entities", [])[:500]
             relations = graph_result.get("relations", [])[: 4 * candidate_limit]
             bounded_entities = []
@@ -545,6 +605,10 @@ class HybridRouter:
             graph_results = graph_results[:candidate_limit]
             logger.debug("Graph search returned %d results", len(graph_results))
         except Exception as exc:
+            if owner_scope is not None:
+                if isinstance(exc, RuntimeError) and str(exc).startswith("E_PROJECTION_UNAVAILABLE"):
+                    raise
+                raise RuntimeError(OWNER_SCOPED_PROJECTION_ERROR) from exc
             logger.warning("Graph search failed")
             raise StrictSourceFailed("E_GRAPH_BACKEND") from exc
 

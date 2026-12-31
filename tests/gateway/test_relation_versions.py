@@ -3081,7 +3081,6 @@ async def test_relation_b_counts_and_frozen_boundaries(relations):
         "storage/outbox_worker.py": (
             "_blocking",
             "_provider_write_error",
-            "_process_index_decision",
             "_process_index_skill",
             "_poll_once",
         ),

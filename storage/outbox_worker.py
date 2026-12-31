@@ -61,7 +61,7 @@ def _provider_write_error(message: str) -> Exception:
 
 
 async def _canonical_owner(session: AsyncSession, record_type: str, record_id: str) -> str | None:
-    table = {"fact": "facts", "belief": "beliefs"}.get(record_type)
+    table = {"fact": "facts", "belief": "beliefs", "decision": "decisions"}.get(record_type)
     if table is None:
         return None
     try:
@@ -79,7 +79,7 @@ async def _canonical_owner(session: AsyncSession, record_type: str, record_id: s
 
 
 async def _entry_owner(worker, session: AsyncSession | None, record_type: str, record_id: str) -> str | None:
-    if record_type not in {"fact", "belief"}:
+    if record_type not in {"fact", "belief", "decision"}:
         return None
     if session is not None:
         return await _canonical_owner(session, record_type, record_id)
@@ -88,6 +88,17 @@ async def _entry_owner(worker, session: AsyncSession | None, record_type: str, r
         return None
     async with factory() as owned_session:
         return await _canonical_owner(owned_session, record_type, record_id)
+
+
+def _graph_owner_capable(router: object) -> bool:
+    probe = getattr(router, "supports_owner_filter", None)
+    if not callable(probe):
+        return False
+    try:
+        result = probe()
+    except Exception:
+        return False
+    return result is True
 
 
 async def _fact_owners(worker, record_ids: list[str]) -> dict[str, str]:
@@ -660,8 +671,14 @@ class OutboxWorker:
         # Sync to graph in one batch (single snapshot write for the chunk
         # instead of ~6 per fact).
         if self._graph_router:
+            graph_payloads = payloads
+            if _graph_owner_capable(self._graph_router):
+                graph_payloads = [
+                    {**payload, "owner": owners.get(str(record_id), "~unclassified")}
+                    for payload, record_id in zip(payloads, record_ids)
+                ]
             result = await self._blocking(
-                self._graph_router.sync_facts_batch, payloads, kind="outbox-sync-facts-batch"
+                self._graph_router.sync_facts_batch, graph_payloads, kind="outbox-sync-facts-batch"
             )
             if result is False:
                 raise _provider_write_error(
@@ -738,7 +755,7 @@ class OutboxWorker:
             if entry.operation == "index_fact":
                 await self._process_index_fact(entry, session=session)
             elif entry.operation == "index_decision":
-                await self._process_index_decision(entry)
+                await self._process_index_decision(entry, session=session)
             elif entry.operation == "index_skill":
                 await self._process_index_skill(entry)
             elif entry.operation == "index_belief":
@@ -1027,15 +1044,28 @@ class OutboxWorker:
 
         # Sync to graph (idempotent — additive)
         if self._graph_router:
-            result = await self._blocking(
-                self._graph_router.sync_fact, subject, predicate, obj, kind="outbox-sync-fact"
-            )
+            if _graph_owner_capable(self._graph_router):
+                token = owner if owner is not None else "~unclassified"
+                result = await self._blocking(
+                    self._graph_router.sync_fact,
+                    subject,
+                    predicate,
+                    obj,
+                    kind="outbox-sync-fact",
+                    owner=token,
+                )
+            else:
+                result = await self._blocking(
+                    self._graph_router.sync_fact, subject, predicate, obj, kind="outbox-sync-fact"
+                )
             if result is False:
                 raise _provider_write_error(
                     f"graph sync_fact returned False for fact:{fact_id}"
                 )
 
-    async def _process_index_decision(self, entry: OutboxEntry) -> None:
+    async def _process_index_decision(
+        self, entry: OutboxEntry, session: AsyncSession | None = None
+    ) -> None:
         """Process an index_decision entry: sync to graph.
 
         Idempotent: graph sync creates nodes/edges if they don't exist.
@@ -1045,6 +1075,18 @@ class OutboxWorker:
             return
 
         payload = entry.payload
+        if _graph_owner_capable(self._graph_router):
+            owner = await _entry_owner(self, session, "decision", entry.record_id)
+            token = owner if owner is not None else "~unclassified"
+            await self._blocking(
+                self._graph_router.sync_decision,
+                kind="outbox-sync-decision",
+                choice=payload.get("choice", ""),
+                reason=payload.get("reason", ""),
+                entities=[payload.get("context", "")],
+                owner=token,
+            )
+            return
 
         await self._blocking(
             self._graph_router.sync_decision,

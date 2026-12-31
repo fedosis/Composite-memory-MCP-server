@@ -87,12 +87,15 @@ async def test_v4_route_semantic_graph_identified_default_fails_closed(monkeypat
     monkeypatch.setattr(mcp_stdio, "_get_router", get_router)
     monkeypatch.setattr(mcp_stdio, "_get_hybrid_router", get_hybrid)
 
+    from memory_server.runtime.errors import RuntimeNotReadyError
+
     identity = DirectCallerIdentity("direct:desk-a")
     token = mcp_stdio._request_identity.set(identity)
     try:
         semantic = json.loads(await mcp_stdio.semantic_search_tool(query="v4 alpha"))
         route = json.loads(await mcp_stdio.route_tool(query="v4 alpha", top_k=3))
-        graph = json.loads(await mcp_stdio.graph_search_tool(query="v4 alpha"))
+        with pytest.raises(RuntimeNotReadyError):
+            await mcp_stdio.graph_search_tool(query="v4 alpha")
     finally:
         mcp_stdio._request_identity.reset(token)
 
@@ -100,7 +103,6 @@ async def test_v4_route_semantic_graph_identified_default_fails_closed(monkeypat
     for payload, message in (
         (semantic, "E_PROJECTION_UNAVAILABLE: owner-scoped semantic projection unavailable"),
         (route, "E_PROJECTION_UNAVAILABLE: owner-scoped hybrid projection unavailable"),
-        (graph, "E_PROJECTION_UNAVAILABLE: owner-scoped graph projection unavailable"),
     ):
         assert payload == {
             "error": "E_PROJECTION_UNAVAILABLE",
@@ -109,6 +111,33 @@ async def test_v4_route_semantic_graph_identified_default_fails_closed(monkeypat
         }
         assert "direct:desk-a" not in payload["message"]
         assert not {"semantic_results", "nodes", "edges", "paths"} & set(payload)
+
+    from memory_server.application.graph_service import GraphService
+    from memory_server.router.graph_router import GraphRouter
+
+    legacy_graph = SimpleGraph()
+    legacy_graph.add_node(id="alpha", type="fact", name="alpha")
+
+    async def legacy_graph_router():
+        return GraphRouter(graph=legacy_graph)
+
+    incapable_app = SimpleNamespace(graph=GraphService(legacy_graph_router))
+    monkeypatch.setattr(
+        mcp_stdio, "_runtime_or_raise", lambda: _fake_composition(app=incapable_app)
+    )
+    token = mcp_stdio._request_identity.set(identity)
+    try:
+        graph_payload = json.loads(await mcp_stdio.graph_search_tool(query="v4 alpha"))
+    finally:
+        mcp_stdio._request_identity.reset(token)
+    assert calls == []
+    assert graph_payload == {
+        "error": "E_PROJECTION_UNAVAILABLE",
+        "message": "E_PROJECTION_UNAVAILABLE: owner-scoped graph projection unavailable",
+        "hint": mcp_stdio.PROJECTION_MIGRATION_HINT,
+    }
+    assert "direct:desk-a" not in graph_payload["message"]
+    assert not {"semantic_results", "nodes", "edges", "paths"} & set(graph_payload)
 
 
 @pytest.mark.asyncio

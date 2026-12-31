@@ -850,8 +850,6 @@ async def graph_search_tool(
         identity = _request_identity.get()
         # all_owners=True without identity is a harmless no-op (legacy unfiltered read).
         owner_scope = identity.canonical if identity is not None and not all_owners else None
-        if owner_scope is not None:
-            raise RuntimeError(OWNER_SCOPED_GRAPH_PROJECTION_ERROR)
         application = _runtime_or_raise().app
         if application is None:
             raise RuntimeNotReadyError()
@@ -862,7 +860,7 @@ async def graph_search_tool(
             target_id=target_id,
             relation_type=relation_type,
         )
-        result = await application.graph.search(command)
+        result = await application.graph.search(command, owner_scope=owner_scope)
         return json.dumps(result)
 
 
