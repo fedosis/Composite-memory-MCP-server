@@ -107,9 +107,9 @@ async def test_sql_fetch_and_work_bound(tmp_path, count):
                 await session.execute(
                     text(
                         "INSERT INTO facts(id,subject,predicate,object,dedup_key,confidence,creator,"
-                        "created_at,updated_at,verification_status,lifecycle_state,version) VALUES "
+                        "created_at,updated_at,verification_status,lifecycle_state,version,creator_kind) VALUES "
                         "(:id,'s','p','o',:id,0.8,'test','2026-10-30 00:00:00.000000',"
-                        "'2026-10-30 00:00:00.000000','candidate','active','1')"
+                        "'2026-10-30 00:00:00.000000','candidate','active','1','legacy_label')"
                     ),
                     rows,
                 )
