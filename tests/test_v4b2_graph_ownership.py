@@ -1457,7 +1457,7 @@ async def test_v4b2_rebuild_reindex_owned_graph_and_deferred_head_0012():
     ]
     assert _tree_sha(
         gateway_paths
-    ) == "43fe186ce57369584cccfa0ceebe63da88593d1142d7f16235f5a838566ac401"
+    ) == "e6c1888ff05df99ccb00f91879ea834519c8dc06448872aaa9e8be71b48eb0d3"
 
     assert schema_v1.schema_hash() == (
         "566f54db869829a6438f11d5d3ed24b20ace69062c8dea096f9220958da813b8"

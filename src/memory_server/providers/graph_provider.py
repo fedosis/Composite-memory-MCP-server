@@ -897,6 +897,7 @@ class SimpleGraph:
         max_pairs: int = 100,
         max_depth: int = 4,
         clock: Callable[[], float] = time.monotonic,
+        owner_scope: str | None = None,
     ) -> ReadWindow:
         """Collect a bounded immutable topology window without copying raw data."""
         if (
@@ -915,6 +916,7 @@ class SimpleGraph:
                 for value, ceiling in ((max_nodes, 500), (max_edges, 1000), (max_pairs, 100))
             )
             or not callable(clock)
+            or (owner_scope is not None and (type(owner_scope) is not str or not owner_scope))
         ):
             raise ValueError("invalid graph read window")
 
@@ -962,6 +964,8 @@ class SimpleGraph:
                     return True
             except UnicodeError:
                 return True
+            if owner_scope is not None and not owner_visible(node.attributes, owner_scope):
+                return True
             nodes.append(ReadNode(node.id, node.type, node.name))
             queued.append((node.id, level))
             return True
@@ -998,6 +1002,7 @@ class SimpleGraph:
                                 and entry.target_id == target_id
                                 and type(target_id) is str
                                 and target_id
+                                and (owner_scope is None or _edge_visible(self, entry, owner_scope))
                             ):
                                 pair = (current, target_id)
                                 if pair not in edge_pairs:
@@ -1025,6 +1030,7 @@ class SimpleGraph:
                                 and entry.target_id == current
                                 and type(source_id) is str
                                 and source_id
+                                and (owner_scope is None or _edge_visible(self, entry, owner_scope))
                             ):
                                 pair = (source_id, current)
                                 if pair not in edge_pairs:

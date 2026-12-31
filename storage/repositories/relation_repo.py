@@ -116,6 +116,41 @@ _EL = (
 )
 
 
+def _validate_owner_scope(owner_scope):
+    if owner_scope is not None and (type(owner_scope) is not str or not owner_scope):
+        raise ValueError("invalid owner scope")
+    return owner_scope
+
+
+def _relation_visible(table: str) -> str:
+    return (
+        f"(({table}.creator_kind = 'legacy_label' AND {table}.owner IS NULL) "
+        f"OR ({table}.creator_kind = 'known_identity' AND {table}.owner = :owner_scope))"
+    )
+
+
+def _eligible_scoped(endpoint: str) -> str:
+    tables = tuple(table for _, table in _TABLES)
+    branches = []
+    for kind, table in (("belief", "beliefs"), ("fact", "facts"), ("decision", "decisions")):
+        others = "".join(
+            f" AND NOT EXISTS(SELECT 1 FROM {other} WHERE id={endpoint})"
+            for other in tables if other != table
+        )
+        branches.append(
+            f"(EXISTS(SELECT 1 FROM {table} WHERE id={endpoint} AND {_relation_visible(table)}){others})"
+        )
+    return "(" + " OR ".join(branches) + ")"
+
+
+_EL_SCOPED = (
+    _eligible_scoped("r.source_id")
+    + " AND " + _eligible_scoped("r.target_id")
+    + " AND r.relation_type IN ('supports','contradicts','derives','derived_from')"
+    + " AND s09_relation_wire_ok(r.source_id,r.target_id,r.relation_type)=1"
+)
+
+
 def _wire_time(value):
     dt = datetime.fromisoformat(value) if isinstance(value, str) else value
     return dt.replace(tzinfo=UTC).isoformat(timespec="microseconds")
@@ -329,8 +364,19 @@ class RelationRepository:
             cleanup.result()
 
     async def get_by_tuple(
-        self, source_id: str, target_id: str, relation_type: str, *, work: RelationReadWork
+        self,
+        source_id: str,
+        target_id: str,
+        relation_type: str,
+        *,
+        work: RelationReadWork,
+        owner_scope: str | None = None,
     ) -> RelationRow | None:
+        _validate_owner_scope(owner_scope)
+        where = _EL_SCOPED if owner_scope is not None else _EL
+        params = {"s": source_id, "t": target_id, "r": relation_type}
+        if owner_scope is not None:
+            params["owner_scope"] = owner_scope
         async with self._read_window(work):
             result = await self._session.execute(
                 text(
@@ -338,34 +384,54 @@ class RelationRepository:
                     + ",".join("r." + k for k in _ORDER.split(","))
                     + " FROM claim_relations r WHERE r.source_id=:s AND r.target_id=:t"
                     + " AND r.relation_type=:r AND "
-                    + _EL
+                    + where
                     + " LIMIT 1"
                 ),
-                {"s": source_id, "t": target_id, "r": relation_type},
+                params,
             )
             row = result.first()
             return _row(row) if row else None
 
-    async def endpoint_eligibility(self, ids: tuple[str, ...], *, work: RelationReadWork) -> tuple[EndpointMeta, ...]:
+    async def endpoint_eligibility(
+        self, ids: tuple[str, ...], *, work: RelationReadWork, owner_scope: str | None = None
+    ) -> tuple[EndpointMeta, ...]:
+        _validate_owner_scope(owner_scope)
         if type(ids) is not tuple or len(ids) > 100:
             raise ValueError("invalid batch")
         if not ids:
             return ()
         params = {f"i{i}": ident for i, ident in enumerate(ids)}
         placeholders = ",".join(":" + key for key in params)
-        union = " UNION ALL ".join(
-            f"SELECT id,'{kind}' AS kind,lifecycle_state FROM {table} WHERE id IN ({placeholders})"
-            for kind, table in _TABLES
-        )
-        async with self._read_window(work):
-            rows = await self._session.execute(
-                text(
-                    "SELECT id,MIN(kind),MIN(lifecycle_state) FROM ("
-                    + union
-                    + ") GROUP BY id HAVING COUNT(*)=1 ORDER BY id"
-                ),
-                params,
+        if owner_scope is None:
+            union = " UNION ALL ".join(
+                f"SELECT id,'{kind}' AS kind,lifecycle_state FROM {table} WHERE id IN ({placeholders})"
+                for kind, table in _TABLES
             )
+            sql = (
+                "SELECT id,MIN(kind),MIN(lifecycle_state) FROM ("
+                + union
+                + ") GROUP BY id HAVING COUNT(*)=1 ORDER BY id"
+            )
+        else:
+            params["owner_scope"] = owner_scope
+            arms = []
+            for kind, table in (("fact", "facts"), ("belief", "beliefs"), ("decision", "decisions")):
+                arms.append(
+                    f"SELECT id,'{kind}' AS kind,lifecycle_state,"
+                    f" CASE WHEN {_relation_visible(table)} THEN 1 ELSE 0 END AS visible"
+                    f" FROM {table} WHERE id IN ({placeholders})"
+                )
+            arms.append(
+                f"SELECT id,'skill' AS kind,lifecycle_state,0 AS visible FROM skills WHERE id IN ({placeholders})"
+            )
+            union = " UNION ALL ".join(arms)
+            sql = (
+                "SELECT id,MIN(kind),MIN(lifecycle_state) FROM ("
+                + union
+                + ") GROUP BY id HAVING COUNT(*)=1 AND SUM(visible)=1 ORDER BY id"
+            )
+        async with self._read_window(work):
+            rows = await self._session.execute(text(sql), params)
             return tuple(EndpointMeta(*row) for row in rows)
 
     async def read_keyset_page(
@@ -376,14 +442,18 @@ class RelationRepository:
         upper: RelationKey | None,
         memory_id: str | None,
         work: RelationReadWork,
+        owner_scope: str | None = None,
     ) -> RelationPage:
+        _validate_owner_scope(owner_scope)
         if type(limit) is not int or not 1 <= limit <= 200:
             raise ValueError("invalid page")
         async with self._read_window(work):
 
             async def select_page(*, descending=False, maximum=None, after=None, count=1):
                 params = {"n": count, "root": memory_id}
-                where = _EL
+                where = _EL_SCOPED if owner_scope is not None else _EL
+                if owner_scope is not None:
+                    params["owner_scope"] = owner_scope
                 for prefix, key, operator in (("a", after, ">"), ("u", maximum, "<=")):
                     if key is not None:
                         names = [f"{prefix}{i}" for i in range(4)]
@@ -436,7 +506,9 @@ class RelationRepository:
         limit: int,
         last: RelationKey | None,
         work: RelationReadWork,
+        owner_scope: str | None = None,
     ) -> RelationPage:
+        _validate_owner_scope(owner_scope)
         if (
             type(memory_id) is not str
             or not memory_id
@@ -446,7 +518,10 @@ class RelationRepository:
             or any(type(values) is not tuple for values in (relation_types, memory_types, lifecycle_states))
         ):
             raise ValueError("invalid incident query")
-        params: dict[str, object] = {"root": memory_id, "n": limit + 1}
+        if owner_scope is not None:
+            params: dict[str, object] = {"root": memory_id, "n": limit + 1, "owner_scope": owner_scope}
+        else:
+            params = {"root": memory_id, "n": limit + 1}
         after = ""
         if last is not None:
             names = [f"a{i}" for i in range(4)]
@@ -467,10 +542,17 @@ class RelationRepository:
 
         def metadata_filter(endpoint: str, prefix: str) -> str:
             clauses = []
-            union = " UNION ALL ".join(
-                f"SELECT '{kind}' AS kind,lifecycle_state FROM {table} WHERE id={endpoint}"
-                for kind, table in _TABLES
-            )
+            if owner_scope is None:
+                union = " UNION ALL ".join(
+                    f"SELECT '{kind}' AS kind,lifecycle_state FROM {table} WHERE id={endpoint}"
+                    for kind, table in _TABLES
+                )
+            else:
+                union = " UNION ALL ".join(
+                    f"SELECT '{kind}' AS kind,lifecycle_state FROM {table} WHERE id={endpoint}"
+                    f" AND {_relation_visible(table)}"
+                    for kind, table in _TABLES if kind != "skill"
+                )
             if memory_types:
                 names = []
                 for index, value in enumerate(memory_types):
@@ -495,7 +577,7 @@ class RelationRepository:
         def branch(index: str, root_clause: str, endpoint: str, extra: str = "") -> str:
             return (
                 f"SELECT {columns} FROM claim_relations r INDEXED BY {index} WHERE "
-                + _EL
+                + (_EL_SCOPED if owner_scope is not None else _EL)
                 + root_clause
                 + extra
                 + after
@@ -535,7 +617,9 @@ class RelationRepository:
         *,
         limit: int,
         work: RelationReadWork,
+        owner_scope: str | None = None,
     ) -> tuple[tuple[str, Literal["subject", "object"], str, str], ...]:
+        _validate_owner_scope(owner_scope)
         if (
             type(names) is not tuple
             or len(names) > 100
@@ -556,6 +640,12 @@ class RelationRepository:
         params["n"] = limit
         binds = ",".join(f":name{index}" for index in range(len(names)))
         exact_fact = _eligible("f.id")
+        if owner_scope is not None:
+            exact_fact += (
+                " AND ((f.creator_kind='legacy_label' AND f.owner IS NULL)"
+                " OR (f.creator_kind='known_identity' AND f.owner=:owner_scope))"
+            )
+            params["owner_scope"] = owner_scope
         sql = (
             "SELECT id,slot,value,lifecycle_state FROM ("
             "SELECT f.id,'subject' AS slot,f.subject AS value,f.lifecycle_state FROM facts f "

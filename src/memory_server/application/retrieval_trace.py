@@ -13,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from memory_server.application.memory_read_service import canonical
+from memory_server.application.owner_identity import gateway_caller_identity
 from memory_server.control.policy import TokenError, require_permission
 from memory_server.control.store import ControlError
 from memory_server.gateway_contracts import dto as d
@@ -232,6 +233,32 @@ class RetrievalTraceService:
         except Exception:
             self.dropped += 1
 
+    async def _visible_trace_ids(self, scope, owner, trace):
+        ids = sorted({
+            item.memory_id
+            for seq in (*trace.stages.values(), trace.merge, trace.deduplicated, trace.final)
+            for item in seq
+            if item.memory_id is not None
+        })
+        if not ids or len(ids) > 512:
+            return frozenset()
+        try:
+            resources = scope.application.read_resources()
+            async with resources.session_factory() as session:
+                return await resources.provider.visible_memory_ids(session, tuple(ids), owner)
+        except Exception:
+            return frozenset()
+
+    def _filter_trace(self, trace, visible):
+        def keep(items):
+            return [item for item in items if item.memory_id is None or item.memory_id in visible]
+        return trace.model_copy(update={
+            "stages": {name: keep(items) for name, items in trace.stages.items()},
+            "merge": keep(trace.merge),
+            "deduplicated": keep(trace.deduplicated),
+            "final": keep(trace.final),
+        })
+
     async def execute(self, ctx, command):
         if command.operation not in {"traces.get", "traces.list"}:
             raise HttpError("E_VALIDATION")
@@ -244,7 +271,8 @@ class RetrievalTraceService:
         if ctx.deadline - self.clock() <= 0:
             raise HttpError("E_TIMEOUT")
         try:
-            async with self.leases.acquire(ctx):
+            async with self.leases.acquire(ctx) as scope:
+                identity = gateway_caller_identity(ctx, scope)
                 if ctx.deadline - self.clock() <= 0:
                     raise HttpError("E_TIMEOUT")
                 now = datetime.now(UTC)
@@ -257,7 +285,9 @@ class RetrievalTraceService:
                         raise HttpError("E_NOT_FOUND")
                     from memory_server.transports.http.routes.traces import _validate_trace
 
-                    return _validate_trace(d.Trace.model_validate_json(canonical(value), strict=True))
+                    trace = _validate_trace(d.Trace.model_validate_json(canonical(value), strict=True))
+                    visible = await self._visible_trace_ids(scope, identity.canonical, trace)
+                    return self._filter_trace(trace, visible)
                 state = self.cursor_codec.validate(ctx.principal, command, now=now) if command.payload.cursor else None
                 rows = await asyncio.to_thread(
                     self._store.page,

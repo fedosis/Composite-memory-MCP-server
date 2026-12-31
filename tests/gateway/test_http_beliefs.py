@@ -101,11 +101,23 @@ async def test_beliefs_get_by_id_is_not_text_search(belief_http):
     from sqlalchemy import text
     from storage.models.belief import BeliefORM
 
+    await sql(
+        state,
+        "UPDATE beliefs SET owner=:o, creator_kind='known_identity' WHERE id=:id",
+        {"o": "gateway:alpha", "id": ident},
+    )
     async with state.deps.leases.acquire(context(state, "beta")) as scope:
         async with scope.application.read_resources().session_factory() as session, session.begin():
             session.add(
                 BeliefORM(
-                    id=ident, proposition="S15A_BETA_CANARY", confidence=0.7, source="test", creator="test", version=9
+                    id=ident,
+                    proposition="S15A_BETA_CANARY",
+                    confidence=0.7,
+                    source="test",
+                    creator="test",
+                    version=9,
+                    owner="gateway:beta",
+                    creator_kind="known_identity",
                 )
             )
     async with state.deps.leases.acquire(context(state)) as scope:
@@ -973,7 +985,12 @@ async def test_belief_get_scoped_id_sql_and_no_search(belief_http, monkeypatch):
     assert response.status == 404 and "etag" not in response.headers
     response = await http(state, "beliefs/" + IDENT)
     assert response.status == 200 and response.json["id"] == IDENT
-    assert any("FROM beliefs WHERE id=:id LIMIT 1" in s and p == {"id": IDENT} for s, p in statements)
+    assert any(
+        "FROM beliefs WHERE id=:id AND" in s
+        and "creator_kind = 'legacy_label'" in s
+        and p == {"id": IDENT, "owner_scope": "gateway:alpha"}
+        for s, p in statements
+    )
     assert not any("FROM facts" in s or "FROM decisions" in s or "FROM skills" in s for s, p in statements)
 
 

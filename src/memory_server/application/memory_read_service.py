@@ -21,6 +21,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from memory_server.admission import MemoryAdmissionGate
+from memory_server.application.owner_identity import gateway_caller_identity
 from memory_server.gateway_contracts import dto as d
 from memory_server.gateway_contracts.ports import (
     MemoryReadPort,
@@ -313,6 +314,7 @@ class MemoryReadService(MemoryReadPort):
                 raise HttpError("E_CAPABILITY_UNAVAILABLE")
             state = self.cursor_codec.validate(ctx.principal, command, now=self.cursor_codec.clock())
         async with self.leases.acquire(ctx) as scope:
+            owner_scope = gateway_caller_identity(ctx, scope).canonical
             if command.operation == "lookup" and query.kind == "trace":
                 if self.traces is None:
                     raise HttpError("E_CAPABILITY_UNAVAILABLE")
@@ -378,6 +380,7 @@ class MemoryReadService(MemoryReadPort):
                             query,
                             after=state["last"] if state else None,
                             upper=state["upper"] if state else None,
+                            owner_scope=owner_scope,
                         )
                         items = [
                             project_for_caller(ctx, command.operation, record, "unknown") for record in page.records
@@ -398,7 +401,9 @@ class MemoryReadService(MemoryReadPort):
                             request_id=ctx.request_id,
                         )
                     ident = query.id if command.operation == "lookup" else command.path_ids["id"]
-                    record = await provider.read_memory(session, ident, getattr(query, "memory_type", None))
+                    record = await provider.read_memory(
+                        session, ident, getattr(query, "memory_type", None), owner_scope=owner_scope
+                    )
                     if command.operation == "memories.reveal":
                         check_reveal_revision(record.memory_type, query.expected_revision, revision(record))
                         history = await provider.read_history_page(

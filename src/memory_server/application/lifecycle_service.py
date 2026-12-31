@@ -41,7 +41,12 @@ class LifecycleService:
         }
 
     async def transition_in_session(
-        self, session: AsyncSession, command: LifecycleCommand, *, strict_remote: bool = False
+        self,
+        session: AsyncSession,
+        command: LifecycleCommand,
+        *,
+        strict_remote: bool = False,
+        owner_scope: str | None = None,
     ) -> LifecycleTransitionResult:
         request = LifecycleTransitionRequest(
             memory_id=command.memory_id,
@@ -52,7 +57,11 @@ class LifecycleService:
             expected_version=self._expected_version(command.expected_version),
         )
         return await DomainLifecycleService(self._provider).transition_in_session(
-            session, request, graph=None if strict_remote else await self._graph(), strict_remote=strict_remote
+            session,
+            request,
+            graph=None if strict_remote else await self._graph(),
+            strict_remote=strict_remote,
+            owner_scope=owner_scope,
         )
 
     async def transition(self, command: LifecycleCommand) -> dict[str, Any]:

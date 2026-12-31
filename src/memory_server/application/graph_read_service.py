@@ -23,6 +23,7 @@ from storage.repositories.relation_revision_repo import RelationRevisionReposito
 
 from memory_server.application.gateway_retrieval import NativeCustody
 from memory_server.application.memory_read_service import ReadResources, b64, project_for_caller, unb64, utc
+from memory_server.application.owner_identity import gateway_caller_identity
 from memory_server.control.policy import require_permission
 from memory_server.gateway_contracts import dto as d
 from memory_server.gateway_contracts.ports import (
@@ -372,6 +373,7 @@ class GraphReadService:
             raise HttpError("E_TIMEOUT")
         work = RelationReadWork(soft_deadline=ctx.deadline - min(0.050, remaining / 10), hard_deadline=ctx.deadline)
         async with self.leases.acquire(ctx) as scope:
+            owner_scope = gateway_caller_identity(ctx, scope).canonical
             resources = self.bind(scope).canonical
 
             async def produce():
@@ -381,7 +383,7 @@ class GraphReadService:
                         async with repo._read_window(work):
                             await session.execute(text("BEGIN"))
                             if command.operation == "relations.get":
-                                row = await repo.get_by_tuple(*ident, work=work)
+                                row = await repo.get_by_tuple(*ident, work=work, owner_scope=owner_scope)
                                 if row is None:
                                     raise HttpError("E_NOT_FOUND")
                                 revisions = await RelationRevisionRepository(session).revisions_for_rows(
@@ -389,13 +391,14 @@ class GraphReadService:
                                 )
                                 return map_relation(row, revisions[(row.source_id, row.target_id, row.relation_type)])
                             if ident is not None:
-                                await resources.provider.read_memory(session, ident)
+                                await resources.provider.read_memory(session, ident, owner_scope=owner_scope)
                             page = await repo.read_keyset_page(
                                 limit=command.payload.limit,
                                 last=state.last if state else None,
                                 upper=state.upper if state else None,
                                 memory_id=ident,
                                 work=work,
+                                owner_scope=owner_scope,
                             )
                             more = len(page.rows) > command.payload.limit
                             rows = page.rows[: command.payload.limit]
@@ -455,15 +458,17 @@ class GraphReadService:
         validate_memory_id(value)
         return "memory", value
 
-    async def _resolve_root(self, ctx, operation, resources, session, repo, work, value, ledger):
+    async def _resolve_root(self, ctx, operation, resources, session, repo, work, value, ledger, owner_scope):
         ledger.charge("candidates")
         kind, value = self._root(value)
         if kind == "entity":
             fact_id, slot = decode_entity_id(value)
-            eligible = await repo.endpoint_eligibility((fact_id,), work=work)
+            eligible = await repo.endpoint_eligibility((fact_id,), work=work, owner_scope=owner_scope)
             if len(eligible) != 1 or eligible[0].memory_type != "fact":
                 raise HttpError("E_NOT_FOUND")
-            record = await resources.canonical.provider.read_memory(session, fact_id, "fact")
+            record = await resources.canonical.provider.read_memory(
+                session, fact_id, "fact", owner_scope=owner_scope
+            )
             name = record.memory.get(slot)
             if type(name) is not str or not name:
                 raise HttpError("E_NOT_FOUND")
@@ -474,7 +479,7 @@ class GraphReadService:
                 "name": name,
                 "record": record,
             }
-        record = await resources.canonical.provider.read_memory(session, value)
+        record = await resources.canonical.provider.read_memory(session, value, owner_scope=owner_scope)
         seeds = []
         if record.memory_type == "fact":
             for slot in ("subject", "object"):
@@ -492,7 +497,7 @@ class GraphReadService:
             "node": map_memory_node(ctx, operation, record),
         }
 
-    async def _canonical_window(self, repo, roots, *, depth, direction, query, ledger, work):
+    async def _canonical_window(self, repo, roots, *, depth, direction, query, ledger, work, owner_scope):
         queue = deque((root, 0) for root in roots)
         visited = set()
         rows = {}
@@ -519,6 +524,7 @@ class GraphReadService:
                 limit=min(100, remaining),
                 last=None,
                 work=work,
+                owner_scope=owner_scope,
             )
             limit = min(100, remaining)
             # Lookahead is inspected work, not an admitted response edge.
@@ -542,14 +548,16 @@ class GraphReadService:
                 break
         return tuple(rows.values()), depth_pending, edge_pending
 
-    async def _projection(self, repo, window, query, ledger, work):
+    async def _projection(self, repo, window, query, ledger, work, owner_scope):
         if window is None:
             return {}, (), {}
         names = tuple(dict.fromkeys(node.name for node in window.nodes if node.type == "entity"))
         if len(names) > ledger.remaining("candidates"):
             raise GraphBudgetExceeded("candidates", WITNESS_CANDIDATES_MAX, ledger.candidates + len(names))
         witnesses = (
-            await repo.resolve_witnesses(names, limit=ledger.remaining("candidates") + 1, work=work)
+            await repo.resolve_witnesses(
+                names, limit=ledger.remaining("candidates") + 1, work=work, owner_scope=owner_scope
+            )
             if names
             else ()
         )
@@ -624,6 +632,7 @@ class GraphReadService:
         ledger = _ReadLedger()
 
         async with self.leases.acquire(ctx) as scope:
+            owner_scope = gateway_caller_identity(ctx, scope).canonical
             resources = self.bind(scope)
             if resources.graph is None and "entity" in root_kinds:
                 raise HttpError("E_CAPABILITY_UNAVAILABLE")
@@ -636,7 +645,15 @@ class GraphReadService:
                     for root in raw_roots:
                         resolved.append(
                             await self._resolve_root(
-                                ctx, command.operation, resources, session, repo, work, root, ledger,
+                                ctx,
+                                command.operation,
+                                resources,
+                                session,
+                                repo,
+                                work,
+                                root,
+                                ledger,
+                                owner_scope,
                             )
                         )
 
@@ -661,6 +678,7 @@ class GraphReadService:
                             max_edges=ledger.remaining("edges"),
                             max_pairs=ledger.remaining("pairs"),
                             kind="graph-read",
+                            owner_scope=owner_scope,
                         )
                         window = await handle.result()
                         ledger.absorb(window)
@@ -671,6 +689,12 @@ class GraphReadService:
                     except GraphBudgetExceeded:
                         code = "E_GRAPH_BACKEND"
                         raise
+                    except (TypeError, NotImplementedError):
+                        if owner_scope is not None:
+                            code = "E_PROJECTION_UNAVAILABLE"
+                            raise HttpError("E_PROJECTION_UNAVAILABLE") from None
+                        code = "E_GRAPH_BACKEND"
+                        raise HttpError("E_GRAPH_BACKEND") from None
                     except Exception:
                         code = "E_GRAPH_BACKEND"
                         raise HttpError("E_GRAPH_BACKEND") from None
@@ -682,7 +706,9 @@ class GraphReadService:
                     await session.execute(text("BEGIN"))
                     repo = RelationRepository(session)
                     final_roots = [
-                        await self._resolve_root(ctx, command.operation, resources, session, repo, work, root, ledger)
+                        await self._resolve_root(
+                            ctx, command.operation, resources, session, repo, work, root, ledger, owner_scope
+                        )
                         for root in raw_roots
                     ]
                     canonical_root_ids = tuple(root["wire"] for root in final_roots if root["kind"] == "memory")
@@ -694,16 +720,19 @@ class GraphReadService:
                         query=query,
                         ledger=ledger,
                         work=work,
+                        owner_scope=owner_scope,
                     ) if canonical_root_ids else ((), False, False)
                     canonical_ids = set(canonical_root_ids)
                     for row in canonical_rows:
                         canonical_ids.update((row.source_id, row.target_id))
                     canonical_nodes = {}
                     for ident in sorted(canonical_ids):
-                        record = await resources.canonical.provider.read_memory(session, ident)
+                        record = await resources.canonical.provider.read_memory(
+                            session, ident, owner_scope=owner_scope
+                        )
                         canonical_nodes[ident] = map_memory_node(ctx, command.operation, record)
                     projection_nodes, projection_edges, representatives = await self._projection(
-                        repo, window, query, ledger, work
+                        repo, window, query, ledger, work, owner_scope
                     )
                     async with repo._read_window(work):
                         revisions = await RelationRevisionRepository(session).revisions_for_rows(
@@ -756,6 +785,10 @@ class GraphReadService:
                     canonical_edges_pending,
                 )
             except HttpError:
+                raise
+            except TypeError:
+                if owner_scope is not None:
+                    raise HttpError("E_PROJECTION_UNAVAILABLE") from None
                 raise
             except GraphBudgetExceeded:
                 raise HttpError("E_GRAPH_BACKEND") from None

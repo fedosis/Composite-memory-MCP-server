@@ -94,10 +94,10 @@ async def seed_projection(holder, auth, *, profile="alpha"):
         try:
             for ident, name in ((subject, subject), (object_name.lower(), object_name)):
                 if graph.get_node(ident) is None:
-                    graph.add_node(ident, "entity", name, {"secret": CANARY})
+                    graph.add_node(ident, "entity", name, {"secret": CANARY, "owners": ["all"]})
             if graph.get_edge(subject, object_name.lower()) is None:
-                graph.add_edge(subject, object_name.lower(), CANARY, {"secret": CANARY})
-                graph.add_edge(subject, object_name.lower(), "supports", {"secret": CANARY})
+                graph.add_edge(subject, object_name.lower(), CANARY, {"secret": CANARY, "owners": ["all"]})
+                graph.add_edge(subject, object_name.lower(), "supports", {"secret": CANARY, "owners": ["all"]})
         finally:
             graph._suspend_persistence = False
         return graph
@@ -212,9 +212,10 @@ async def test_relation_keyset_filters_before_limit(tmp_path):
                 # Real collision across canonical namespaces plus orphan/invalid tail.
                 await session.execute(
                     text(
-                        "INSERT INTO skills(id,name,version,purpose,steps,constraints,validation,success_rate,"
-                        "creator,created_at,updated_at,confidence,verification_status,lifecycle_state) "
-                        "VALUES (:id,'n','1','p','[]','[]','[]',0,'test',:d,:d,0.5,'candidate','active')"
+                        "INSERT INTO decisions(id,context,choice,dedup_key,rejected_alternatives,reason,confidence,"
+                        "creator,created_at,updated_at,verification_status,lifecycle_state,version,owner,creator_kind) "
+                        "VALUES (:id,'ctx','choice',:id,'[]','reason',0.5,'test',:d,:d,'candidate','active','1',"
+                        "NULL,'legacy_label')"
                     ),
                     dict(id=H, d="2026-10-30 00:00:00.000000"),
                 )
@@ -538,9 +539,10 @@ async def test_entity_unknown_and_masked_namespace(tmp_path):
             async with resources.session_factory() as session, session.begin():
                 await session.execute(
                     text(
-                        "INSERT INTO skills(id,name,version,purpose,steps,constraints,validation,success_rate,"
-                        "creator,created_at,updated_at,confidence,verification_status,lifecycle_state) "
-                        "VALUES (:id,'n','1','p','[]','[]','[]',0,'test',:d,:d,0.5,'candidate','active')"
+                        "INSERT INTO decisions(id,context,choice,dedup_key,rejected_alternatives,reason,confidence,"
+                        "creator,created_at,updated_at,verification_status,lifecycle_state,version,owner,creator_kind) "
+                        "VALUES (:id,'ctx','choice',:id,'[]','reason',0.5,'test',:d,:d,'candidate','active','1',"
+                        "NULL,'legacy_label')"
                     ),
                     dict(id=F, d="2026-10-30 00:00:00.000000"),
                 )
@@ -558,9 +560,9 @@ async def test_graph_paths_direction_diamond_and_self(tmp_path):
                 await session.execute(
                     text(
                         "INSERT INTO facts(id,subject,predicate,object,dedup_key,confidence,creator,"
-                        "created_at,updated_at,verification_status,lifecycle_state,version) VALUES "
+                        "created_at,updated_at,verification_status,lifecycle_state,version,owner,creator_kind) VALUES "
                         "(:id,:subject,'hidden','unused',:id,0.8,'test','2026-10-30 00:00:00.000000',"
-                        "'2026-10-30 00:00:00.000000','candidate','active','1')"
+                        "'2026-10-30 00:00:00.000000','candidate','active','1',NULL,'legacy_label')"
                     ),
                     [dict(id=LEFT_FACT, subject="Left"), dict(id=RIGHT_FACT, subject="Right")],
                 )
@@ -568,11 +570,11 @@ async def test_graph_paths_direction_diamond_and_self(tmp_path):
         graph._suspend_persistence = True
         try:
             for ident, name in (("left", "Left"), ("right", "Right")):
-                graph.add_node(ident, "entity", name)
-            graph.add_edge("slice01b", "left", "hidden")
-            graph.add_edge("slice01b", "right", "hidden")
-            graph.add_edge("left", CANARY.lower(), "hidden")
-            graph.add_edge("right", CANARY.lower(), "hidden")
+                graph.add_node(ident, "entity", name, {"owners": ["all"]})
+            graph.add_edge("slice01b", "left", "hidden", {"owners": ["all"]})
+            graph.add_edge("slice01b", "right", "hidden", {"owners": ["all"]})
+            graph.add_edge("left", CANARY.lower(), "hidden", {"owners": ["all"]})
+            graph.add_edge("right", CANARY.lower(), "hidden", {"owners": ["all"]})
         finally:
             graph._suspend_persistence = False
 

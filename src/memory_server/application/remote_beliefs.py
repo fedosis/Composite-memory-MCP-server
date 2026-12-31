@@ -599,6 +599,18 @@ async def _owned_list_conflicts(self, command: d.ConflictsListCommand) -> d.Page
     return self._page(command, items, more, returned[-1][0] if returned else None, upper)
 
 
+async def _owned_read(self, ident):
+    owner = getattr(self, "_owner", None)
+    if type(owner) is not str or not owner:
+        raise HttpError("E_INTERNAL")
+    self.check_deadline()
+    record = await self.resources.provider.read_memory(
+        self.session, ident, memory_type="belief", owner_scope=owner
+    )
+    self.check_deadline()
+    return _record_valid(record, ident)
+
+
 async def _owned_beliefs_execute(self, ctx: RequestContext, command: BeliefReadCommand) -> BeliefReadResult:
     self.deps.tokens.verify_principal(ctx.principal, now=datetime.now(UTC))
     require_permission(ctx.principal, "belief.read", profile_id=ctx.profile_id)
@@ -648,6 +660,7 @@ async def _owned_beliefs_execute(self, ctx: RequestContext, command: BeliefReadC
 RemoteBeliefsPort.execute = _owned_beliefs_execute
 BeliefsReadHandler.list_beliefs = _owned_list_beliefs
 BeliefsReadHandler.list_conflicts = _owned_list_conflicts
+BeliefsReadHandler._read = _owned_read
 
 
 def validate_belief_mutation_command(command):

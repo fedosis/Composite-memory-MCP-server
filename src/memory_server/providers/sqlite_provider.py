@@ -402,17 +402,37 @@ class SQLiteProvider:
         data["updated_at"] = SQLiteProvider._utc(data["updated_at"])
         return data
 
-    async def read_memory(self, session: AsyncSession, memory_id: str, memory_type: str | None = None):
-        """Read raw storage columns; an untyped collision is a validation error."""
+    async def read_memory(
+        self,
+        session: AsyncSession,
+        memory_id: str,
+        memory_type: str | None = None,
+        *,
+        owner_scope: str | None = None,
+    ):
+        """Read raw storage columns; scoped reads hide skills and foreign rows."""
         from memory_server.application.memory_read_service import ReadRecord
         from memory_server.transports.http.errors import HttpError
 
+        if owner_scope is not None and (type(owner_scope) is not str or not owner_scope):
+            raise ValueError("invalid owner scope")
         tables = (("fact", "facts"), ("belief", "beliefs"), ("decision", "decisions"), ("skill", "skills"))
         hits: list[tuple[str, dict[str, Any]]] = []
         for kind, table in tables:
             if memory_type is not None and memory_type != kind:
                 continue
-            result = await session.execute(text(f"SELECT * FROM {table} WHERE id=:id LIMIT 1"), {"id": memory_id})
+            if owner_scope is not None and kind == "skill":
+                continue
+            sql = f"SELECT * FROM {table} WHERE id=:id LIMIT 1"
+            params: dict[str, Any] = {"id": memory_id}
+            if owner_scope is not None:
+                sql = (
+                    f"SELECT * FROM {table} WHERE id=:id AND "
+                    "((creator_kind = 'legacy_label' AND owner IS NULL) "
+                    "OR (creator_kind = 'known_identity' AND owner = :owner_scope)) LIMIT 1"
+                )
+                params["owner_scope"] = owner_scope
+            result = await session.execute(text(sql), params)
             row = result.first()
             if row is not None:
                 hits.append((kind, self._record(kind, row)))
@@ -423,6 +443,32 @@ class SQLiteProvider:
         kind, memory = hits[0]
         receipt = await self.read_receipt_metadata(session, memory_id, kind)
         return ReadRecord(memory=memory, memory_type=kind, receipt=receipt)
+
+    async def visible_memory_ids(
+        self,
+        session: AsyncSession,
+        ids: tuple[str, ...],
+        owner_scope: str,
+    ) -> frozenset[str]:
+        if type(owner_scope) is not str or not owner_scope:
+            raise ValueError("invalid owner scope")
+        if type(ids) is not tuple or len(ids) > 512:
+            raise ValueError("invalid memory ids")
+        if any(type(ident) is not str or not ident or len(ident) > 1024 for ident in ids):
+            raise ValueError("invalid memory ids")
+        if not ids:
+            return frozenset()
+        params: dict[str, Any] = {f"i{n}": ident for n, ident in enumerate(ids)}
+        params["owner_scope"] = owner_scope
+        names = ",".join(f":i{n}" for n in range(len(ids)))
+        clauses = [
+            f"SELECT id FROM {table} WHERE id IN ({names}) AND "
+            "((creator_kind = 'legacy_label' AND owner IS NULL) "
+            "OR (creator_kind = 'known_identity' AND owner = :owner_scope))"
+            for table in ("facts", "beliefs", "decisions")
+        ]
+        rows = await session.execute(text(" UNION ".join(clauses)), params)
+        return frozenset(row[0] for row in rows)
 
     def _key_clause(self, prefix: str, key: Any, op: str, *, kind: str | None = None) -> tuple[str, dict[str, Any]]:
         if key is None:
