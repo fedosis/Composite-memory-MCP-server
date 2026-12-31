@@ -2462,7 +2462,7 @@ async def test_strict_graph_capacity_wait_bounded_by_deadline(relations, monkeyp
         runtime = scope.runtime
         graph = runtime.dependencies.graph
         path = graph._snapshot_path
-        handles = [await runtime.submit_native(release.wait, kind="s16b-capacity") for _ in range(16)]
+        handles = [await runtime.submit_native(release.wait, kind="s16b-capacity") for _ in range(runtime._max_native_workers)]
         task = asyncio.create_task(_s16b_process(state, queue[0]))
         try:
             await _s16b_until(
