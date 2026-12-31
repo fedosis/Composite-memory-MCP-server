@@ -927,3 +927,168 @@ def test_v7_audit_immutability_and_no_ordinary_surface(tmp_path):
         "storage/repositories/admin_repo.py",
     }
     assert not any((PROD / "src/memory_server/transports").rglob("*admin*"))
+
+
+def test_v7_admin_local_path_guards_refuse_without_mutation(tmp_path):
+    req = {"transfers": [_item("fact", "f_guard", "direct:desk-a", "direct:desk-b")]}
+
+    def invoke(db_arg, root_arg, request_arg):
+        return _run_cli([
+            "admin", "owner-transfer", "--db", str(db_arg), "--data-root", str(root_arg),
+            "--request", str(request_arg), "--actor", "alice", "--reason", "cleanup",
+            "--confirm", "--acknowledge-projection-rebuild",
+        ])
+
+    def assert_refused(result, db, root, files_before, facts_before, reason=None):
+        payload = _assert_err(result, "E_ADMIN_INVALID")
+        assert payload["error"]["details"] == ({} if reason is None else {"reason": reason})
+        assert _rows(db, "facts") == facts_before
+        assert _audit_rows(db) == []
+        assert _dir_snapshot(root) == files_before
+
+    db, ini = _sub(tmp_path, "guard-outside-db")
+    assert _run(ini, "upgrade", "0014").returncode == 0
+    _seed_fact(db, "f_guard", owner="direct:desk-a")
+    root = db.parent
+    other_root = tmp_path / "guard-outside-root"
+    other_root.mkdir()
+    request = tmp_path / "guard-outside.json"
+    request.write_text(json.dumps(req), encoding="utf-8")
+    files_before, facts_before = _dir_snapshot(root), _rows(db, "facts")
+    assert_refused(invoke(db, other_root, request), db, root, files_before, facts_before)
+    assert list(other_root.iterdir()) == []
+
+    real_db, real_ini = _sub(tmp_path, "guard-symlink-root-db")
+    assert _run(real_ini, "upgrade", "0014").returncode == 0
+    _seed_fact(real_db, "f_guard", owner="direct:desk-a")
+    real_root = real_db.parent
+    link_root = tmp_path / "guard-symlink-root"
+    link_root.symlink_to(real_root, target_is_directory=True)
+    request = tmp_path / "guard-symlink-root.json"
+    request.write_text(json.dumps(req), encoding="utf-8")
+    files_before, facts_before = _dir_snapshot(real_root), _rows(real_db, "facts")
+    assert_refused(
+        invoke(link_root / "memory.db", link_root, request),
+        real_db, real_root, files_before, facts_before, "E_PATH_SYMLINK_PARENT",
+    )
+    assert link_root.is_symlink() and link_root.resolve() == real_root.resolve()
+
+    db, ini = _sub(tmp_path, "guard-symlink-db-db")
+    assert _run(ini, "upgrade", "0014").returncode == 0
+    _seed_fact(db, "f_guard", owner="direct:desk-a")
+    root = db.parent
+    alias = root / "alias.db"
+    alias.symlink_to(db)
+    request = tmp_path / "guard-symlink-db.json"
+    request.write_text(json.dumps(req), encoding="utf-8")
+    files_before, facts_before = _dir_snapshot(root), _rows(db, "facts")
+    assert_refused(
+        invoke(alias, root, request),
+        db, root, files_before, facts_before, "E_PATH_SYMLINK_FINAL",
+    )
+    assert alias.is_symlink() and alias.resolve() == db.resolve()
+
+    db, ini = _sub(tmp_path, "guard-symlink-request-db")
+    assert _run(ini, "upgrade", "0014").returncode == 0
+    _seed_fact(db, "f_guard", owner="direct:desk-a")
+    root = db.parent
+    real_request = tmp_path / "guard-symlink-request-real.json"
+    real_request.write_text(json.dumps(req), encoding="utf-8")
+    link_request = tmp_path / "guard-symlink-request-link.json"
+    link_request.symlink_to(real_request)
+    files_before, facts_before = _dir_snapshot(root), _rows(db, "facts")
+    assert_refused(
+        invoke(db, root, link_request),
+        db, root, files_before, facts_before, "E_PATH_SYMLINK_FINAL",
+    )
+    assert link_request.is_symlink() and link_request.resolve() == real_request.resolve()
+
+    db, ini = _sub(tmp_path, "guard-hardlink-db-db")
+    assert _run(ini, "upgrade", "0014").returncode == 0
+    _seed_fact(db, "f_guard", owner="direct:desk-a")
+    root = db.parent
+    hard = root / "hard.db"
+    hard.hardlink_to(db)
+    request = tmp_path / "guard-hardlink-db.json"
+    request.write_text(json.dumps(req), encoding="utf-8")
+    files_before, facts_before = _dir_snapshot(root), _rows(db, "facts")
+    assert_refused(
+        invoke(hard, root, request),
+        db, root, files_before, facts_before, "E_ARTIFACT_IDENTITY_CHANGED",
+    )
+    assert hard.samefile(db) and db.stat().st_nlink == 2 and hard.stat().st_nlink == 2
+
+
+def test_v7_admin_sidecar_refusals_keep_sidecar_and_db_unchanged(tmp_path):
+    for suffix in ("-wal", "-journal"):
+        db, ini = _sub(tmp_path, f"guard-sidecar{suffix}")
+        assert _run(ini, "upgrade", "0014").returncode == 0
+        _seed_fact(db, "f_sidecar", owner="direct:desk-a")
+        root = db.parent
+        facts_before = _rows(db, "facts")
+        audit_before = _audit_rows(db)
+        sidecar = Path(str(db) + suffix)
+        sidecar.write_bytes(b"intentional sidecar fixture")
+        files_before = _dir_snapshot(root)
+        req = {"transfers": [_item("fact", "f_sidecar", "direct:desk-a", "direct:desk-b")]}
+        result = _transfer_cli(
+            tmp_path, db, req, mode="confirm", ack=True, name=f"guard-sidecar{suffix}.json",
+        )
+        _assert_err(result, "E_ADMIN_LOCKED")
+        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)) as c:
+            c.row_factory = sqlite3.Row
+            facts_after = [dict(r) for r in c.execute("SELECT * FROM facts ORDER BY id")]
+            audit_after = [dict(r) for r in c.execute("SELECT * FROM admin_audit ORDER BY id")]
+        assert facts_after == facts_before
+        assert audit_after == audit_before == []
+        assert sidecar.exists() and sidecar.read_bytes() == b"intentional sidecar fixture"
+        assert _dir_snapshot(root) == files_before
+
+
+def test_v7_admin_tampered_audit_schema_refused_before_mutation(tmp_path):
+    db, ini = _sub(tmp_path, "guard-tampered-table")
+    assert _run(ini, "upgrade", "0014").returncode == 0
+    _seed_fact(db, "f_tamp_table", owner="direct:desk-a")
+    with _db(db) as c:
+        c.execute("DROP TABLE admin_audit")
+        c.execute("CREATE TABLE admin_audit (id TEXT PRIMARY KEY)")
+    root = db.parent
+    facts_before = _rows(db, "facts")
+    audit_before = _rows(db, "admin_audit")
+    shape_before = _audit_shape(db)
+    files_before = _dir_snapshot(root)
+    req = {"transfers": [_item("fact", "f_tamp_table", "direct:desk-a", "direct:desk-b")]}
+    result = _transfer_cli(
+        tmp_path, db, req, mode="confirm", ack=True, name="guard-tampered-table.json",
+    )
+    _assert_err(result, "E_ADMIN_SCHEMA")
+    assert _version(db) == ["0014"]
+    assert _rows(db, "facts") == facts_before
+    assert _rows(db, "admin_audit") == audit_before == []
+    assert _audit_shape(db) == shape_before
+    assert _dir_snapshot(root) == files_before
+
+    tdb, tini = _sub(tmp_path, "guard-tampered-trigger")
+    assert _run(tini, "upgrade", "0014").returncode == 0
+    _seed_fact(tdb, "f_tamp_trigger", owner="direct:desk-a")
+    with _db(tdb) as c:
+        c.execute("DROP TRIGGER admin_audit_no_update")
+        c.execute(
+            "CREATE TRIGGER admin_audit_no_update BEFORE UPDATE ON admin_audit "
+            "BEGIN SELECT 1; END"
+        )
+    troot = tdb.parent
+    tfacts_before = _rows(tdb, "facts")
+    taudit_before = _audit_rows(tdb)
+    tshape_before = _audit_shape(tdb)
+    tfiles_before = _dir_snapshot(troot)
+    treq = {"transfers": [_item("fact", "f_tamp_trigger", "direct:desk-a", "direct:desk-b")]}
+    result = _transfer_cli(
+        tmp_path, tdb, treq, mode="confirm", ack=True, name="guard-tampered-trigger.json",
+    )
+    _assert_err(result, "E_ADMIN_SCHEMA")
+    assert _version(tdb) == ["0014"]
+    assert _rows(tdb, "facts") == tfacts_before
+    assert _audit_rows(tdb) == taudit_before == []
+    assert _audit_shape(tdb) == tshape_before
+    assert _dir_snapshot(troot) == tfiles_before

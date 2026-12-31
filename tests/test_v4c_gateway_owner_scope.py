@@ -1028,10 +1028,10 @@ def test_head_pins_and_no_migration():
     from memory_server.native import schema_v1
 
     root = Path(__file__).resolve().parents[1]
-    assert profile_migration.ACCEPTED_SQLITE_SCHEMA_REVISIONS == frozenset({"0013"})
-    assert ScriptDirectory.from_config(Config(str(root / "alembic.ini"))).get_heads() == ["0013"]
-    assert not any((root / "alembic/versions").glob("0014*.py"))
-    assert not any((root / "migrations/versions").glob("0014*.py"))
+    assert profile_migration.ACCEPTED_SQLITE_SCHEMA_REVISIONS == frozenset({"0014"})
+    assert ScriptDirectory.from_config(Config(str(root / "alembic.ini"))).get_heads() == ["0014"]
+    assert not any((root / "alembic/versions").glob("0015*.py"))
+    assert not any((root / "migrations/versions").glob("0015*.py"))
     assert schema_v1.schema_hash() == "566f54db869829a6438f11d5d3ed24b20ace69062c8dea096f9220958da813b8"
     for relative, expected in (
         ("src/memory_server/native/schema_v1.py", "aa8036b4fa3efcff5b55a80ce5115d3fd2b2159f5f3080d8084f4aaf49d9428a"),
