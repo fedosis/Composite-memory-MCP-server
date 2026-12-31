@@ -23,11 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CMMS_TEST_HERMES_ROOT: ${{ github.workspace }}/hermes-host
-      CMMS_TEST_EMBEDDING_MODEL: ${{ runner.temp }}/cmms-model
       S16A_BASE_ROOT: ${{ github.workspace }}/s16a-base
       CMMS_C00_SOURCE_ROOT: ${{ github.workspace }}
-      CMMS_C00_SCRATCH_ROOT: ${{ runner.temp }}/cmms-c00
-      CMMS_C00_SCRATCH: ${{ runner.temp }}/cmms-c00/C00
       CMMS_C00_PY: ${{ github.workspace }}/.venv/bin/python
       CMMS_C00_SERVER_BIN: ${{ github.workspace }}/.venv/bin/memory-server
     steps:
@@ -43,6 +40,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Set runner-local fixture paths
+        run: printf 'CMMS_TEST_EMBEDDING_MODEL=%s/cmms-model\nCMMS_C00_SCRATCH_ROOT=%s/cmms-c00\nCMMS_C00_SCRATCH=%s/cmms-c00/C00\n' "$RUNNER_TEMP" "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Install dependencies
         run: |
           python -m venv .venv
@@ -98,7 +97,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CMMS_TEST_HERMES_ROOT: ${{ github.workspace }}/hermes-host
-      CMMS_TEST_EMBEDDING_MODEL: ${{ runner.temp }}/cmms-model
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,6 +104,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Set runner-local fixture paths
+        run: printf 'CMMS_TEST_EMBEDDING_MODEL=%s/cmms-model\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Install dependencies
         run: |
           python -m venv .venv
@@ -163,8 +163,6 @@ jobs:
       CMMS_TEST_HERMES_ROOT: ${{ github.workspace }}/hermes-host
       S16A_BASE_ROOT: ${{ github.workspace }}/s16a-base
       CMMS_C00_SOURCE_ROOT: ${{ github.workspace }}
-      CMMS_C00_SCRATCH_ROOT: ${{ runner.temp }}/cmms-c00
-      CMMS_C00_SCRATCH: ${{ runner.temp }}/cmms-c00/C00
       CMMS_C00_PY: ${{ github.workspace }}/.venv/bin/python
       CMMS_C00_SERVER_BIN: ${{ github.workspace }}/.venv/bin/memory-server
     steps:
@@ -180,6 +178,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Set runner-local fixture paths
+        run: printf 'CMMS_C00_SCRATCH_ROOT=%s/cmms-c00\nCMMS_C00_SCRATCH=%s/cmms-c00/C00\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Install dependencies
         run: |
           python -m venv .venv

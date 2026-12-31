@@ -15,3 +15,7 @@ Local verification in `/home/shtorm/.hermes/cache/scratch/cmms-ci-fixtures-03/` 
 | `gitleaks dir --redact=100 --no-banner` on workflow and card before report | 0/0 | no leaks | `c5180eb2326e7f30f81eda7efb8acf0e20de0bb1328aaef9c0c90e7e1af69326` / `335c94c8e7af5e7a6aed6f063cfd6d2ba7aad681fd201e9fd8301509a8d62fef` (`run/secrets-*.log`) |
 
 Remaining gates: PR CI six jobs on final published SHA, target-node skip audit, benchmark 2000ms threshold, and independent cross-provider code review. No push, merge, or production cutover by this worker. Local targeted verification is not a claim that CI is green.
+
+## Job-env correction receipt
+
+Diagnostic baseline: `5865042a80b70a4187a045f5b6ce8251be6b7576` (not `origin/main`). Moved six invalid `${{ runner.temp }}` job-env expressions to three named per-job shell steps immediately after `actions/setup-python@v5`. Each step writes the same runner-local paths to `$GITHUB_ENV` before dependency install and first consumers; all `github.workspace` job-env values remain untouched. Existing pinned model validation and test selections unchanged. No production/remote operation. `actionlint`, actual diagnostic diff budget, scoped diff and secret scan results are recorded in the local commit verification output; this receipt does not claim remote CI green. Tools: graph=none (CI-only targeted context correction), context7=not-needed (approved official context documentation already in JOB_ENV_CORRECTION).
