@@ -248,6 +248,42 @@ def expected_current_mcp_entry(key, historical_entry, *, identified=False):
         entry["observed"] = _project(key, payload)
         entry["transcript_sha256"] = _sha(payload)
         entry["isError"] = False
+    if identified and key.rsplit(".", 1)[-1] == "metrics":
+        metrics = json.loads(entry["observed"])
+        metrics["families"] = sorted([*metrics["families"], ["tool_error_created", "gauge"]])
+        samples = set(metrics["samples"])
+        for tool in ("graph_search", "route"):
+            for suffix in ("created", "total"):
+                samples.remove(f'tool_calls_{suffix}{{status="success",tool="{tool}"}}')
+                samples.add(f'tool_calls_{suffix}{{status="error",tool="{tool}"}}')
+                samples.add(f'tool_error_{suffix}{{tool="{tool}"}}')
+        if key == "invalid.metrics":
+            for tool in ("tag", "conflicts"):
+                for suffix in ("created", "total"):
+                    samples.add(f'tool_calls_{suffix}{{status="success",tool="{tool}"}}')
+        entry["observed"] = json.dumps({"families": metrics["families"], "samples": sorted(samples)})
+    if identified and key.startswith("happy."):
+        owner = "direct:runtime-baseline"
+        tool = key.rsplit(".", 1)[-1]
+        if tool in {"remember", "learn", "invalidate", "set_belief", "get_belief", "resolve_conflict"}:
+            payload = json.loads(entry["observed"])
+            if tool == "remember":
+                payload["fact"]["creator"] = owner
+            elif tool == "learn":
+                for fact in payload["facts"]:
+                    fact["item"]["creator"] = owner
+            elif tool == "invalidate":
+                payload["memory"]["creator"] = owner
+            elif tool == "set_belief":
+                payload["belief"]["creator"] = owner
+            elif tool == "get_belief":
+                for belief in payload["beliefs"]:
+                    belief.update(creator=owner, owner=owner, creator_kind="known_identity")
+                payload["beliefs"].sort(key=lambda row: row["proposition"])
+            else:
+                for field in ("belief_a", "belief_b"):
+                    payload[field]["creator"] = owner
+            entry["observed"] = json.dumps(payload)
     return entry
 
 
@@ -379,7 +415,7 @@ async def _unavailable_graph_router():
 
 
 server._get_graph_router = _unavailable_graph_router
-server.mcp.run(transport="stdio")
+server.run(client_id="runtime-baseline")
 '''
 
 
@@ -406,8 +442,14 @@ def _seed_graph(wire: Path) -> dict[str, str]:
 
 def _record(store: dict[str, Any], key: str, result: Any) -> str:
     raw = result.content[0].text
+    observed = _project(key, raw)
+    if key.startswith("happy.") and key.endswith(".get_belief"):
+        # The fixture has no ordering contract for these otherwise equal-timestamp rows.
+        payload = json.loads(observed)
+        payload["beliefs"].sort(key=lambda row: row["proposition"])
+        observed = json.dumps(payload)
     store[key] = {
-        "raw": raw, "transcript_sha256": _sha(raw), "observed": _project(key, raw),
+        "raw": raw, "transcript_sha256": _sha(raw), "observed": observed,
         "isError": bool(result.isError),
     }
     return raw
@@ -419,7 +461,7 @@ async def _stdin_session(wire: Path, driver: Path | None, script) -> dict[str, A
 
     params = StdioServerParameters(
         command=str(PYTHON) if driver else str(SERVER_BIN),
-        args=[str(driver)] if driver else ["serve"],
+        args=[str(driver)] if driver else ["serve", "--client-id", "runtime-baseline"],
         env=_sandbox_env(wire), cwd=str(wire),
     )
     out: dict[str, Any] = {"entries": {}}
@@ -832,7 +874,7 @@ def test_mcp_stdio_call_tool_happy_paths_match_snapshot(baseline, tool) -> None:
     for key in keys:
         live, fixture = _entries(baseline, "live")[key], _entries(baseline, "fixture")[key]
         assert live["isError"] is False, live["raw"]
-        assert live["observed"] == expected_current_mcp_entry(key, fixture)["observed"]
+        assert live["observed"] == expected_current_mcp_entry(key, fixture, identified=True)["observed"]
         # The raw transcript itself carries fresh ids/timestamps, so only its
         # self-consistency (and the normalized observation) can be reproduced.
         assert live["transcript_sha256"] == _sha(live["raw"])
@@ -853,7 +895,7 @@ def test_mcp_stdio_invalid_input_error_envelope_matches_snapshot(baseline, tool)
         assert live["raw"].startswith("Error executing tool conflicts: ")
         return
     live, fixture = _entries(baseline, "live")[key], _entries(baseline, "fixture")[key]
-    assert live["observed"] == fixture["observed"]
+    assert live["observed"] == expected_current_mcp_entry(key, fixture, identified=True)["observed"]
     assert live["isError"] == fixture["isError"]
     if tool in ARGUMENTLESS_TOOLS:
         assert live["isError"] is False
@@ -941,7 +983,7 @@ def test_baseline_snapshots_were_produced_by_real_transports(baseline) -> None:
     entries = baseline["fixture"]["mcp"]["entries"]
     assert entries, "fixture carries no MCP entries"
     live = _entries(baseline, "live")
-    expected = {key: expected_current_mcp_entry(key, entry) for key, entry in entries.items()}
+    expected = {key: expected_current_mcp_entry(key, entry, identified=True) for key, entry in entries.items()}
     assert live.keys() == set(entries) | {TAG_HAPPY_KEY, "invalid.tag", CONFLICTS_HAPPY_KEY, "invalid.conflicts"}
     live_tag = live[TAG_HAPPY_KEY]
     assert live_tag["observed"] == TAG_HAPPY_OBSERVED

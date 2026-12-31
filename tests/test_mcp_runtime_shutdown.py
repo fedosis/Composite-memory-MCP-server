@@ -367,62 +367,160 @@ def test_mcp_missing_spawn_is_not_create_task_fallback():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["success", "optional-import-error", "runtime-error", "mock"])
-async def test_mcp_sentence_transformer_import_precedes_worker_spawn(seam02_composition, monkeypatch, caplog, case):
+async def test_mcp_embedding_import_is_deferred_to_the_first_write(seam02_composition, monkeypatch, caplog, case):
     import importlib
     import threading
 
     from memory_server.providers.embedding_provider import MockEmbeddingProvider, SentenceTransformerEmbeddingProvider
-    from memory_server.runtime.runtime import CMMSRuntime
+    from memory_server.transports import mcp_stdio
 
     events = []
     original_import = importlib.import_module
-    original_spawn = CMMSRuntime.spawn_owned_task
-    original_submit = CMMSRuntime.submit_native
 
     def imported(name, *args, **kwargs):
-        if name == "sentence_transformers":
-            events.append(("import", threading.current_thread() is not threading.main_thread()))
-            if case == "optional-import-error":
-                raise ImportError("optional dependency missing")
-            if case == "runtime-error":
-                raise RuntimeError("import failed")
-            return object()
-        return original_import(name, *args, **kwargs)
+        if name != "sentence_transformers":
+            return original_import(name, *args, **kwargs)
+        events.append(("import", threading.current_thread() is not threading.main_thread()))
+        if case == "optional-import-error":
+            raise ImportError("optional dependency missing")
+        if case == "runtime-error":
+            raise RuntimeError("import failed")
+        return object()
 
-    async def submitted(runtime, fn, *args, **kwargs):
-        handle = await original_submit(runtime, fn, *args, **kwargs)
-        if kwargs.get("kind") == "mcp-embedding-import":
-            result = handle.result
-
-            async def observed_result():
-                try:
-                    return await result()
-                finally:
-                    events.append("awaited")
-
-            handle.result = observed_result
-        return handle
-
-    def spawned(runtime, *args, **kwargs):
-        if kwargs.get("kind") == "mcp-worker-parent":
-            events.append("spawn")
-        return original_spawn(runtime, *args, **kwargs)
+    async def write(**kwargs):
+        events.append("write")
+        return {}
 
     monkeypatch.setattr(importlib, "import_module", imported)
-    monkeypatch.setattr(CMMSRuntime, "submit_native", submitted)
-    monkeypatch.setattr(CMMSRuntime, "spawn_owned_task", spawned)
+    monkeypatch.setattr(mcp_stdio, "learn_fn", write)
     provider = MockEmbeddingProvider() if case == "mock" else SentenceTransformerEmbeddingProvider()
-    if case == "runtime-error":
-        with pytest.raises(RuntimeError, match="import failed"):
-            async with seam02_composition(overrides={"embedder": lambda _settings: provider}):
-                pytest.fail("startup unexpectedly succeeded")
-        assert events == [("import", True), "awaited"]
-    else:
-        async with seam02_composition(overrides={"embedder": lambda _settings: provider}):
-            pass
-        assert events == (["spawn"] if case == "mock" else [("import", True), "awaited", "spawn"])
-        if case == "optional-import-error":
-            assert "lazy error/retry path remains enabled" in caplog.text
+    async with seam02_composition(overrides={"embedder": lambda _settings: provider}) as composition:
+        assert composition.worker_task is not None
+        assert json.loads(await mcp_stdio.ping()) == {"status": "ok"}
+        assert not events
+        for _ in range(2):
+            if case == "runtime-error":
+                with pytest.raises(RuntimeError, match="import failed"):
+                    await mcp_stdio.learn_tool("test")
+            else:
+                assert json.loads(await mcp_stdio.learn_tool("test")) == {}
+    expected = [] if case == "mock" else [("import", True)]
+    if case != "runtime-error":
+        expected.extend(["write", "write"])
+    assert events == expected
+    assert caplog.text.count("lazy error/retry path remains enabled") == (case == "optional-import-error")
+
+
+@pytest.mark.asyncio
+async def test_mcp_cancelled_first_writes_share_owned_embedding_import(seam02_composition, monkeypatch):
+    import importlib
+    import threading
+
+    from memory_server.transports import mcp_stdio
+
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    imports, writes = [], []
+    original_import = importlib.import_module
+
+    def imported(name, *args, **kwargs):
+        if name != "sentence_transformers":
+            return original_import(name, *args, **kwargs)
+        imports.append(name)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5), "native import barrier was not released"
+        return object()
+
+    async def write(**kwargs):
+        writes.append(kwargs["text"])
+        return {}
+
+    monkeypatch.setattr(importlib, "import_module", imported)
+    monkeypatch.setattr(mcp_stdio, "learn_fn", write)
+    async with seam02_composition() as composition:
+        runtime = composition.runtime
+        try:
+            async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+                first = group.create_task(mcp_stdio.learn_tool("cancelled"))
+                await entered.wait()
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                assert not writes
+                owned = composition._embedding_import_task
+                assert owned is not None and not owned.done() and runtime.lock is not None
+                assert any(row.task is owned for row in runtime.owned_snapshot()[1])
+                later = group.create_task(mcp_stdio.learn_tool("retried"))
+                await asyncio.sleep(0)
+                assert not later.done() and not writes
+                release.set()
+                await later
+        finally:
+            release.set()
+        assert imports == ["sentence_transformers"] and writes == ["retried"]
+    assert runtime.lock is None
+
+
+@pytest.mark.asyncio
+async def test_mcp_close_drains_pre_admitted_import_after_writer_cancel(seam02_composition, monkeypatch):
+    import importlib
+    import threading
+
+    from memory_server.transports import mcp_stdio
+
+    loop = asyncio.get_running_loop()
+    owned, submit, entered, closing = (asyncio.Event() for _ in range(4))
+    release = threading.Event()
+    original_import = importlib.import_module
+    original_warmup = mcp_stdio.MCPComposition._import_embedding_backend
+
+    def imported(name, *args, **kwargs):
+        if name != "sentence_transformers":
+            return original_import(name, *args, **kwargs)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5), "native import barrier was not released"
+        return object()
+
+    async def warmup(composition):
+        owned.set()
+        await submit.wait()
+        await original_warmup(composition)
+
+    async def unexpected_write(**kwargs):
+        pytest.fail("cancelled call must not enter the application write")
+
+    monkeypatch.setattr(importlib, "import_module", imported)
+    monkeypatch.setattr(mcp_stdio.MCPComposition, "_import_embedding_backend", warmup)
+    monkeypatch.setattr(mcp_stdio, "learn_fn", unexpected_write)
+    async with seam02_composition() as composition:
+        runtime = composition.runtime
+        hooks = runtime.dependencies.hooks
+        original_drain = hooks.drain_producers
+
+        async def drain(deadline):
+            closing.set()
+            await original_drain(deadline)
+
+        monkeypatch.setattr(hooks, "drain_producers", drain)
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            try:
+                writer = group.create_task(mcp_stdio.learn_tool("cancelled"))
+                await owned.wait()
+                writer.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await writer
+                close = group.create_task(composition.close())
+                await closing.wait()
+                assert runtime.lock is not None and not close.done()
+                submit.set()
+                await entered.wait()
+                assert runtime.lock is not None and not close.done()
+            finally:
+                submit.set()
+                release.set()
+            assert (await close).code is None
+    assert runtime.lock is None
+
 
 @pytest.mark.asyncio
 async def test_mcp_eof_waits_for_native_embedding_before_releasing_storage(tmp_path):

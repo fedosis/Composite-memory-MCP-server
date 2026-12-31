@@ -1200,17 +1200,13 @@ async def test_s19p_worker_secret_canary(p3_worker, monkeypatch, sink_capture, s
         # Fault below the real repository method, at SQL execution.
         from sqlalchemy.ext.asyncio import AsyncSession
 
-        monkeypatch.setattr(AsyncSession, "execute", fail)
-        worker.stop()
-        worker._stop_requested = False
-        original_sleep = asyncio.sleep
-
-        async def stopped(delay):
+        async def fail_poll(*args, **kwargs):
             worker.stop()
-            await original_sleep(0)
+            raise failure
 
-        monkeypatch.setattr(asyncio, "sleep", stopped)
-        await worker.run()
+        monkeypatch.setattr(AsyncSession, "execute", fail_poll)
+        async with asyncio.timeout(5):
+            await worker.run()
         monkeypatch.undo()
     elif site == "compact":
         from memory_server.providers.lancedb_provider import LanceDBProvider

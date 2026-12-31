@@ -9,6 +9,7 @@ Implements the highest-priority metrics from the metrics framework.
 import asyncio
 import json
 import statistics
+import sys
 import time
 from datetime import timedelta
 from uuid import uuid4
@@ -17,7 +18,7 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.server.fastmcp.exceptions import ToolError
-from mcp.types import TextContent
+from mcp.types import CallToolResult, TextContent
 from sqlalchemy import select
 from storage.outbox import OutboxEntryORM
 
@@ -42,13 +43,14 @@ pytestmark = pytest.mark.asyncio
 
 
 async def _call_tool(name: str, args: dict) -> dict:
-    """Call an MCP tool and parse the JSON result.
-
-    FastMCP's in-process call_tool returns
-    (content_list: list[TextContent], metadata: dict).
-    """
-    content_list, _ = await mcp.call_tool(name, args)
-    # content_list is a list of TextContent objects
+    """Call the identified in-process MCP server and decode its text result."""
+    result = await mcp.call_tool(name, args)
+    if isinstance(result, CallToolResult):
+        assert not result.isError, result.content
+        content_list = result.content
+    else:
+        content_list = result[0] if isinstance(result, tuple) else result
+    assert content_list and isinstance(content_list[0], TextContent), result
     return json.loads(content_list[0].text)
 
 
@@ -88,8 +90,15 @@ async def provider():
 
 
 @pytest.fixture
-async def benchmark_runtime(seam02_composition):
+async def benchmark_runtime(seam02_composition, monkeypatch):
     """Run benchmarks through the real, isolated MCP lifespan and owners."""
+    from memory_server.application.contracts import DirectCallerIdentity
+    from memory_server.transports.mcp_stdio import _DirectMCP, _tool_recipes
+
+    server = _DirectMCP(DirectCallerIdentity("direct:benchmark"))
+    for options, fn in _tool_recipes:
+        server.tool(**options)(fn)
+    monkeypatch.setattr(sys.modules[__name__], "mcp", server)
 
     def build_embedder(runtime):
         return MockEmbeddingProvider(vector_size=runtime.config.vector_size)
@@ -448,7 +457,7 @@ class TestPerformance:
         assert not (stdio_dir / ".env").exists()
         params = StdioServerParameters(
             command=_python(),
-            args=["-m", "memory_server.cli", "serve"],
+            args=["-m", "memory_server.cli", "serve", "--client-id", "benchmark"],
             cwd=str(stdio_dir),
             env=child_env,
         )

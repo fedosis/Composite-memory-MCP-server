@@ -140,6 +140,7 @@ class MCPComposition:
         self.app: MemoryApplication | None = None
         self.routers: dict[str, Any] = {}
         self.worker_task: asyncio.Task | None = None
+        self._embedding_import_task: asyncio.Task[None] | None = None
 
     @classmethod
     def create(cls) -> "MCPComposition":
@@ -253,18 +254,29 @@ class MCPComposition:
         )
 
         if worker is not None:
-            if isinstance(dependencies.embedder, SentenceTransformerEmbeddingProvider):
-                handle = await self.runtime.submit_native(
-                    importlib.import_module, "sentence_transformers", kind="mcp-embedding-import"
-                )
-                try:
-                    await handle.result()
-                except ImportError:
-                    logger.warning(
-                        "SentenceTransformer startup pre-import failed; lazy error/retry path remains enabled"
-                    )
             self.worker_task = self.runtime.spawn_owned_task(worker.run, kind="mcp-worker-parent")
             self.runtime.dependencies.hooks.worker_task = self.worker_task
+
+    async def prepare_embedding_import(self) -> None:
+        """Share one runtime-owned prewarm before writes can queue embedding work."""
+        if self.worker_task is None or not isinstance(
+            self.runtime.dependencies.embedder, SentenceTransformerEmbeddingProvider
+        ):
+            return
+        if self._embedding_import_task is None:
+            self._embedding_import_task = self.runtime.spawn_owned_task(
+                self._import_embedding_backend, kind="mcp-embedding-prewarm"
+            )
+        await asyncio.shield(self._embedding_import_task)
+
+    async def _import_embedding_backend(self) -> None:
+        handle = await self.runtime.submit_native(
+            importlib.import_module, "sentence_transformers", kind="mcp-embedding-import"
+        )
+        try:
+            await handle.result()
+        except ImportError:
+            logger.warning("SentenceTransformer pre-import failed; lazy error/retry path remains enabled")
 
     async def close(self) -> Any:
         return await self.runtime.close()
@@ -768,6 +780,7 @@ async def remember_tool(
     collector = get_collector()
     with collector.tool_call("remember") as _ctx:
         parsed_tags = _parse_tags_argument(tags)
+        await _runtime_or_raise().prepare_embedding_import()
         provider = await _get_provider()
         remember_kwargs = {
             "subject": subject,
@@ -826,6 +839,7 @@ async def learn_tool(
     collector = get_collector()
     with collector.tool_call("learn") as _ctx:
         parsed_tags = _parse_tags_argument(tags)
+        await _runtime_or_raise().prepare_embedding_import()
         provider = await _get_provider()
         learn_kwargs = {
             "provider": provider,
