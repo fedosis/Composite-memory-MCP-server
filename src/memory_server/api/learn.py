@@ -27,6 +27,7 @@ async def learn(
     *,
     native_submitter=None,
     caller_identity: DirectCallerIdentity | None = None,
+    tags: Optional[list[str]] = None,
 ) -> dict:
     """Extract facts, decisions, skills, and optionally beliefs from natural language text.
 
@@ -72,6 +73,7 @@ async def learn(
         llm_max_input_chars=llm_max_input_chars,
         llm_confidence_gate=llm_confidence_gate,
         caller_identity=caller_identity,
+        tags=list(tags) if tags else None,
     )
     return await MemoryService(
         provider._session_factory,

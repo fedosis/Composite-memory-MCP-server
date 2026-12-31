@@ -35,6 +35,11 @@
         "default": 0.6,
         "minimum": 0.0,
         "maximum": 1.0
+      },
+      "tags": {
+        "type": "string",
+        "description": "Optional JSON array of tag names; unresolvable names are dropped with a warning (no auto-create)",
+        "default": "[]"
       }
     },
     "required": ["text"],

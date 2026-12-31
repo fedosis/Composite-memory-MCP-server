@@ -1430,7 +1430,7 @@ async def test_v4b2_rebuild_reindex_owned_graph_and_deferred_head_0012():
     )
     _sha_pinned(
         "src/memory_server/api/get_context.py",
-        "41e2ec5ed12897acd4bbe18ef0991a10bdb7e352a0ac424555c12f1be2222897",
+        "736e20f2b307b6e6e77c86f345ff9fa62f3e7ac0a2f4f28403e50029780fbf64",
     )
     _sha_pinned(
         "src/memory_server/application/retrieval_candidates.py",
@@ -1447,7 +1447,7 @@ async def test_v4b2_rebuild_reindex_owned_graph_and_deferred_head_0012():
 
     assert _tree_sha(
         sorted((root / "contracts").glob("*.json"))
-    ) == "4ea119e9c06ed4b51db306fe08d2d24f3879059b8a77952c098e967195467d61"
+    ) == "f442965b86a264c007a19b1127eb7e30fcc12abd1e22f5b4d94aea6be439f87c"
     gateway_paths = [
         *sorted((root / "src/memory_server/application").glob("gateway_*.py")),
         *sorted((root / "src/memory_server/application").glob("remote_*.py")),
@@ -1462,13 +1462,13 @@ async def test_v4b2_rebuild_reindex_owned_graph_and_deferred_head_0012():
     assert schema_v1.schema_hash() == (
         "566f54db869829a6438f11d5d3ed24b20ace69062c8dea096f9220958da813b8"
     )
-    assert profile_migration.ACCEPTED_SQLITE_SCHEMA_REVISIONS == frozenset({"0012"})
+    assert profile_migration.ACCEPTED_SQLITE_SCHEMA_REVISIONS == frozenset({"0013"})
     assert ScriptDirectory.from_config(Config(str(root / "alembic.ini"))).get_heads() == [
-        "0012"
+        "0013"
     ]
     assert sorted(
         path.name for path in (root / "alembic/versions").glob("*.py")
-    )[-1] == "0012_pending_conflicts.py"
-    assert not any((root / "alembic/versions").glob("0013*.py"))
-    assert not any((root / "migrations/versions").glob("0013*.py"))
+    )[-1] == "0013_fact_decision_tags.py"
+    assert not any((root / "alembic/versions").glob("0014*.py"))
+    assert not any((root / "migrations/versions").glob("0014*.py"))
     assert len(list((root / "migrations/versions").glob("*.py"))) == 5

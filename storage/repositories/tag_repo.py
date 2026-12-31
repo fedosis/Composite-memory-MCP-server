@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import unicodedata
 import uuid
 from dataclasses import dataclass
@@ -11,11 +12,13 @@ from typing import Iterable, Sequence
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from storage.models.tag import BeliefTagORM, TagAliasORM, TagORM
+from storage.models.tag import BeliefTagORM, DecisionTagORM, FactTagORM, TagAliasORM, TagORM
 
 TAG_NAME_MAX_LENGTH = 128
 TAG_ID_PREFIX = "cmms-tag:"
 TAG_ID_NAMESPACE = uuid.NAMESPACE_URL
+
+logger = logging.getLogger(__name__)
 
 
 def normalize_tag_name(name: str) -> str:
@@ -212,3 +215,92 @@ class TagRepository:
         for belief_id, canonical_name in result.all():
             names.setdefault(belief_id, []).append(canonical_name)
         return names
+
+    async def resolve_many_strict(self, names: Sequence[str]) -> tuple[list[str], list[str]]:
+        tag_ids: list[str] = []
+        canonical_names: list[str] = []
+        seen: set[str] = set()
+        for raw in names:
+            if isinstance(raw, str):
+                if raw in seen:
+                    continue
+                seen.add(raw)
+            tag = await self.resolve_required(raw)
+            if tag.id not in tag_ids:
+                tag_ids.append(tag.id)
+            if tag.canonical_name not in canonical_names:
+                canonical_names.append(tag.canonical_name)
+        return tag_ids, canonical_names
+
+    async def resolve_many_learn(self, names: Sequence[str]) -> tuple[list[str], list[str]]:
+        tag_ids: list[str] = []
+        canonical_names: list[str] = []
+        for raw in names or []:
+            if not isinstance(raw, str) or not raw.strip():
+                logger.warning("Dropped unresolved learn tag %r (status=invalid)", raw)
+                continue
+            res = await self.resolve(raw)
+            if res.status != "match":
+                logger.warning("Dropped unresolved learn tag %r (status=%s)", raw, res.status)
+                continue
+            if res.tag.id not in tag_ids:
+                tag_ids.append(res.tag.id)
+            if res.tag.canonical_name not in canonical_names:
+                canonical_names.append(res.tag.canonical_name)
+        return tag_ids, canonical_names
+
+    async def resolve_filter_terms(self, names: Sequence[str]) -> list[tuple[str | None, str]]:
+        terms: list[tuple[str | None, str]] = []
+        seen: set[str] = set()
+        for raw in names or []:
+            if isinstance(raw, str):
+                if raw in seen:
+                    continue
+                seen.add(raw)
+            res = await self.resolve(raw)
+            if res.status == "ambiguous":
+                raise _ambiguous(raw, res.candidates)
+            terms.append((res.tag.id if res.status == "match" and res.tag is not None else None, raw))
+        return terms
+
+    async def _set_membership(self, orm_cls, column_name, record_id, tag_ids):
+        ordered = list(dict.fromkeys(tag_ids))
+        if not ordered:
+            return
+        column = getattr(orm_cls, column_name)
+        existing = set(
+            (await self._session.execute(select(orm_cls.tag_id).where(column == record_id))).scalars().all()
+        )
+        for tag_id in ordered:
+            if tag_id not in existing:
+                self._session.add(orm_cls(**{column_name: record_id, "tag_id": tag_id}))
+                existing.add(tag_id)
+        await self._session.flush()
+
+    async def set_fact_membership(self, fact_id: str, tag_ids: Sequence[str]) -> None:
+        await self._set_membership(FactTagORM, "fact_id", fact_id, tag_ids)
+
+    async def set_decision_membership(self, decision_id: str, tag_ids: Sequence[str]) -> None:
+        await self._set_membership(DecisionTagORM, "decision_id", decision_id, tag_ids)
+
+    async def _load_membership_names(self, orm_cls, column_name, record_ids) -> dict[str, list[str]]:
+        ids = tuple(dict.fromkeys(record_ids))
+        if not ids:
+            return {}
+        column = getattr(orm_cls, column_name)
+        result = await self._session.execute(
+            select(column, TagORM.canonical_name)
+            .join(TagORM, TagORM.id == orm_cls.tag_id)
+            .where(column.in_(ids))
+            .order_by(column, TagORM.canonical_name, TagORM.id)
+        )
+        names: dict[str, list[str]] = {}
+        for record_id, canonical_name in result.all():
+            names.setdefault(record_id, []).append(canonical_name)
+        return names
+
+    async def load_fact_tag_names(self, fact_ids: Iterable[str]) -> dict[str, list[str]]:
+        return await self._load_membership_names(FactTagORM, "fact_id", fact_ids)
+
+    async def load_decision_tag_names(self, decision_ids: Iterable[str]) -> dict[str, list[str]]:
+        return await self._load_membership_names(DecisionTagORM, "decision_id", decision_ids)

@@ -28,6 +28,7 @@ async def remember(
     graph: SimpleGraph | None = None,
     *,
     caller_identity: DirectCallerIdentity | None = None,
+    tags: Optional[list[str]] = None,
 ) -> dict:
     """Store a fact and return a provenance receipt.
 
@@ -74,5 +75,6 @@ async def remember(
         metadata=metadata,
         admission=admission,
         caller_identity=caller_identity,
+        tags=list(tags) if tags else None,
     )
     return await MemoryService(provider._session_factory).remember(command, graph=graph)

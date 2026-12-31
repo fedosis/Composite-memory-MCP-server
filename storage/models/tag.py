@@ -37,3 +37,17 @@ class BeliefTagORM(Base):
     __table_args__ = (Index("ix_belief_tags_tag_id_belief_id", "tag_id", "belief_id"),)
     belief_id: Mapped[str] = mapped_column(Text, ForeignKey("beliefs.id"), primary_key=True)
     tag_id: Mapped[str] = mapped_column(Text, ForeignKey("tags.id"), primary_key=True)
+
+
+class FactTagORM(Base):
+    __tablename__ = "fact_tags"
+    __table_args__ = (Index("ix_fact_tags_tag_id_fact_id", "tag_id", "fact_id"),)
+    fact_id: Mapped[str] = mapped_column(Text, ForeignKey("facts.id"), primary_key=True)
+    tag_id: Mapped[str] = mapped_column(Text, ForeignKey("tags.id"), primary_key=True)
+
+
+class DecisionTagORM(Base):
+    __tablename__ = "decision_tags"
+    __table_args__ = (Index("ix_decision_tags_tag_id_decision_id", "tag_id", "decision_id"),)
+    decision_id: Mapped[str] = mapped_column(Text, ForeignKey("decisions.id"), primary_key=True)
+    tag_id: Mapped[str] = mapped_column(Text, ForeignKey("tags.id"), primary_key=True)

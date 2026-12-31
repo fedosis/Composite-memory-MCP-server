@@ -21,6 +21,7 @@ async def search(
     *,
     owner_scope: str | None = None,
     all_owners: bool = False,
+    tags: list[str] | None = None,
 ) -> dict:
     """Search facts by keyword text with optional filters.
 
@@ -41,14 +42,17 @@ async def search(
 
     if limit is None:
         limit = get_settings().search_default_limit
-    facts: list[Fact] = await provider.search_facts(
-        text=query if query else None,
-        subject=subject,
-        predicate=predicate,
-        limit=limit,
-        include_inactive=include_inactive,
-        owner_scope=None if all_owners else owner_scope,
-    )
+    search_kwargs = {
+        "text": query if query else None,
+        "subject": subject,
+        "predicate": predicate,
+        "limit": limit,
+        "include_inactive": include_inactive,
+        "owner_scope": None if all_owners else owner_scope,
+    }
+    if tags:
+        search_kwargs["tags"] = list(tags)
+    facts: list[Fact] = await provider.search_facts(**search_kwargs)
 
     from storage.repositories.relation_repo import RelationRepository
 

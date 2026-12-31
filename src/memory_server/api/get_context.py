@@ -35,11 +35,13 @@ def _words(task: str) -> list[str]:
     return list(words.values())
 
 
-async def _lexical(repo, task, subject, *, limit, include_inactive, active_intent, owner_scope=None):
+async def _lexical(repo, task, subject, *, limit, include_inactive, active_intent, owner_scope=None, tags=None):
     filters: dict[str, Any] = {
         "lifecycle_state": None if include_inactive else "active",
         "owner_scope": owner_scope,
     }
+    if tags:
+        filters["tags"] = list(tags)
     if not include_inactive and task:
         filters["context_order"] = True
     facts = await repo.search(text=task or None, subject=subject, limit=limit, **filters)
@@ -127,6 +129,7 @@ async def get_context(
     context_sources: Callable[[str, int], Awaitable[tuple[SourceOutcome | None, GraphOutcome | None]]] | None = None,
     owner_scope: str | None = None,
     all_owners: bool = False,
+    tags: list[str] | None = None,
 ) -> dict:
     """Retrieve structured context for a task.
 
@@ -143,6 +146,8 @@ async def get_context(
     if all_owners and owner_scope is not None:
         raise ValueError("E_VALIDATION")
     scope = None if all_owners else owner_scope
+    tag_filter = bool(tags)
+    tag_values = list(tags) if tag_filter else None
     if max_results is None or overfetch_factor is None:
         from memory_server.settings import get_settings
 
@@ -161,12 +166,16 @@ async def get_context(
 
             raise UnknownDependencyError("context SQLite session")
         facts, decisions = await _legacy_reads(
-            provider, task, subject, max_results, decision_limit, include_inactive, owner_scope=scope
+            provider, task, subject, max_results, decision_limit, include_inactive, owner_scope=scope,
+            tags=tag_values,
         )
     else:
         active_intent = not include_inactive and any(char.isalnum() for char in task)
         candidates = min(100, 2 * max_results)
-        outcomes = await context_sources(task, candidates) if active_intent and context_sources else (None, None)
+        if tag_filter:
+            outcomes = (None, None)
+        else:
+            outcomes = await context_sources(task, candidates) if active_intent and context_sources else (None, None)
         async with await provider._get_session() as session, session.begin():
             # SQLAlchemy's logical begin alone does not establish SQLite read custody.
             await session.execute(text("BEGIN"))
@@ -180,8 +189,9 @@ async def get_context(
                 include_inactive=include_inactive,
                 active_intent=active_intent,
                 owner_scope=scope,
+                tags=tag_values,
             )
-            if active_intent:
+            if active_intent and not tag_filter:
                 facts = await _canonical_facts(
                     provider,
                     session,
@@ -192,12 +202,15 @@ async def get_context(
                     candidates=candidates,
                     owner_scope=scope,
                 )
-            decisions = await decision_repo.search(
-                text=task or None,
-                limit=decision_limit,
-                owner_scope=scope,
-                active_only=not include_inactive,
-            )
+            decision_kwargs: dict[str, Any] = {
+                "text": task or None,
+                "limit": decision_limit,
+                "owner_scope": scope,
+                "active_only": not include_inactive,
+            }
+            if tag_filter:
+                decision_kwargs["tags"] = tag_values
+            decisions = await decision_repo.search(**decision_kwargs)
     return _package(
         facts,
         decisions,
@@ -207,9 +220,13 @@ async def get_context(
     )
 
 
-async def _legacy_reads(provider, task, subject, max_results, decision_limit, include_inactive, *, owner_scope=None):
+async def _legacy_reads(
+    provider, task, subject, max_results, decision_limit, include_inactive, *, owner_scope=None, tags=None
+):
     """Compatibility for non-SQLite callers without projection custody."""
     fact_scope = {"owner_scope": owner_scope} if owner_scope is not None else {}
+    if tags:
+        fact_scope["tags"] = list(tags)
     facts = await provider.search_facts(
         text=task if task else None,
         subject=subject,
@@ -232,12 +249,15 @@ async def _legacy_reads(provider, task, subject, max_results, decision_limit, in
             if f.id not in existing_ids:
                 facts.append(f)
 
-    decisions = await provider.search_decisions(
-        text=task if task else None,
-        limit=decision_limit,
-        owner_scope=owner_scope,
-        active_only=not include_inactive,
-    )
+    decision_kwargs: dict[str, Any] = {
+        "text": task if task else None,
+        "limit": decision_limit,
+        "owner_scope": owner_scope,
+        "active_only": not include_inactive,
+    }
+    if tags:
+        decision_kwargs["tags"] = list(tags)
+    decisions = await provider.search_decisions(**decision_kwargs)
     return facts, decisions
 
 

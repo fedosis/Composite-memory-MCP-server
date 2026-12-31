@@ -653,25 +653,34 @@ async def test_v2c_retrieval_service_and_tool_identity_forwarding_schema(tmp_pat
 
     search_fields = [f.name for f in fields(SearchCommand)]
     assert search_fields[:5] == ["query", "subject", "predicate", "limit", "include_inactive"]
-    assert search_fields[5:] == ["caller_identity", "all_owners"]
+    assert search_fields[5:] == ["caller_identity", "all_owners", "tags"]
     assert SearchCommand().caller_identity is None and SearchCommand().all_owners is False
+    assert SearchCommand().tags is None
     context_fields = [f.name for f in fields(ContextCommand)]
     assert context_fields[:4] == ["task", "subject", "max_results", "include_inactive"]
-    assert context_fields[4:] == ["caller_identity", "all_owners"]
+    assert context_fields[4:] == ["caller_identity", "all_owners", "tags"]
     assert ContextCommand(task="t").caller_identity is None
     assert ContextCommand(task="t").all_owners is False
+    assert ContextCommand(task="t").tags is None
     assert [f.name for f in fields(GetBeliefCommand)] == [
         "proposition", "lifecycle_state", "min_confidence", "tags",
         "source", "creator", "source_id", "limit",
     ]
 
-    for name in ("search_tool", "get_context_tool", "get_belief_tool"):
+    for name in ("search_tool", "get_context_tool"):
         signature = inspect.signature(getattr(mcp_stdio, name))
         parameters = list(signature.parameters.values())
-        assert parameters[-1].name == "all_owners"
-        assert parameters[-1].default is False
+        assert parameters[-2].name == "all_owners"
+        assert parameters[-2].default is False
+        assert parameters[-1].name == "tags"
+        assert parameters[-1].default == ""
+        assert parameters[-1].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
         assert "caller_identity" not in signature.parameters
         assert "owner" not in signature.parameters
+    signature = inspect.signature(mcp_stdio.get_belief_tool)
+    assert list(signature.parameters.values())[-1].name == "all_owners"
+    assert "caller_identity" not in signature.parameters
+    assert "owner" not in signature.parameters
 
     provider = _provider(tmp_path, "tools.db")
     await provider.initialize()

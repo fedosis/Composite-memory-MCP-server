@@ -84,6 +84,11 @@
           "type": "string",
           "enum": ["unclassified", "legacy_label", "known_identity"],
           "description": "Ownership classification of the row"
+        },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Canonical tag names; present only on tagged rows in direct MCP search/get_context responses"
         }
       },
       "required": ["id", "subject", "predicate", "object", "confidence", "source", "created_at"]

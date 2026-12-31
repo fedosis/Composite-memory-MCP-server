@@ -26,7 +26,7 @@ async def projection_owner(root, embedder=None, *, live_target=None, unavailable
         await provider.initialize()
         async with provider.engine.begin() as connection:
             await connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
-            await connection.execute(text("INSERT INTO alembic_version VALUES ('0012')"))
+            await connection.execute(text("INSERT INTO alembic_version VALUES ('0013')"))
             await connection.execute(text(
                 "INSERT INTO facts(id,subject,predicate,object,dedup_key,confidence,creator,source,"
                 "created_at,updated_at,verification_status,lifecycle_state,version) VALUES "
@@ -467,7 +467,7 @@ async def started_worker_owner(root):
         await provider.initialize()
         async with provider.engine.begin() as connection:
             await connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
-            await connection.execute(text("INSERT INTO alembic_version VALUES ('0012')"))
+            await connection.execute(text("INSERT INTO alembic_version VALUES ('0013')"))
         return provider
 
     async def worker(owner):
@@ -887,7 +887,7 @@ async def test_s20a_snapshot_owner_wal(tmp_path, monkeypatch):
                                                                                      batch_size=1)]
         assert calls == ["borrowed-backup"], "S20A_SNAPSHOT: real backup not executed"
         assert runtime.dependencies.sqlite.engine is engine, "S20A_SNAPSHOT: owner engine replaced"
-        assert observations == [("ok", "0012", [])], "S20A_SNAPSHOT: integrity/revision"
+        assert observations == [("ok", "0013", [])], "S20A_SNAPSHOT: integrity/revision"
         assert len(eligible) == 1 and eligible[0].record_id == "f", "S20A_SNAPSHOT: exact eligible ID"
         payload = dict(expected[0])
         payload.pop("id")

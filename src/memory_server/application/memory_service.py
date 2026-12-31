@@ -154,7 +154,7 @@ class MemoryService:
             self._session_factory,
             max_active_beliefs=self._policy.max_active_beliefs,
         )
-        result = await service.remember(
+        kwargs = dict(
             subject=command.subject,
             predicate=command.predicate,
             object=command.object,
@@ -163,6 +163,9 @@ class MemoryService:
             metadata=receipt_metadata or None,
             caller_identity=command.caller_identity,
         )
+        if command.tags:
+            kwargs["tags"] = list(command.tags)
+        result = await service.remember(**kwargs)
 
         evidence = receipt_metadata.get("evidence") if receipt_metadata else None
         derived_from = evidence.get("derived_from") if isinstance(evidence, dict) else None
@@ -242,8 +245,7 @@ class MemoryService:
             self._session_factory,
             max_active_beliefs=self._policy.max_active_beliefs,
         )
-        return await service.remember_in_session(
-            session,
+        kwargs = dict(
             subject=command.subject,
             predicate=command.predicate,
             object=command.object,
@@ -252,6 +254,9 @@ class MemoryService:
             metadata=receipt_metadata or None,
             caller_identity=command.caller_identity,
         )
+        if command.tags:
+            kwargs["tags"] = list(command.tags)
+        return await service.remember_in_session(session, **kwargs)
 
     async def learn(self, command: LearnCommand) -> dict:
         """Extract and store facts/decisions/skills (+ beliefs) for one text.
@@ -278,6 +283,8 @@ class MemoryService:
             kwargs["llm_confidence_gate"] = command.llm_confidence_gate
         if command.caller_identity is not None:
             kwargs["caller_identity"] = command.caller_identity
+        if command.tags:
+            kwargs["tags"] = list(command.tags)
 
         service = MemoryIngestionService(
             self._session_factory,

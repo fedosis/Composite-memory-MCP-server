@@ -89,8 +89,7 @@ class RetrievalService:
         owner_scope = (
             identity.canonical if identity is not None and not command.all_owners else None
         )
-        return await search(
-            self._provider,
+        kwargs = dict(
             query=command.query,
             subject=self._optional(command.subject),
             predicate=self._optional(command.predicate),
@@ -99,6 +98,9 @@ class RetrievalService:
             owner_scope=owner_scope,
             all_owners=command.all_owners,
         )
+        if command.tags:
+            kwargs["tags"] = list(command.tags)
+        return await search(self._provider, **kwargs)
 
     async def get_context(self, command: ContextCommand) -> dict:
         max_results = self._policy.context_default_limit if command.max_results is None else command.max_results
@@ -107,8 +109,7 @@ class RetrievalService:
             identity.canonical if identity is not None and not command.all_owners else None
         )
 
-        return await get_context(
-            self._provider,
+        kwargs = dict(
             task=command.task,
             subject=self._optional(command.subject),
             max_results=max_results,
@@ -122,6 +123,9 @@ class RetrievalService:
             owner_scope=owner_scope,
             all_owners=command.all_owners,
         )
+        if command.tags:
+            kwargs["tags"] = list(command.tags)
+        return await get_context(self._provider, **kwargs)
 
     async def context_sources(
         self, task: str, limit: int, *, owner_scope: str | None = None

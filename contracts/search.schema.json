@@ -42,6 +42,11 @@
         "default": 50,
         "minimum": 1,
         "maximum": 1000
+      },
+      "tags": {
+        "type": "string",
+        "description": "Optional JSON array of tag names; all tags must match (AND), resolved strictly; no auto-create",
+        "default": ""
       }
     },
     "additionalProperties": false

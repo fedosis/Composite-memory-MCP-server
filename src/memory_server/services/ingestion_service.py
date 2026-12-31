@@ -367,6 +367,7 @@ class MemoryIngestionService:
         metadata: dict[str, Any] | None = None,
         *,
         caller_identity: DirectCallerIdentity | None = None,
+        tags: list[str] | None = None,
     ) -> dict:
         """Store a fact + receipt + outbox entry in a single transaction.
 
@@ -388,8 +389,7 @@ class MemoryIngestionService:
         _validate_remember_inputs(subject, predicate, object, confidence)
         async with self._session_factory() as session:
             async with session.begin():
-                return await self.remember_in_session(
-                    session,
+                kwargs = dict(
                     subject=subject,
                     predicate=predicate,
                     object=object,
@@ -398,6 +398,9 @@ class MemoryIngestionService:
                     metadata=metadata,
                     caller_identity=caller_identity,
                 )
+                if tags:
+                    kwargs["tags"] = tags
+                return await self.remember_in_session(session, **kwargs)
 
     async def remember_in_session(
         self,
@@ -410,9 +413,14 @@ class MemoryIngestionService:
         source: str = "user",
         metadata: dict[str, Any] | None = None,
         caller_identity: DirectCallerIdentity | None = None,
+        tags: list[str] | None = None,
     ) -> dict:
         """Write using only the caller's session, without commit or external effects."""
         _validate_remember_inputs(subject, predicate, object, confidence)
+        tag_repo = TagRepository(session)
+        tag_ids: list[str] = []
+        if tags:
+            tag_ids, _ = await tag_repo.resolve_many_strict(tags)
         now = datetime.now(timezone.utc)
         fact_id = str(uuid4())
         owner = caller_identity.canonical if caller_identity is not None else None
@@ -429,6 +437,8 @@ class MemoryIngestionService:
                 previous_confidence=existing.confidence,
             )
             await _record_fact_conflicts(session, stored_fact)
+            if tag_ids:
+                await tag_repo.set_fact_membership(stored_fact.id, tag_ids)
             return {"receipt": stored_receipt, "fact": stored_fact}
 
         # Create fact. The savepoint makes a concurrent duplicate
@@ -458,6 +468,8 @@ class MemoryIngestionService:
         try:
             async with session.begin_nested():
                 stored_fact = await fact_repo.create(fact)
+                if tag_ids:
+                    await tag_repo.set_fact_membership(stored_fact.id, tag_ids)
         except IntegrityError as exc:
             expected_message = (
                 "UNIQUE constraint failed: facts.owner, facts.dedup_key"
@@ -481,6 +493,8 @@ class MemoryIngestionService:
                 previous_confidence=keeper.confidence,
             )
             await _record_fact_conflicts(session, stored_fact)
+            if tag_ids:
+                await tag_repo.set_fact_membership(stored_fact.id, tag_ids)
             return {"receipt": stored_receipt, "fact": stored_fact}
 
         # Create receipt
@@ -547,6 +561,7 @@ class MemoryIngestionService:
         llm_max_input_chars: int = 8000,
         llm_confidence_gate: float = LLM_CONFIDENCE_GATE,
         caller_identity: DirectCallerIdentity | None = None,
+        tags: list[str] | None = None,
     ) -> dict:
         """Extract and store facts, decisions, skills in one transaction.
 
@@ -726,6 +741,10 @@ class MemoryIngestionService:
                 skill_repo = SkillRepository(session)
                 receipt_repo = ReceiptRepository(session)
                 outbox_repo = OutboxRepository(session)
+                tag_repo = TagRepository(session)
+                tag_ids: list[str] = []
+                if tags:
+                    tag_ids, _ = await tag_repo.resolve_many_learn(tags)
 
                 created_facts: list[Fact] = []
 
@@ -746,6 +765,8 @@ class MemoryIngestionService:
                             previous_confidence=existing.confidence,
                         )
                         await _record_fact_conflicts(session, stored_fact)
+                        if tag_ids:
+                            await tag_repo.set_fact_membership(stored_fact.id, tag_ids)
                         facts_result.append({
                             "receipt": stored_receipt.model_dump(mode="json"),
                             "item": stored_fact.model_dump(mode="json"),
@@ -772,6 +793,8 @@ class MemoryIngestionService:
                     try:
                         async with session.begin_nested():
                             stored_fact = await fact_repo.create(fact)
+                            if tag_ids:
+                                await tag_repo.set_fact_membership(stored_fact.id, tag_ids)
                     except IntegrityError as exc:
                         expected_message = (
                             "UNIQUE constraint failed: facts.owner, facts.dedup_key"
@@ -809,6 +832,8 @@ class MemoryIngestionService:
                             previous_confidence=keeper_fact.confidence,
                         )
                         await _record_fact_conflicts(session, stored_fact)
+                        if tag_ids:
+                            await tag_repo.set_fact_membership(stored_fact.id, tag_ids)
                         facts_result.append({
                             "receipt": stored_receipt.model_dump(mode="json"),
                             "item": stored_fact.model_dump(mode="json"),
@@ -937,6 +962,9 @@ class MemoryIngestionService:
                         ):
                             raise
                         continue
+
+                    if tag_ids:
+                        await tag_repo.set_decision_membership(stored_decision.id, tag_ids)
 
                     receipt = MemoryReceipt(
                         id=decision_id,

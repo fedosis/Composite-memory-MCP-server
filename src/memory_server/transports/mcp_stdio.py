@@ -591,6 +591,45 @@ async def _get_hybrid_router() -> HybridRouter:
     return await _runtime_or_raise().get_hybrid_router()
 
 
+def _parse_tags_argument(raw: str) -> list[str]:
+    try:
+        parsed = json.loads(raw) if raw else []
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ValueError("E_TAG_INVALID: tags must be a JSON array of strings") from exc
+    if not isinstance(parsed, list) or any(not isinstance(tag, str) for tag in parsed):
+        raise ValueError("E_TAG_INVALID: tags must be a JSON array of strings")
+    return parsed
+
+
+async def _attach_display_tags(provider, *, facts=None, decisions=None) -> None:
+    facts = facts or []
+    decisions = decisions or []
+    if not facts and not decisions:
+        return
+    if not callable(getattr(provider, "_get_session", None)):
+        return  # fake-provider safety
+    fact_ids = [r["id"] for r in facts if isinstance(r, dict) and isinstance(r.get("id"), str)]
+    decision_ids = [
+        r["id"] for r in decisions if isinstance(r, dict) and isinstance(r.get("id"), str)
+    ]
+    if not fact_ids and not decision_ids:
+        return
+    from storage.repositories.tag_repo import TagRepository
+
+    async with await provider._get_session() as session:
+        repo = TagRepository(session)
+        fact_names = await repo.load_fact_tag_names(fact_ids) if fact_ids else {}
+        decision_names = await repo.load_decision_tag_names(decision_ids) if decision_ids else {}
+    for row in facts:
+        names = fact_names.get(row.get("id"))
+        if names:
+            row["tags"] = list(names)
+    for row in decisions:
+        names = decision_names.get(row.get("id"))
+        if names:
+            row["tags"] = list(names)
+
+
 def _find_exact_match(beliefs: list, proposition: str):
     norm = proposition.strip().lower()
     for b in beliefs:
@@ -617,6 +656,7 @@ async def search_tool(
     limit: int = get_settings().search_default_limit,
     include_inactive: bool = False,
     all_owners: bool = False,
+    tags: str = "",
 ) -> str:
     """Search stored facts by keyword text with optional filters.
 
@@ -628,19 +668,24 @@ async def search_tool(
     """
     collector = get_collector()
     with collector.tool_call("search") as _ctx:
+        parsed_tags = _parse_tags_argument(tags)
         provider = await _get_provider()
         identity = _request_identity.get()
         owner_scope = identity.canonical if identity is not None and not all_owners else None
-        result = await search_fn(
-            provider,
-            query=query,
-            subject=subject if subject else None,
-            predicate=predicate if predicate else None,
-            limit=limit,
-            include_inactive=include_inactive,
-            owner_scope=owner_scope,
-            all_owners=all_owners,
-        )
+        kwargs = {
+            "query": query,
+            "subject": subject if subject else None,
+            "predicate": predicate if predicate else None,
+            "limit": limit,
+            "include_inactive": include_inactive,
+            "owner_scope": owner_scope,
+            "all_owners": all_owners,
+        }
+        if parsed_tags:
+            kwargs["tags"] = parsed_tags
+        result = await search_fn(provider, **kwargs)
+        if result.get("results"):
+            await _attach_display_tags(provider, facts=result["results"])
         return json.dumps(result)
 
 
@@ -651,6 +696,7 @@ async def get_context_tool(
     subject: str = "",
     max_results: int = get_settings().context_default_limit,
     all_owners: bool = False,
+    tags: str = "",
 ) -> str:
     """Retrieve structured context about a task.
 
@@ -661,6 +707,7 @@ async def get_context_tool(
     """
     collector = get_collector()
     with collector.tool_call("get_context") as _ctx:
+        parsed_tags = _parse_tags_argument(tags)
         app = _runtime_or_raise().app
         if app is None:
             raise RuntimeNotReadyError()
@@ -671,8 +718,15 @@ async def get_context_tool(
                 max_results=max_results,
                 caller_identity=_request_identity.get(),
                 all_owners=all_owners,
+                tags=parsed_tags if parsed_tags else None,
             ),
         )
+        if result.get("facts") or result.get("decisions"):
+            await _attach_display_tags(
+                await _get_provider(),
+                facts=result.get("facts", []),
+                decisions=result.get("decisions", []),
+            )
         return json.dumps(result)
 
 
@@ -684,6 +738,7 @@ async def remember_tool(
     object: str,
     confidence: float = 1.0,
     source: str = "user",
+    tags: str = "[]",
 ) -> str:
     """Store a fact and generate a provenance receipt.
 
@@ -700,6 +755,7 @@ async def remember_tool(
     """
     collector = get_collector()
     with collector.tool_call("remember") as _ctx:
+        parsed_tags = _parse_tags_argument(tags)
         provider = await _get_provider()
         remember_kwargs = {
             "subject": subject,
@@ -709,6 +765,8 @@ async def remember_tool(
             "source": source,
             "caller_identity": _request_identity.get(),
         }
+        if parsed_tags:
+            remember_kwargs["tags"] = parsed_tags
         try:
             graph_router = await _get_graph_router()
         except RuntimeError as exc:
@@ -735,6 +793,7 @@ async def learn_tool(
     source: str = "user",
     extract_beliefs: bool = False,
     min_belief_confidence: float = get_settings().min_belief_confidence,
+    tags: str = "[]",
 ) -> str:
     """Extract and store facts, decisions, skills, and optionally beliefs from text.
 
@@ -754,15 +813,19 @@ async def learn_tool(
     """
     collector = get_collector()
     with collector.tool_call("learn") as _ctx:
+        parsed_tags = _parse_tags_argument(tags)
         provider = await _get_provider()
-        result = await learn_fn(
-            provider=provider,
-            text=text,
-            source=source,
-            extract_beliefs=extract_beliefs,
-            min_belief_confidence=min_belief_confidence,
-            caller_identity=_request_identity.get(),
-        )
+        learn_kwargs = {
+            "provider": provider,
+            "text": text,
+            "source": source,
+            "extract_beliefs": extract_beliefs,
+            "min_belief_confidence": min_belief_confidence,
+            "caller_identity": _request_identity.get(),
+        }
+        if parsed_tags:
+            learn_kwargs["tags"] = parsed_tags
+        result = await learn_fn(**learn_kwargs)
 
         return json.dumps(result)
 

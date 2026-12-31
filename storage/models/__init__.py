@@ -14,7 +14,7 @@ from storage.models.receipt import MemoryReceiptORM  # noqa: F401, E402
 from storage.models.relation import ClaimRelationORM  # noqa: F401, E402
 from storage.models.relation_revision import RelationRevisionORM  # noqa: F401, E402
 from storage.models.skill import SkillORM  # noqa: F401, E402
-from storage.models.tag import BeliefTagORM, TagAliasORM, TagORM  # noqa: F401, E402
+from storage.models.tag import BeliefTagORM, DecisionTagORM, FactTagORM, TagAliasORM, TagORM  # noqa: F401, E402
 from storage.outbox import OutboxEntryORM  # noqa: F401, E402
 
 __all__ = [
@@ -34,6 +34,8 @@ __all__ = [
     "SkillORM",
     "OutboxEntryORM",
     "BeliefTagORM",
+    "DecisionTagORM",
+    "FactTagORM",
     "TagAliasORM",
     "TagORM",
 ]

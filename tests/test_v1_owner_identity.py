@@ -411,6 +411,7 @@ def _trace_parts(trace, root, name):
 
 
 _ALL_OWNERS_TOOLS = {"search", "get_context", "get_belief", "route", "semantic_search", "graph_search"}
+_TAG_PROPERTY_TOOLS = {"search", "get_context", "remember", "learn"}
 _CONTRACT_STRIPPED = frozenset({"tag", "conflicts"})
 
 
@@ -431,6 +432,20 @@ def _contract(init, listing):
                 schema = {**schema, "properties": {k: v for k, v in properties.items() if k != "all_owners"}}
         else:
             _require("all_owners" not in properties, ("identity schema", tool.name))
+        if tool.name in _TAG_PROPERTY_TOOLS and "tags" in schema.get("properties", {}):
+            current_properties = schema.get("properties", {})
+            _require(
+                current_properties["tags"] == {
+                    "default": "[]" if tool.name in {"remember", "learn"} else "",
+                    "title": "Tags",
+                    "type": "string",
+                },
+                ("tags schema", tool.name),
+            )
+            schema = {
+                **schema,
+                "properties": {k: v for k, v in current_properties.items() if k != "tags"},
+            }
         if tool.name in _CONTRACT_STRIPPED:
             continue
         tools.append({"name": tool.name, "schema": schema, "sha256": _digest(schema)})

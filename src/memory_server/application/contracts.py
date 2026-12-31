@@ -117,6 +117,7 @@ class RememberCommand:
     metadata: dict[str, Any] | None = None
     admission: Any | None = None
     caller_identity: DirectCallerIdentity | None = None
+    tags: list[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +133,7 @@ class LearnCommand:
     llm_max_input_chars: Optional[int] = None
     llm_confidence_gate: Optional[float] = None
     caller_identity: DirectCallerIdentity | None = None
+    tags: list[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +184,7 @@ class SearchCommand:
     include_inactive: bool = False
     caller_identity: DirectCallerIdentity | None = None
     all_owners: bool = False
+    tags: list[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +195,7 @@ class ContextCommand:
     include_inactive: bool = False
     caller_identity: DirectCallerIdentity | None = None
     all_owners: bool = False
+    tags: list[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)

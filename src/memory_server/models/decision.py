@@ -32,5 +32,6 @@ class Decision(BaseModel):
 
     _owner: str | None = PrivateAttr()
     _creator_kind: str = PrivateAttr()
+    _tags: list[str] = PrivateAttr(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)

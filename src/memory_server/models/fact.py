@@ -32,6 +32,7 @@ class Fact(BaseModel):
 
     _owner: str | None = PrivateAttr()
     _creator_kind: str = PrivateAttr()
+    _tags: list[str] = PrivateAttr(default_factory=list)
 
     @field_validator("version", mode="before")
     @classmethod

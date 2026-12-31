@@ -3,6 +3,7 @@
 from typing import Optional
 
 from sqlalchemy import select
+from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from memory_server.models import Decision
@@ -12,6 +13,21 @@ from storage.dedup import (
     decision_dedup_key,
 )
 from storage.models.decision import DecisionORM
+from storage.repositories.tag_repo import TagRepository
+
+
+def _tag_predicate(terms):
+    clauses, params = [], {}
+    for i, (tag_id, _raw) in enumerate(terms):
+        if tag_id is None:
+            clauses.append("(1 = 0)")
+        else:
+            params[f"tid{i}"] = tag_id
+            clauses.append(
+                f"(EXISTS (SELECT 1 FROM decision_tags dt{i} INDEXED BY ix_decision_tags_tag_id_decision_id "
+                f"WHERE dt{i}.decision_id = decisions.id AND dt{i}.tag_id = :tid{i}))"
+            )
+    return " AND ".join(clauses), params
 
 
 class DecisionRepository:
@@ -29,7 +45,9 @@ class DecisionRepository:
 
     async def get(self, decision_id: str) -> Optional[Decision]:
         result = await self._session.get(DecisionORM, decision_id)
-        return result.to_pydantic() if result else None
+        if result is None:
+            return None
+        return (await self._with_display_tags([result.to_pydantic()]))[0]
 
     async def update(self, decision_id: str, **kwargs) -> Optional[Decision]:
         orm = await self._session.get(DecisionORM, decision_id)
@@ -112,8 +130,13 @@ class DecisionRepository:
         *,
         owner_scope: str | None = None,
         active_only: bool = False,
+        tags: list[str] | None = None,
     ) -> list[Decision]:
+        terms = await TagRepository(self._session).resolve_filter_terms(tags) if tags else []
         stmt = select(DecisionORM)
+        if terms:
+            clause, tag_params = _tag_predicate(terms)
+            stmt = stmt.where(sql_text(clause))
         if context is not None:
             # DB-4: stored context is canonical, so the filter is canonicalized
             # with the same contract (' ctx ' finds 'ctx').
@@ -145,8 +168,20 @@ class DecisionRepository:
         stmt = stmt.order_by(
             DecisionORM.created_at.desc(), DecisionORM.id.desc()
         ).limit(limit)
-        result = await self._session.execute(stmt)
-        return [row.to_pydantic() for row in result.scalars().all()]
+        if terms:
+            result = await self._session.execute(stmt, tag_params)
+        else:
+            result = await self._session.execute(stmt)
+        return await self._with_display_tags([row.to_pydantic() for row in result.scalars().all()])
+
+    async def _with_display_tags(self, decisions):
+        if not decisions:
+            return decisions
+        names = await TagRepository(self._session).load_decision_tag_names([d.id for d in decisions])
+        for decision in decisions:
+            if names.get(decision.id):
+                decision._tags = list(names[decision.id])
+        return decisions
 
     async def delete(self, decision_id: str) -> bool:
         orm = await self._session.get(DecisionORM, decision_id)

@@ -192,17 +192,25 @@ def expected_current_mcp_tools(historical_tools):
     assert [tool["name"] for tool in tools] == list(EXPECTED_MCP_TOOLS)
     include_inactive = {"default": False, "title": "Include Inactive", "type": "boolean"}
     all_owners = {"default": False, "title": "All Owners", "type": "boolean"}
+    tags_empty = {"default": "", "title": "Tags", "type": "string"}
+    tags_array = {"default": "[]", "title": "Tags", "type": "string"}
     additions = {
         "invalidate": {
             "to_state": {"default": "discarded", "title": "To State", "type": "string"},
             "superseded_by": {"default": "", "title": "Superseded By", "type": "string"},
         },
         "route": {"include_inactive": include_inactive.copy(), "all_owners": all_owners.copy()},
-        "search": {"include_inactive": include_inactive.copy(), "all_owners": all_owners.copy()},
-        "get_context": {"all_owners": all_owners.copy()},
+        "search": {
+            "include_inactive": include_inactive.copy(),
+            "all_owners": all_owners.copy(),
+            "tags": tags_empty.copy(),
+        },
+        "get_context": {"all_owners": all_owners.copy(), "tags": tags_empty.copy()},
         "get_belief": {"all_owners": all_owners.copy()},
         "semantic_search": {"include_inactive": include_inactive.copy(), "all_owners": all_owners.copy()},
         "graph_search": {"all_owners": all_owners.copy()},
+        "remember": {"tags": tags_array.copy()},
+        "learn": {"tags": tags_array.copy()},
     }
     for tool in tools:
         fields = additions.get(tool["name"], {})
@@ -263,6 +271,9 @@ def expected_current_contract_inventory(historical_contracts):
     for name in ("search", "get_context", "get_belief", "route", "semantic_search", "graph_search"):
         assert "all_owners" not in tools[name]
         tools[name] = sorted([*tools[name], "all_owners"])
+    for name in ("remember", "learn", "search", "get_context"):
+        assert "tags" not in tools[name]
+        tools[name] = sorted([*tools[name], "tags"])
     return contracts
 
 

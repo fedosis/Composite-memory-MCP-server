@@ -1196,13 +1196,14 @@ class SQLiteProvider:
         lifecycle_state: Optional[str] = None,
         *,
         owner_scope: str | None = None,
+        tags: list[str] | None = None,
     ) -> list[Fact]:
         async with await self._get_session() as session:
             repo = await self._get_fact_repo(session)
             effective_state = lifecycle_state
             if effective_state is None and not include_inactive:
                 effective_state = "active"
-            return await repo.search(
+            kwargs = dict(
                 subject=subject,
                 predicate=predicate,
                 object=object,
@@ -1214,6 +1215,9 @@ class SQLiteProvider:
                 limit=limit,
                 owner_scope=owner_scope,
             )
+            if tags:
+                kwargs["tags"] = list(tags)
+            return await repo.search(**kwargs)
 
     async def update_fact(self, fact_id: str, **kwargs: Any) -> Optional[Fact]:
         async with await self._get_session() as session:
@@ -1266,10 +1270,11 @@ class SQLiteProvider:
         *,
         owner_scope: str | None = None,
         active_only: bool = False,
+        tags: list[str] | None = None,
     ) -> list[Decision]:
         async with await self._get_session() as session:
             repo = await self._get_decision_repo(session)
-            return await repo.search(
+            kwargs = dict(
                 context=context,
                 choice=choice,
                 reason=reason,
@@ -1279,6 +1284,9 @@ class SQLiteProvider:
                 owner_scope=owner_scope,
                 active_only=active_only,
             )
+            if tags:
+                kwargs["tags"] = list(tags)
+            return await repo.search(**kwargs)
 
     async def delete_decision(self, decision_id: str) -> bool:
         async with await self._get_session() as session:
