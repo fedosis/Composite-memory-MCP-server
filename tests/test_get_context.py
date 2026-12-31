@@ -333,15 +333,16 @@ def quality_cases(*, long_only=False):
 
 async def seed_quality_facts(provider, corpus):
     for fields in corpus["fixtures"]:
-        await provider.create_fact(
-            Fact(
-                **fields,
-                created_at=datetime.fromisoformat(corpus["created_at"]),
-                updated_at=datetime.fromisoformat(corpus["updated_at"]),
-                verification_status=corpus["verification_status"],
-                lifecycle_state="active",
-            )
+        fact = Fact(
+            **fields,
+            created_at=datetime.fromisoformat(corpus["created_at"]),
+            updated_at=datetime.fromisoformat(corpus["updated_at"]),
+            verification_status=corpus["verification_status"],
+            lifecycle_state="active",
         )
+        fact._owner = None
+        fact._creator_kind = "legacy_label"
+        await provider.create_fact(fact)
     for action in corpus["lifecycle_actions"]:
         # Deliberately don't pass the projection: this fixture represents lag.
         retired = await invalidate(

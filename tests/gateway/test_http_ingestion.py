@@ -122,7 +122,11 @@ class Leases:
     async def acquire(self, ctx):
         self.acquisitions.append((ctx.request_id, ctx.profile_id))
         application = self.applications[ctx.profile_id]
-        yield ProfileSession(binding=object(), application=application, runtime=object())
+        yield ProfileSession(
+            binding=SimpleNamespace(profile=SimpleNamespace(id=ctx.profile_id)),
+            application=application,
+            runtime=object(),
+        )
 
 
 def remember_body(subject="User", predicate="prefers", object="concise durable answers", **updates):
@@ -618,14 +622,24 @@ async def test_legacy_remember_characterization_unchanged(harness):
     assert reinforced["fact"].id == result["fact"].id
     assert reinforced["fact"].version == 2
     assert reinforced["receipt"].history[-1]["kind"] == "reinforce"
-    before = await counts(harness.providers["alpha"])
     remote = await post(harness, remember_body("Legacy", "keeps", "existing behavior"))
-    assert remote.status == 428
-    assert remote.json["error"]["code"] == "E_PRECONDITION_REQUIRED"
-    assert remote.json["error"]["details"] == {"id": result["fact"].id}
-    assert await counts(harness.providers["alpha"]) == before
+    assert remote.status == 201
+    remote_id = remote.json["memories"][0]["id"]
+    assert remote_id != result["fact"].id
+    assert await counts(harness.providers["alpha"]) == (2, 2, 2, 1)
     async with harness.providers["alpha"]._session_factory() as session:
         assert (await FactRepository(session).get(result["fact"].id)).version == 2
+        rows = {
+            ident: (
+                await session.execute(
+                    text("SELECT owner,creator_kind FROM facts WHERE id=:id"),
+                    {"id": ident},
+                )
+            ).one()
+            for ident in (remote_id, result["fact"].id)
+        }
+    assert rows[remote_id] == ("gateway:alpha", "known_identity")
+    assert rows[result["fact"].id][0] is None
 
 LEARN_TEXT = "Postgres is a reliable relational database."
 MIXED_TEXT = (
@@ -853,8 +867,16 @@ async def test_learn_13_legacy_parity(harness):
     assert second["facts"][0]["item"]["version"] == 2
     assert second["facts"][0]["receipt"]["history"][-1]["kind"] == "reinforce"
     r = await learn_post(harness)
-    assert r.status == 428
-    assert await counts(harness.providers["alpha"]) == (1, 1, 1, 0)
+    assert r.status == 201
+    new_id = next(m["id"] for m in r.json["memories"] if m["memory_type"] == "fact")
+    assert new_id != first["facts"][0]["item"]["id"]
+    assert await counts(harness.providers["alpha"]) == (2, 2, 2, 1)
+    async with harness.providers["alpha"]._session_factory() as session:
+        assert (
+            await session.execute(
+                text("SELECT owner,creator_kind FROM facts WHERE id=:id"), {"id": new_id}
+            )
+        ).one() == ("gateway:alpha", "known_identity")
 
 
 async def test_learn_14_soft_limit(harness, monkeypatch):

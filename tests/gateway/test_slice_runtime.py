@@ -105,6 +105,8 @@ def seed_fact(provider, ident: str, marker: str, *, lifecycle_state="active"):
                         verification_status="candidate",
                         lifecycle_state=lifecycle_state,
                         version="1",
+                        owner=None,
+                        creator_kind="legacy_label",
                     )
                 )
                 session.add(

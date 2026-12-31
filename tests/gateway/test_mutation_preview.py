@@ -84,6 +84,8 @@ async def seed(state):
                             lifecycle_state="active",
                             created_at=T0,
                             updated_at=T0,
+                            owner=None,
+                            creator_kind="legacy_label",
                         )
                     )
         assert await rows(state, "SELECT version FROM facts WHERE id=:id", {"id": F}, profile) == [(versions[0],)]
@@ -632,6 +634,8 @@ async def test_s17_resolve_pair_actions_q10(inspection_http, monkeypatch):
                             lifecycle_state="active",
                             created_at=T0,
                             updated_at=T0,
+                            owner="gateway:alpha",
+                            creator_kind="known_identity",
                         )
                         for item, version in ((a, 3), (b, 5))
                     ]
@@ -1507,6 +1511,8 @@ async def test_quality_named_synthetic_preview(inspection_http, offline_embedder
                         verification_status="candidate",
                         lifecycle_state="active",
                         version="1",
+                        owner=None,
+                        creator_kind="legacy_label",
                     )
                 )
                 session.add(

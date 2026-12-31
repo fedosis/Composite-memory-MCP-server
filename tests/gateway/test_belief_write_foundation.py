@@ -154,8 +154,14 @@ async def test_create_receipts_evidence_admission_and_masked_journal(belief_http
     decision = m.MemoryAdmissionGate().classify(cmd.payload.proposition, source_scope="remote", force=False)
     assert result.admission == [m._write_admission(decision)]
     assert len(result.outbox_ids) == 1 and result.reinforced_ids == []
-    raw = await sql(state, "SELECT creator,source,source_ids,version FROM beliefs WHERE id=:id", {"id": memory.id})
-    assert raw == [(ctx.principal.subject, "source CANARY", '["opaque CANARY"]', 1)]
+    raw = await sql(
+        state,
+        "SELECT creator,source,source_ids,version,owner,creator_kind FROM beliefs WHERE id=:id",
+        {"id": memory.id},
+    )
+    assert raw == [
+        ("gateway:alpha", "source CANARY", '["opaque CANARY"]', 1, "gateway:alpha", "known_identity")
+    ]
     evidence = await sql(state, "SELECT source_type,source_id,weight,contributor FROM evidence ORDER BY rowid")
     assert evidence == [("authority", "opaque CANARY", 0.0, ctx.principal.subject)] * 2 + [
         ("observation", "", 0.5, ctx.principal.subject)
@@ -679,16 +685,17 @@ async def test_fact_dependent_canonical_receipt_and_worker_payload(belief_http):
     target = root.memories[0].id
     async with state.deps.leases.acquire(context(state)) as scope:
         async with scope.application.memory.session_factory() as session, session.begin():
-            fact = await FactRepository(session).create(
-                Fact(
-                    id=ident(7),
-                    subject="subject",
-                    predicate="predicate",
-                    object="object",
-                    confidence=0.75,
-                    version="007",
-                )
+            fact = Fact(
+                id=ident(7),
+                subject="subject",
+                predicate="predicate",
+                object="object",
+                confidence=0.75,
+                version="007",
             )
+            fact._owner = "gateway:alpha"
+            fact._creator_kind = "known_identity"
+            fact = await FactRepository(session).create(fact)
             await ReceiptRepository(session).create(
                 MemoryReceipt(
                     id=fact.id,

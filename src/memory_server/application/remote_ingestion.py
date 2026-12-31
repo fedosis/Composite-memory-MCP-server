@@ -19,6 +19,7 @@ from storage.repositories.lifecycle_repo import normalize_version
 from memory_server.admission import AdmissionDecision, MemoryAdmissionGate
 from memory_server.application.contracts import RememberCommand
 from memory_server.application.mutation_uow import MUTATION_REPLY, MutationUoW
+from memory_server.application.owner_identity import gateway_caller_identity
 from memory_server.extractors.decision_extractor import DecisionExtractor
 from memory_server.extractors.fact_extractor import FactExtractor
 from memory_server.extractors.noise_filter import filter_facts
@@ -146,13 +147,16 @@ class RememberHandler:
     def __init__(self, scope, ctx: RequestContext, decision: AdmissionDecision):
         self._memory = scope.application.memory
         self._ctx = ctx
+        self._identity = gateway_caller_identity(ctx, scope)
         self._decision = decision
 
     async def apply(self, session: AsyncSession, command: d.ProfileMutationCommand) -> d.WriteResult:
         if command.operation != "memories.create" or not isinstance(command, d.COMMAND_TYPES["memories.create"]):
             raise HttpError("E_VALIDATION")
         payload = command.payload
-        existing = await FactRepository(session).find_existing(payload.subject, payload.predicate, payload.object)
+        existing = await FactRepository(session).find_existing(
+            payload.subject, payload.predicate, payload.object, owner=self._identity.canonical
+        )
         reinforced_ids: list[str]
         if existing is not None:
             actual = normalize_version(existing.version)
@@ -177,6 +181,7 @@ class RememberHandler:
                 confidence=payload.confidence,
                 source=payload.source,
                 metadata={"admission": self._decision.to_metadata()},
+                caller_identity=self._identity,
             ),
         )
         fact, receipt = result["fact"], result["receipt"]
@@ -216,6 +221,7 @@ class LearnHandler:
 
     def __init__(self, scope, ctx: RequestContext, *, admitted: LearnPlan, payload: d.LearnRequest):
         self._ctx = ctx
+        self._identity = gateway_caller_identity(ctx, scope)
         self._admitted = admitted
         self._payload = payload
 
@@ -224,7 +230,8 @@ class LearnHandler:
         try:
             for candidate in self._admitted.facts:
                 existing = await FactRepository(session).find_existing(
-                    *(candidate.get(k, "") for k in ("subject", "predicate", "object"))
+                    *(candidate.get(k, "") for k in ("subject", "predicate", "object")),
+                    owner=self._identity.canonical,
                 )
                 if existing is not None:
                     check_fact_version(existing, payload.expected_versions)
@@ -236,6 +243,7 @@ class LearnHandler:
                 extract_beliefs=payload.extract_beliefs,
                 min_belief_confidence=payload.min_belief_confidence,
                 expected_versions=payload.expected_versions,
+                caller_identity=self._identity,
             )
         except FactVersionError as exc:
             raise HttpError(exc.code, details=exc.details) from None

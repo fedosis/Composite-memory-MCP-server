@@ -28,6 +28,7 @@ from memory_server.application.memory_read_service import (
     unb64,
     utc,
 )
+from memory_server.application.owner_identity import gateway_caller_identity
 from memory_server.control.policy import require_permission
 from memory_server.evaluation.relation import RelationClassifier
 from memory_server.evaluation.validator import is_valid_transition
@@ -487,6 +488,168 @@ class BeliefsReadHandler:
         return self._page(command, items, more, returned[-1][0] if returned else None, upper)
 
 
+
+async def _owned_list_beliefs(self, command: d.BeliefsListCommand) -> d.Page[d.Memory]:
+    owner = getattr(self, "_owner", None)
+    if type(owner) is not str or not owner:
+        raise HttpError("E_INTERNAL")
+    q = command.payload
+    query = d.MemoryListQuery(
+        limit=q.limit,
+        cursor=None,
+        memory_types=["belief"],
+        lifecycle_states=[q.lifecycle_state],
+        min_confidence=q.min_confidence,
+        max_confidence=None,
+        source=None,
+        tags=[],
+        authority_level=None,
+        epistemic_status=None,
+        created_from=None,
+        created_to=None,
+        updated_from=None,
+        updated_to=None,
+        valid_at=None,
+        risk_tags=[],
+    )
+    page = await self.resources.provider.read_memory_page(
+        self.session,
+        query,
+        after=ReadKey(*self.state["last"]) if self.state else None,
+        upper=ReadKey(*self.state["upper"]) if self.state else None,
+        owner_scope=owner,
+    )
+    items = [self._project(record, command.operation) for record in page.records]
+    last = (utc(items[-1].created_at).isoformat(timespec="microseconds"), "belief", items[-1].id) if items else None
+    upper = (page.upper.created_at, "belief", page.upper.id) if page.upper else None
+    if page.has_more and (last is None or upper is None):
+        raise HttpError("E_INTERNAL")
+    return self._page(command, items, page.has_more, last, upper)
+
+
+async def _owned_list_conflicts(self, command: d.ConflictsListCommand) -> d.Page[d.Conflict]:
+    owner = getattr(self, "_owner", None)
+    if type(owner) is not str or not owner:
+        raise HttpError("E_INTERNAL")
+    classifier = RelationClassifier()
+    if not callable(getattr(classifier, "classify_pair", None)):
+        raise HttpError("E_CAPABILITY_UNAVAILABLE")
+    columns = "s15_time(a.created_at),a.id,s15_time(b.created_at),b.id"
+    base = (
+        "SELECT a.id AS a_id,s15_time(a.created_at) AS a_created,b.id AS b_id,s15_time(b.created_at) AS b_created "
+        "FROM beliefs AS a JOIN beliefs AS b ON a.id COLLATE BINARY < b.id COLLATE BINARY "
+        "WHERE a.lifecycle_state IN ('active','contradicted') AND b.lifecycle_state IN ('active','contradicted') "
+        "AND ((a.creator_kind='legacy_label' AND a.owner IS NULL) "
+        "OR (a.creator_kind='known_identity' AND a.owner=:owner_scope)) "
+        "AND ((b.creator_kind='legacy_label' AND b.owner IS NULL) "
+        "OR (b.creator_kind='known_identity' AND b.owner=:owner_scope))"
+    )
+    order = "s15_time(a.created_at) {0},a.id COLLATE BINARY {0},s15_time(b.created_at) {0},b.id COLLATE BINARY {0}"
+
+    def position(row):
+        return row.a_created, row.a_id, row.b_created, row.b_id
+
+    upper = self.state["upper"] if self.state else None
+    if upper is None:
+        maximum = await self._sql(base + " ORDER BY " + order.format("DESC") + " LIMIT 1", {"owner_scope": owner})
+        if not maximum:
+            return self._page(command, [], False, None, None)
+        upper = position(maximum[0])
+    names = ("ua", "ui", "ub", "uj")
+    params = {"owner_scope": owner, **dict(zip(names, upper, strict=True))}
+    sql = base + f" AND ({columns}) <= (:ua,:ui,:ub,:uj)"
+    if self.state:
+        sql += f" AND ({columns}) > (:la,:li,:lb,:lj)"
+        params.update(zip(("la", "li", "lb", "lj"), self.state["last"], strict=True))
+    candidates = await self._sql(
+        sql + " ORDER BY " + order.format("ASC") + " LIMIT :scan_limit",
+        {**params, "scan_limit": PAIR_BUDGET + 1},
+    )
+    cache, matches = {}, []
+    for row in candidates[:PAIR_BUDGET]:
+        a_id, b_id = validate_belief_id(row.a_id), validate_belief_id(row.b_id)
+        if a_id >= b_id:
+            raise HttpError("E_INTERNAL")
+        for ident in (a_id, b_id):
+            if ident not in cache:
+                try:
+                    cache[ident] = await self._read(ident)
+                except HttpError as exc:
+                    if exc.code == "E_NOT_FOUND":
+                        raise HttpError("E_INTERNAL") from None
+                    raise
+        self.check_deadline()
+        verdict = classifier.classify_pair(
+            self._model(cache[a_id]),
+            self._model(cache[b_id]),
+            context_a=None,
+            context_b=None,
+            strict_same_context=False,
+        )
+        self.check_deadline()
+        if verdict.relation == "contradiction":
+            matches.append((position(row), cache[a_id], cache[b_id]))
+            if len(matches) > command.payload.limit:
+                break
+    more = len(matches) > command.payload.limit
+    if not more and len(candidates) > PAIR_BUDGET:
+        raise HttpError("E_STORAGE", details={"limit": PAIR_BUDGET})
+    returned = matches[: command.payload.limit]
+    items = [await self._conflict(a, b, command) for _, a, b in returned]
+    return self._page(command, items, more, returned[-1][0] if returned else None, upper)
+
+
+async def _owned_beliefs_execute(self, ctx: RequestContext, command: BeliefReadCommand) -> BeliefReadResult:
+    self.deps.tokens.verify_principal(ctx.principal, now=datetime.now(UTC))
+    require_permission(ctx.principal, "belief.read", profile_id=ctx.profile_id)
+    command = validate_read_command(command)
+    if ctx.profile_id is None or command.profile_id != ctx.profile_id:
+        raise HttpError("E_VALIDATION")
+    if type(ctx.deadline) not in (int, float) or not math.isfinite(ctx.deadline):
+        raise HttpError("E_VALIDATION")
+    if time.monotonic() >= ctx.deadline:
+        raise HttpError("E_TIMEOUT")
+    state = None
+    if getattr(command.payload, "cursor", None) is not None:
+        state = self.cursor_codec.validate(ctx.principal, command, now=self.cursor_codec.clock())
+    try:
+        async with self.deps.leases.acquire(ctx) as scope:
+            identity = gateway_caller_identity(ctx, scope)
+            resources = self.bind_read(scope)
+            if not callable(resources.session_factory) or not all(
+                callable(getattr(resources.provider, name, None)) for name in ("read_memory", "read_memory_page")
+            ):
+                raise HttpError("E_CAPABILITY_UNAVAILABLE")
+            session = resources.session_factory()
+            try:
+                async with session.begin():
+                    handler = BeliefsReadHandler(
+                        session, resources, ctx, cursor_codec=self.cursor_codec, state=state
+                    )
+                    handler._owner = identity.canonical
+                    result = await handler.execute(command)
+                self.deps.tokens.verify_principal(ctx.principal, now=datetime.now(UTC))
+                handler.check_deadline()
+                return result
+            finally:
+                await _settle(session.close())
+    except HttpError:
+        raise
+    except TimeoutError:
+        raise HttpError("E_TIMEOUT") from None
+    except UnknownDependencyError:
+        raise HttpError("E_RUNTIME_NOT_READY") from None
+    except (SQLAlchemyError, sqlite3.Error):
+        raise HttpError("E_STORAGE") from None
+    except Exception:
+        raise HttpError("E_INTERNAL") from None
+
+
+RemoteBeliefsPort.execute = _owned_beliefs_execute
+BeliefsReadHandler.list_beliefs = _owned_list_beliefs
+BeliefsReadHandler.list_conflicts = _owned_list_conflicts
+
+
 def validate_belief_mutation_command(command):
     if type(command) is d.ConflictsResolveCommand:
         return _validate_resolve_command(command)
@@ -701,9 +864,29 @@ def _write_admission(decision: AdmissionDecision):
     )
 
 
+class _OwnedLifecycleService(LifecycleService):
+    """Lifecycle propagation restricted to the caller's own dependents."""
+
+    def __init__(self, provider, owner):
+        super().__init__(provider)
+        self._owner = owner
+
+    async def _load_any_memory(self, session, fact_repo, belief_repo, memory_id):
+        memory, kind = await super()._load_any_memory(session, fact_repo, belief_repo, memory_id)
+        if memory is None:
+            return None, None
+        if (
+            getattr(memory, "_owner", None) != self._owner
+            or getattr(memory, "_creator_kind", None) != "known_identity"
+        ):
+            return None, None
+        return memory, kind
+
+
 class BeliefsMutationHandler:
     def __init__(self, scope, ctx, *, ticket, gate=None, clock=None):
         self.scope, self.ctx, self.ticket = scope, ctx, ticket
+        self._owner = gateway_caller_identity(ctx, scope)
         self.gate = MemoryAdmissionGate() if gate is None else gate
         self.clock = clock or (lambda: datetime.now(UTC))
         self._reset()
@@ -979,6 +1162,11 @@ class BeliefsMutationHandler:
                     dependent, kind = await self._load(session, "belief", ident), "belief"
                 if dependent is None:
                     continue
+                if (
+                    getattr(dependent, "owner", None) != self._owner.canonical
+                    or getattr(dependent, "creator_kind", None) != "known_identity"
+                ):
+                    continue
                 key = (kind, ident)
                 frontier.setdefault(
                     key, (_write_version(dependent, kind), dependent.lifecycle_state, dependent.confidence)
@@ -1011,7 +1199,7 @@ class BeliefsMutationHandler:
     async def _transitions(self, session, requests, plan, frontier):
         captured_before = len(self.captured)
         provider = self.scope.application.read_resources().provider
-        results = await LifecycleService(provider).transition_many_in_session(
+        results = await _OwnedLifecycleService(provider, self._owner.canonical).transition_many_in_session(
             session, requests, graph=None, strict_remote=True
         )
         captured = list(self.captured.values())[captured_before:]
@@ -1071,14 +1259,21 @@ class BeliefsMutationHandler:
                     raise HttpError("E_STORAGE", details={"limit": 1024})
             if len(refs) > 1024:
                 raise HttpError("E_STORAGE", details={"limit": 1024})
+        owner = self._owner.canonical
         for ident in dict.fromkeys(refs):
             found = await session.scalar(
                 text(
-                    "SELECT id FROM facts WHERE id=:id UNION ALL SELECT id FROM beliefs WHERE id=:id "
+                    "SELECT id FROM facts WHERE id=:id AND ((creator_kind='legacy_label' AND owner IS NULL) "
+                    "OR (creator_kind='known_identity' AND owner=:owner)) "
+                    "UNION ALL SELECT id FROM beliefs WHERE id=:id "
+                    "AND ((creator_kind='legacy_label' AND owner IS NULL) "
+                    "OR (creator_kind='known_identity' AND owner=:owner)) "
                     "UNION ALL SELECT id FROM decisions WHERE id=:id "
+                    "AND ((creator_kind='legacy_label' AND owner IS NULL) "
+                    "OR (creator_kind='known_identity' AND owner=:owner)) "
                     "UNION ALL SELECT id FROM skills WHERE id=:id LIMIT 1"
                 ),
-                {"id": ident},
+                {"id": ident, "owner": owner},
             )
             if found is None:
                 raise HttpError("E_NOT_FOUND")
@@ -1126,17 +1321,20 @@ class BeliefsMutationHandler:
             or expected_versions != payload.expected_versions
         ):
             raise HttpError("E_VALIDATION")
+        owner = self._owner.canonical
         target = None
         if payload.replace_belief_id is not None:
             target = await self._load(session, "belief", payload.replace_belief_id)
-            if target is None:
+            if target is None or target.owner != owner or target.creator_kind != "known_identity":
                 raise HttpError("E_NOT_FOUND")
         candidates = (
             await session.execute(
                 text(
                     "SELECT id,proposition FROM beliefs WHERE lifecycle_state='active' "
+                    "AND creator_kind='known_identity' AND owner=:owner "
                     "ORDER BY id COLLATE BINARY LIMIT 513"
-                )
+                ),
+                {"owner": owner},
             )
         ).all()
         if len(candidates) > 512:
@@ -1250,20 +1448,21 @@ class BeliefsMutationHandler:
             row.tags = list(dict.fromkeys([*row.tags, *payload.tags]))
             row.last_reinforced_at = row.updated_at = now
         else:
-            created = await BeliefRepository(session).create(
-                Belief(
-                    id=ident,
-                    proposition=payload.proposition,
-                    confidence=confidence,
-                    source=payload.source,
-                    creator=actor,
-                    tags=list(payload.tags),
-                    version=version,
-                    created_at=now,
-                    updated_at=now,
-                    last_reinforced_at=now,
-                )
+            belief = Belief(
+                id=ident,
+                proposition=payload.proposition,
+                confidence=confidence,
+                source=payload.source,
+                creator=owner,
+                tags=list(payload.tags),
+                version=version,
+                created_at=now,
+                updated_at=now,
+                last_reinforced_at=now,
             )
+            belief._owner = owner
+            belief._creator_kind = "known_identity"
+            created = await BeliefRepository(session).create(belief)
             row = await self._load(session, "belief", created.id)
         row.source_ids = list(dict.fromkeys([*row.source_ids, *(source for _, source, _ in mapped if source)]))
         await self._evidence(session, row, mapped, actor)
@@ -1304,8 +1503,16 @@ class BeliefsMutationHandler:
         ):
             raise HttpError("E_VALIDATION")
         expected_versions = dict(expected_versions)
+        owner = self._owner.canonical
         pair = [await self._load(session, "belief", ident) for ident in (payload.belief_a_id, payload.belief_b_id)]
-        if any(row is None for row in pair):
+        if any(
+            row is None
+            or not (
+                (row.creator_kind == "legacy_label" and row.owner is None)
+                or (row.creator_kind == "known_identity" and row.owner == owner)
+            )
+            for row in pair
+        ):
             raise HttpError("E_NOT_FOUND")
         for row in pair:
             _write_cas(row, {row.id: expected_versions[row.id]})
@@ -1385,7 +1592,7 @@ class BeliefsMutationHandler:
                 id=str(uuid4()),
                 proposition=payload.new_proposition,
                 confidence=min(1.0, confidence),
-                creator=actor,
+                creator=owner,
                 source="conflict_resolution",
                 tags=list(dict.fromkeys([*pair[0].tags, *pair[1].tags])),
                 source_ids=list(
@@ -1398,6 +1605,8 @@ class BeliefsMutationHandler:
                 updated_at=now,
                 last_reinforced_at=now,
             )
+            new._owner = owner
+            new._creator_kind = "known_identity"
         grouped = {}
         for effect in plan:
             grouped.setdefault(effect[0], []).append(self._event_entry(effect, "0" * 36, now))

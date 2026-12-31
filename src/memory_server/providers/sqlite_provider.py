@@ -439,11 +439,21 @@ class SQLiteProvider:
             },
         )
 
-    async def read_memory_page(self, session: AsyncSession, query: Any, *, after: Any = None, upper: Any = None):
+    async def read_memory_page(
+        self,
+        session: AsyncSession,
+        query: Any,
+        *,
+        after: Any = None,
+        upper: Any = None,
+        owner_scope: str | None = None,
+    ):
         """Read a metadata-filtered UNION page, with a fixed creation-key upper bound."""
         from memory_server.application.memory_read_service import MemorySlice, ReadKey, ReadRecord
         from memory_server.transports.http.errors import HttpError
 
+        if owner_scope is not None and (type(owner_scope) is not str or not owner_scope):
+            raise ValueError("invalid owner scope")
         if type(query.limit) is not int or not 1 <= query.limit <= 200:
             raise HttpError("E_VALIDATION")
         conn = await session.connection()
@@ -459,7 +469,15 @@ class SQLiteProvider:
         for kind, table in tables:
             if allowed and kind not in allowed:
                 continue
+            if owner_scope is not None and kind == "skill":
+                continue
             clauses = ["1=1"]
+            if owner_scope is not None:
+                clauses.append(
+                    f"(({table}.creator_kind = 'legacy_label' AND {table}.owner IS NULL) "
+                    f"OR ({table}.creator_kind = 'known_identity' AND {table}.owner = :owner_scope))"
+                )
+                params["owner_scope"] = owner_scope
             if query.lifecycle_states:
                 placeholders = ",".join(":" + kind + "_ls" + str(i) for i in range(len(query.lifecycle_states)))
                 clauses.append(f"lifecycle_state IN ({placeholders})")
@@ -517,6 +535,9 @@ class SQLiteProvider:
             selects.append(
                 (kind, f"SELECT {fields}, {memory_type} AS memory_type FROM {table} WHERE {' AND '.join(clauses)}")
             )
+
+        if not selects:
+            return MemorySlice((), False, None)
 
         def build(bound):
             # Push both key predicates into EVERY arm, not just the last arm.
@@ -712,14 +733,22 @@ class SQLiteProvider:
         memory_types: tuple[str, ...] = (),
         lifecycle_states: tuple[str, ...] = (),
         min_confidence: float | None = None,
+        owner_scope: str | None = None,
     ) -> list[Fact]:
         """Apply gateway metadata predicates in SQL, on the caller's session."""
         from sqlalchemy import text as sql_text
         from sqlalchemy.exc import OperationalError
 
+        if owner_scope is not None and (type(owner_scope) is not str or not owner_scope):
+            raise ValueError("invalid owner scope")
         if not memory_types and not lifecycle_states and min_confidence is None:
             repo = await self._get_fact_repo(session)
-            return await repo.search(text=text, limit=limit, lifecycle_state=None if include_inactive else "active")
+            return await repo.search(
+                text=text,
+                limit=limit,
+                lifecycle_state=None if include_inactive else "active",
+                owner_scope=owner_scope,
+            )
         if memory_types and "fact" not in memory_types:
             return []
         clauses = []
@@ -733,6 +762,12 @@ class SQLiteProvider:
         if min_confidence is not None:
             clauses.append("f.confidence >= :min_confidence")
             params["min_confidence"] = min_confidence
+        if owner_scope is not None:
+            clauses.append(
+                "((f.creator_kind = 'legacy_label' AND f.owner IS NULL) "
+                "OR (f.creator_kind = 'known_identity' AND f.owner = :owner_scope))"
+            )
+            params["owner_scope"] = owner_scope
         terms = [f'"{term.replace(chr(34), chr(34) * 2)}"*' for term in text.strip().split()]
         params["query"] = " AND ".join(terms)
         where = " AND ".join(clauses) or "1=1"

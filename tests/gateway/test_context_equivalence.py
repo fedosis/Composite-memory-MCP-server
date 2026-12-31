@@ -119,6 +119,8 @@ async def seed_decisions(resources, profile="alpha"):
                     version="CANARY_version",
                     created_at=datetime(2026, 1, 1) + timedelta(seconds=index),
                     updated_at=datetime(2026, 1, 1) + timedelta(seconds=index),
+                    owner=None,
+                    creator_kind="legacy_label",
                 )
             )
 
@@ -352,6 +354,8 @@ async def test_context_max200_empty_and_revealer_stay_masked(tmp_path, monkeypat
                             confidence=0.8,
                             created_at=datetime(2026, 1, 1),
                             updated_at=datetime(2026, 1, 1),
+                            owner=None,
+                            creator_kind="legacy_label",
                         )
                     )
             calls = []

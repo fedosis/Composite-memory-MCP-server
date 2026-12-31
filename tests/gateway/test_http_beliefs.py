@@ -140,6 +140,7 @@ async def orm_seed(state, rows, profile="alpha"):
 
     async with state.deps.leases.acquire(context(state, profile)) as scope:
         async with scope.application.read_resources().session_factory() as session, session.begin():
+            rows = [{"owner": f"gateway:{profile}", "creator_kind": "known_identity", **row} for row in rows]
             session.add_all([BeliefORM(**row) for row in rows])
 
 
@@ -1188,9 +1189,11 @@ async def test_beliefs_set_create_persisted_receipt_and_outbox(belief_write):
     assert result["receipts"][0]["id"] == ident
     assert result["receipts"][0]["source"] is result["receipts"][0]["created_by"] is None
     assert result["admission"][0]["admitted"] is True
-    assert await sql(state, "SELECT version,source,creator FROM beliefs WHERE id=:id", {"id": ident}) == [
-        (1, "agent", "s15b1")
-    ]
+    assert await sql(
+        state,
+        "SELECT version,source,creator,owner,creator_kind FROM beliefs WHERE id=:id",
+        {"id": ident},
+    ) == [(1, "agent", "gateway:alpha", "gateway:alpha", "known_identity")]
     assert await sql(state, "SELECT id,created_by FROM receipts WHERE id=:id", {"id": ident}) == [(ident, "s15b1")]
     assert {r[0] for r in await sql(state, "SELECT id FROM outbox_entries WHERE record_id=:id", {"id": ident})} == set(
         result["outbox_ids"]
