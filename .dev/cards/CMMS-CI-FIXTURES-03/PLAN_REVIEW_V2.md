@@ -1,0 +1,1 @@
+Independent PLAN APPROVE, session local-ebb3a57a0da5b4b142db6e5ba71d8d8c8a6ea5c54363f74e87f98d55b23781a9, producer exit 0. Parent verified observed opencode-go/glm-5.3 with fallback false and PLAN_FREEZE_v2.sha256 matches all three inputs. B1 B2 B3 closed. DETAIL still requires independent review.
