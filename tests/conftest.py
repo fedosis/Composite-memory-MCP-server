@@ -88,7 +88,8 @@ def seam02_composition(tmp_path, monkeypatch):
                             dependencies, hooks=transport.hooks,
                             report_factory=transport.report_factory,
                         )
-                    return create(layout, overrides=overrides, **kwargs)
+                    recipes = {**(kwargs.pop("overrides", None) or {}), **(overrides or {})}
+                    return create(layout, overrides=recipes, **kwargs)
 
                 patch.setattr(mcp_stdio.RuntimeFactory, "create", injected_factory)
             try:

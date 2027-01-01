@@ -119,7 +119,7 @@ def build_embedder(runtime: Any) -> Any:
     )
 
 
-def build_vector(runtime: Any) -> Any:
+def build_vector(runtime: Any, *, lazy_local: bool = False) -> Any:
     """Vector backend recipe; the optional root is imported only when invoked."""
     config = runtime.config
     if _unavailable(runtime, "vector"):
@@ -139,16 +139,20 @@ def build_vector(runtime: Any) -> Any:
             distance=config.vector_metric,
             settings=settings,
         )
-    from memory_server.runtime.local_vector import RuntimeLanceDBProvider
+    from memory_server.providers.lancedb_provider import LanceDBProvider
 
-    return RuntimeLanceDBProvider(
+    options = dict(
         db_path=str(config.vector_local_path),
         table=config.vector_collection,
         metric=config.vector_metric,
         vector_size=config.vector_size,
-        settings=settings,
         native_submitter=runtime.submit_native,
     )
+    if lazy_local:
+        from memory_server.runtime.local_vector import RuntimeLanceDBProvider
+
+        return RuntimeLanceDBProvider(settings=settings, **options)
+    return LanceDBProvider(settings=settings, **options)
 
 
 async def build_outbox_worker(runtime: Any) -> Any:

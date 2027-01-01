@@ -71,7 +71,7 @@ from memory_server.runtime.dependencies import RuntimeDependencies
 from memory_server.runtime.errors import RuntimeNotReadyError
 from memory_server.runtime.local_vector import RuntimeLanceDBProvider
 from memory_server.runtime.runtime import ShutdownReport
-from memory_server.runtime.runtime_factory import RuntimeFactory
+from memory_server.runtime.runtime_factory import RuntimeFactory, build_vector
 from memory_server.services.ingestion_service import reinforce_belief_item
 from memory_server.services.lifecycle_service import (
     LifecycleService,
@@ -163,6 +163,7 @@ class MCPComposition:
             layout,
             settings=settings,
             dependencies=RuntimeDependencies(hooks=hooks, report_factory=_mcp_shutdown_report),
+            overrides={"vector": lambda runtime: build_vector(runtime, lazy_local=True)},
         )
         factory.runtime.preflight()
         return cls(
