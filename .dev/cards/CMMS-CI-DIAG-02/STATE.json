@@ -1,0 +1,1 @@
+{"id":"CMMS-CI-DIAG-02","risk":"S1","state":"PLANNING","base":"3207a15ce2676fd914f4bf2736dc08bf4f56435d","allowed_paths":[".github/workflows/ci.yml",".dev/cards/CMMS-CI-DIAG-02/"],"author_route":"openai-codex/gpt-6-luna","review_route":"opencode-go/glm-5.3","release_authority":false,"budget":"1 workflow, <=12 lines, <=1h active"}

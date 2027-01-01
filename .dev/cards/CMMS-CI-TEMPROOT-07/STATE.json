@@ -1,0 +1,20 @@
+{
+  "id": "CMMS-CI-TEMPROOT-07",
+  "risk": "S1",
+  "state": "LOCAL_IMPLEMENTATION_VERIFIED",
+  "base": "c309d447d006412ad84605b51356c5ae02addcc7",
+  "allowed_paths": [
+    ".github/workflows/ci.yml",
+    ".dev/cards/CMMS-CI-TEMPROOT-07/"
+  ],
+  "release_authority": false,
+  "budget": "one workflow run-line change",
+  "implementation": "Changed only the unit-tests run line: set TMPDIR to CMMS_C00_SCRATCH before scripts/run-tests.sh and removed explicit --basetemp. Preserved PATH and test selection.",
+  "verification": {
+    "actionlint": "PASS: /home/shtorm/.hermes/cache/scratch/cmms-actionlint/actionlint .github/workflows/ci.yml",
+    "git_diff_check": "PASS",
+    "targeted_pytest": "Parent reported 3 named nodes PASS (11.63s) in an isolated scratch clone before this edit; not run by this worker.",
+    "full_github_ci": "PENDING: must run on committed SHA"
+  },
+  "release": "No push, deploy, or production action authorized or performed."
+}

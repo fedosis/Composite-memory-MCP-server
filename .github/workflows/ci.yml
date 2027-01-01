@@ -22,45 +22,191 @@ jobs:
   unit-tests:
     timeout-minutes: 50
     runs-on: ubuntu-latest
+    env:
+      CMMS_TEST_HERMES_ROOT: ${{ github.workspace }}/hermes-host
+      S16A_BASE_ROOT: ${{ github.workspace }}/s16a-base
+      CMMS_C00_SOURCE_ROOT: ${{ github.workspace }}
+      CMMS_C00_PY: ${{ github.workspace }}/.venv/bin/python
+      CMMS_C00_SERVER_BIN: ${{ github.workspace }}/.venv/bin/memory-server
+      CMMS_C01_REPO: ${{ github.workspace }}
+      CMMS_C01_PY: ${{ github.workspace }}/.venv/bin/python
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: fedosis/Composite-memory-MCP-server
+          ref: 48611fb11b5386f85cd10e3ec6aa333b99cd3ae9
+          path: s16a-base
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Set runner-local fixture paths
+        run: printf 'CMMS_TEST_EMBEDDING_MODEL=%s/cmms-model\nCMMS_C00_SCRATCH_ROOT=%s/cmms-c00\nCMMS_C00_SCRATCH=%s/cmms-c00/C00\nCMMS_C01_SCRATCH=%s/cmms-c01/C01\nCMMS_FROZEN_L1_DIR=%s/cmms-c00/C00/frozen/3c5f11a7\n' "$RUNNER_TEMP" "$RUNNER_TEMP" "$RUNNER_TEMP" "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Install dependencies
-        run: pip install -e ".[dev]"
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -e ".[dev]"
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: a6a705983d77be85fa50121eb5f7768f4f6c321d
+          path: hermes-host
+          persist-credentials: false
+      - name: Verify real Hermes host
+        run: |
+          test -f "$CMMS_TEST_HERMES_ROOT/agent/memory_provider.py"
+          PYTHONPATH="$CMMS_TEST_HERMES_ROOT" .venv/bin/python -c 'from agent.memory_provider import MemoryProvider; import plugins.memory'
+      - name: Verify historical source and C00 scratch
+        run: |
+          mkdir -p "$CMMS_C00_SCRATCH_ROOT" "$CMMS_C01_SCRATCH" "$CMMS_FROZEN_L1_DIR"
+          test "$(git -C "$S16A_BASE_ROOT" rev-parse HEAD)" = 48611fb11b5386f85cd10e3ec6aa333b99cd3ae9
+          git show 3c5f11a7cbe76f11a85116699e9b0b5d97c3c59e:src/memory_server/storage_lock.py > "$CMMS_FROZEN_L1_DIR/storage_lock.py"
+          echo 'fb2edb6c679d80b14425b6097a7566e5cf626051f1a87ecfa91e2d73576cab27  '"$CMMS_FROZEN_L1_DIR/storage_lock.py" | sha256sum --check --status
+      - name: Prepare pinned offline embedding model
+        run: |
+          .venv/bin/python - <<'PYMODEL'
+          import hashlib, json, os
+          from pathlib import Path
+          from huggingface_hub import snapshot_download
+          want = {
+              '1_Pooling/config.json': (190, 'd1514c3162bbe87b343f565fadc62e6c06f04f03'), 'README.md': (10502, '44af2e3b0fa3a0b6239e48422972bf755f28fde0'), 'config.json': (612, '72b987fd805cfa2b58c4c8c952b274a11bfd5a00'),
+              'config_sentence_transformers.json': (116, 'fd1b291129c607e5d49799f87cb219b27f98acdf'), 'model.safetensors': (90868376, '53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db'), 'modules.json': (349, '952a9b81c0bfd99800fabf352f69c7ccd46c5e43'),
+              'tokenizer.json': (466247, 'cb202bfe2e3c98645018a6d12f182a434c9d3e02'), 'sentence_bert_config.json': (53, '59d594003bf59880a884c574bf88ef7555bb0202'), 'special_tokens_map.json': (112, 'e7b0375001f109a6b8873d756ad4f7bbb15fbaa5'),
+              'tokenizer_config.json': (350, 'c79f2b6a0cea6f4b564fed1938984bace9d30ff0'), 'vocab.txt': (231508, 'fb140275c155a9c7c5a3b3e0e77a9e839594a938'),
+          }
+          root = Path(os.environ['CMMS_TEST_EMBEDDING_MODEL'])
+          result = snapshot_download('sentence-transformers/all-MiniLM-L6-v2', revision='1110a243fdf4706b3f48f1d95db1a4f5529b4d41', local_dir=root, allow_patterns=list(want), token=False)
+          assert Path(result) == root
+          files = {str(p.relative_to(root)) for p in root.rglob('*') if p.is_file() and '.cache' not in p.relative_to(root).parts}
+          assert files == set(want), files ^ set(want)
+          assert sum(size for size, _ in want.values()) <= 120_000_000
+          for name, (size, digest) in want.items():
+              p = root / name
+              assert not p.is_symlink() and p.stat().st_nlink == 1 and p.stat().st_size == size, name
+              data = p.read_bytes()
+              actual = hashlib.sha256(data).hexdigest() if name == 'model.safetensors' else hashlib.sha1(b'blob ' + str(size).encode() + b'\0' + data).hexdigest()
+              assert actual == digest, name
+          assert all(not p.is_symlink() for p in root.rglob('*'))
+          assert [m['type'] for m in json.loads((root / 'modules.json').read_text())] == ['sentence_transformers.models.' + name for name in ('Transformer', 'Pooling', 'Normalize')]
+          PYMODEL
       - name: Run unit tests
-        run: pytest tests/ -q -k "not integration and not e2e and not benchmark and not loadtest and not migration"
+        env:
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+        run: TMPDIR="$CMMS_C00_SCRATCH" PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH" ./scripts/run-tests.sh tests/ -q -k "not integration and not e2e and not benchmark and not loadtest and not migration"
 
   integration-tests:
     runs-on: ubuntu-latest
+    env:
+      CMMS_TEST_HERMES_ROOT: ${{ github.workspace }}/hermes-host
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Set runner-local fixture paths
+        run: printf 'CMMS_TEST_EMBEDDING_MODEL=%s/cmms-model\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Install dependencies
-        run: pip install -e ".[dev]"
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -e ".[dev]"
       - name: Install alembic
-        run: pip install alembic
+        run: .venv/bin/python -m pip install alembic
       - name: Start Qdrant
         run: docker run -d -p 6333:6333 qdrant/qdrant
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: a6a705983d77be85fa50121eb5f7768f4f6c321d
+          path: hermes-host
+          persist-credentials: false
+      - name: Verify real Hermes host
+        run: |
+          test -f "$CMMS_TEST_HERMES_ROOT/agent/memory_provider.py"
+          PYTHONPATH="$CMMS_TEST_HERMES_ROOT" .venv/bin/python -c 'from agent.memory_provider import MemoryProvider; import plugins.memory'
+      - name: Prepare pinned offline embedding model
+        run: |
+          .venv/bin/python - <<'PYMODEL'
+          import hashlib, json, os
+          from pathlib import Path
+          from huggingface_hub import snapshot_download
+          want = {
+              '1_Pooling/config.json': (190, 'd1514c3162bbe87b343f565fadc62e6c06f04f03'), 'README.md': (10502, '44af2e3b0fa3a0b6239e48422972bf755f28fde0'), 'config.json': (612, '72b987fd805cfa2b58c4c8c952b274a11bfd5a00'),
+              'config_sentence_transformers.json': (116, 'fd1b291129c607e5d49799f87cb219b27f98acdf'), 'model.safetensors': (90868376, '53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db'), 'modules.json': (349, '952a9b81c0bfd99800fabf352f69c7ccd46c5e43'),
+              'tokenizer.json': (466247, 'cb202bfe2e3c98645018a6d12f182a434c9d3e02'), 'sentence_bert_config.json': (53, '59d594003bf59880a884c574bf88ef7555bb0202'), 'special_tokens_map.json': (112, 'e7b0375001f109a6b8873d756ad4f7bbb15fbaa5'),
+              'tokenizer_config.json': (350, 'c79f2b6a0cea6f4b564fed1938984bace9d30ff0'), 'vocab.txt': (231508, 'fb140275c155a9c7c5a3b3e0e77a9e839594a938'),
+          }
+          root = Path(os.environ['CMMS_TEST_EMBEDDING_MODEL'])
+          result = snapshot_download('sentence-transformers/all-MiniLM-L6-v2', revision='1110a243fdf4706b3f48f1d95db1a4f5529b4d41', local_dir=root, allow_patterns=list(want), token=False)
+          assert Path(result) == root
+          files = {str(p.relative_to(root)) for p in root.rglob('*') if p.is_file() and '.cache' not in p.relative_to(root).parts}
+          assert files == set(want), files ^ set(want)
+          assert sum(size for size, _ in want.values()) <= 120_000_000
+          for name, (size, digest) in want.items():
+              p = root / name
+              assert not p.is_symlink() and p.stat().st_nlink == 1 and p.stat().st_size == size, name
+              data = p.read_bytes()
+              actual = hashlib.sha256(data).hexdigest() if name == 'model.safetensors' else hashlib.sha1(b'blob ' + str(size).encode() + b'\0' + data).hexdigest()
+              assert actual == digest, name
+          assert all(not p.is_symlink() for p in root.rglob('*'))
+          assert [m['type'] for m in json.loads((root / 'modules.json').read_text())] == ['sentence_transformers.models.' + name for name in ('Transformer', 'Pooling', 'Normalize')]
+          PYMODEL
       - name: Run integration / e2e / benchmark tests
-        run: pytest tests/ -q -k "integration or e2e or benchmark"
+        env:
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+        run: PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH" ./scripts/run-tests.sh tests/ -q -k "integration or e2e or benchmark"
 
   contract-tests:
     runs-on: ubuntu-latest
+    env:
+      CMMS_TEST_HERMES_ROOT: ${{ github.workspace }}/hermes-host
+      S16A_BASE_ROOT: ${{ github.workspace }}/s16a-base
+      CMMS_C00_SOURCE_ROOT: ${{ github.workspace }}
+      CMMS_C00_PY: ${{ github.workspace }}/.venv/bin/python
+      CMMS_C00_SERVER_BIN: ${{ github.workspace }}/.venv/bin/memory-server
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: fedosis/Composite-memory-MCP-server
+          ref: 48611fb11b5386f85cd10e3ec6aa333b99cd3ae9
+          path: s16a-base
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Set runner-local fixture paths
+        run: printf 'CMMS_C00_SCRATCH_ROOT=%s/cmms-c00\nCMMS_C00_SCRATCH=%s/cmms-c00/C00\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Install dependencies
-        run: pip install -e ".[dev]"
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -e ".[dev]"
       - name: Validate JSON schemas
-        run: python3 -c "import json, glob; [json.load(open(f)) for f in glob.glob('contracts/*.schema.json')]"
+        run: .venv/bin/python -c "import json, glob; [json.load(open(f)) for f in glob.glob('contracts/*.schema.json')]"
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: a6a705983d77be85fa50121eb5f7768f4f6c321d
+          path: hermes-host
+          persist-credentials: false
+      - name: Verify real Hermes host
+        run: |
+          test -f "$CMMS_TEST_HERMES_ROOT/agent/memory_provider.py"
+          PYTHONPATH="$CMMS_TEST_HERMES_ROOT" .venv/bin/python -c 'from agent.memory_provider import MemoryProvider; import plugins.memory'
+      - name: Verify historical source and C00 scratch
+        run: |
+          mkdir -p "$CMMS_C00_SCRATCH_ROOT"
+          test "$(git -C "$S16A_BASE_ROOT" rev-parse HEAD)" = 48611fb11b5386f85cd10e3ec6aa333b99cd3ae9
       - name: Run schema / contract tests
-        run: pytest tests/ -q -k "schema or contract"
+        run: ./scripts/run-tests.sh tests/ -q -k "schema or contract"
 
   migration-tests:
     runs-on: ubuntu-latest

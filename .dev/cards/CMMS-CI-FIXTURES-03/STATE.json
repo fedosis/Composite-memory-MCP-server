@@ -1,0 +1,27 @@
+{
+  "id": "CMMS-CI-FIXTURES-03",
+  "risk": "S2",
+  "state": "IMPLEMENTING",
+  "base": "3207a15ce2676fd914f4bf2736dc08bf4f56435d",
+  "diagnostic_head": "5865042a80b70a4187a045f5b6ce8251be6b7576",
+  "allowed_paths": [
+    ".github/workflows/ci.yml",
+    ".dev/cards/CMMS-CI-FIXTURES-03/"
+  ],
+  "author_route": "openai-codex/gpt-6-sol-900k",
+  "review_route": "opencode-go/glm-5.3",
+  "release_authority": false,
+  "budget": "one workflow <=130 lines; <=4 active hours",
+  "plan_review": {
+    "verdict": "APPROVE",
+    "session": "local-ebb3a57a0da5b4b142db6e5ba71d8d8c8a6ea5c54363f74e87f98d55b23781a9"
+  },
+  "detail_review": {
+    "verdict": "APPROVE",
+    "session": "local-6ddd6e1b3f122d52bb414729bcf2ae792a2bece267986409b32e170b2dd4efb2",
+    "observed_provider": "opencode-go",
+    "model": "glm-5.3",
+    "fallback_active": false
+  },
+  "tools": "graph=none; context7=/huggingface/huggingface_hub snapshot_download verified"
+}

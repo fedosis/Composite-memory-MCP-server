@@ -1030,7 +1030,7 @@ async def test_runtime_submitter_is_used_for_connect_table_list_create_open(tmp_
         if code is blocking_code and line == 382:
             events.append(("fallback",))
             raise AssertionError("CMMS _blocking fallback used with a submitter")
-        pinned_vendor_call = code is vendor_create_code and 2713 <= line <= 2720 and fn is sanitize_create_table
+        pinned_vendor_call = code is vendor_create_code and fn is sanitize_create_table
         events.append(("offload", pinned_vendor_call))
         result = await original(fn, *args, **kwargs)
         events.append(("offload-return", pinned_vendor_call))

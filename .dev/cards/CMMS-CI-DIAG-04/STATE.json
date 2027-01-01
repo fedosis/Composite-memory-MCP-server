@@ -1,0 +1,23 @@
+{
+  "id": "CMMS-CI-DIAG-04",
+  "risk": "S1",
+  "state": "FINALIZED",
+  "base": "9a8ef45ffcd36019efdf115bb64bd852d6f6d926",
+  "candidate": "d12028833dad7bf8067bab973864beffedc29947",
+  "allowed_paths": [
+    ".github/workflows/ci.yml",
+    ".dev/cards/CMMS-CI-DIAG-04/"
+  ],
+  "release_authority": false,
+  "diagnostic_only": false,
+  "reason": "Unit hang diagnosis completed; restore the original full unit test invocation and remove temporary timeout while preserving the integration PATH correction.",
+  "verification": {
+    "actionlint": "PASS",
+    "git_diff_check": "PASS",
+    "workflow_budget_changed_lines": 129,
+    "six_full_test_jobs_preserved": true,
+    "diagnostic_flags_absent": true
+  },
+  "commit": "pending",
+  "push_merge_deploy": false
+}

@@ -1,0 +1,19 @@
+{
+  "id": "CMMS-CI-FIXTURES-06",
+  "risk": "S1",
+  "state": "IMPLEMENTED_LOCAL",
+  "base": "87f3ce9a209d3f10760ebd848863f3afa665a8eb",
+  "allowed_paths": [
+    ".github/workflows/ci.yml",
+    "tests/test_lancedb_provider.py",
+    ".dev/cards/CMMS-CI-FIXTURES-06/"
+  ],
+  "release_authority": false,
+  "budget": "<=25 workflow changed lines, 1 test predicate line",
+  "evidence": {
+    "scratch_tests": "Parent independently ran the modified test blob in a disposable scratch clone under intended isolated CI fixture bindings; frozen L1 SHA256 verified; 5 selected nodes passed in 13.32s (exit 0). Not executed by this worker.",
+    "actionlint": "passed locally",
+    "git_diff_check": "passed locally",
+    "github_ci": "pending: all six jobs must pass on the final commit SHA"
+  }
+}

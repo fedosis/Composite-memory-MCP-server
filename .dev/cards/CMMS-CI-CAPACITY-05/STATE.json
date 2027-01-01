@@ -1,0 +1,18 @@
+{
+  "id": "CMMS-CI-CAPACITY-05",
+  "risk": "S1",
+  "state": "LOCALLY_VERIFIED",
+  "base": "b32d42f17f45207c54cab2477ae5f4c780bc449b",
+  "allowed_paths": [
+    "tests/gateway/test_relation_versions.py",
+    ".dev/cards/CMMS-CI-CAPACITY-05/"
+  ],
+  "release_authority": false,
+  "budget": "one test source line, <=1h active",
+  "verification": {
+    "command": "env -i HOME=$scratch/home HERMES_HOME=$scratch/home/.hermes TMPDIR=$scratch/tmp PATH=$repo/.venv/bin:/usr/bin:/bin PYTHONPATH=$repo/src:$repo $repo/.venv/bin/python -m pytest -q -p no:randomly tests/gateway/test_relation_versions.py::test_strict_graph_capacity_wait_bounded_by_deadline --basetemp=$scratch/pytest-temp",
+    "scratch_repo": "/home/shtorm/.hermes/cache/scratch/cmms-ci-fixtures-03/candidate-clone",
+    "result": "exit 0; 1 passed in 1.80s",
+    "scope_note": "Isolated local targeted verification only; not low-core proof and not full CI evidence."
+  }
+}
