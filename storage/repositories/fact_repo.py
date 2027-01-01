@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import select, text
+from sqlalchemy import text as sql_text
 from sqlalchemy.exc import OperationalError as SQLAlchemyOperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,6 +32,7 @@ from memory_server.models import Fact
 from storage.dedup import ACTIVE_LIFECYCLE_STATES, normalize_spo_component
 from storage.models.fact import FactORM
 from storage.repositories.lifecycle_repo import _cas_transition
+from storage.repositories.tag_repo import TagRepository
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +44,7 @@ FTS5_SEARCH_SQL = text("""
     SELECT facts.id, facts.subject, facts.predicate,
            facts.object, facts.confidence, facts.source, facts.creator,
            facts.created_at, facts.updated_at, facts.verification_status,
-           facts.lifecycle_state, facts.version
+           facts.lifecycle_state, facts.version, facts.owner, facts.creator_kind
     FROM facts_fts
     JOIN facts ON facts_fts.rowid = facts.rowid
     WHERE facts_fts MATCH :query
@@ -68,6 +70,18 @@ FTS5_SEARCH_SQL = text("""
 """)
 _CONTEXT_FTS5_SEARCH_SQL = text(FTS5_SEARCH_SQL.text.replace("ORDER BY rank", "ORDER BY rank, facts.id ASC"))
 
+
+def _scoped_fts_sql(sql):
+    return text(sql.text.replace(
+        "ORDER BY rank",
+        "AND ((facts.creator_kind = 'legacy_label' AND facts.owner IS NULL) "
+        "OR (facts.creator_kind = 'known_identity' AND facts.owner = :owner_scope))\n    ORDER BY rank",
+    ))
+
+
+_SCOPED_FTS5_SEARCH_SQL = _scoped_fts_sql(FTS5_SEARCH_SQL)
+_SCOPED_CONTEXT_FTS5_SEARCH_SQL = _scoped_fts_sql(_CONTEXT_FTS5_SEARCH_SQL)
+
 # Narrow catch tuple for the FTS fallback (see module docstring).
 _FTS_FALLBACK_ERRORS = (SQLAlchemyOperationalError, sqlite3.OperationalError)
 
@@ -91,6 +105,20 @@ def _is_expected_fts_failure(exc: BaseException) -> bool:
     if orig is not None and orig is not exc:
         messages.append(str(orig))
     return any(marker in msg for marker in _FTS_FALLBACK_MARKERS for msg in messages)
+
+
+def _tag_predicate(terms):
+    clauses, params = [], {}
+    for i, (tag_id, _raw) in enumerate(terms):
+        if tag_id is None:
+            clauses.append("(1 = 0)")
+        else:
+            params[f"tid{i}"] = tag_id
+            clauses.append(
+                f"(EXISTS (SELECT 1 FROM fact_tags ft{i} INDEXED BY ix_fact_tags_tag_id_fact_id "
+                f"WHERE ft{i}.fact_id = facts.id AND ft{i}.tag_id = :tid{i}))"
+            )
+    return " AND ".join(clauses), params
 
 
 class FactRepository:
@@ -153,7 +181,9 @@ class FactRepository:
 
     async def get(self, fact_id: str) -> Optional[Fact]:
         result = await self._session.get(FactORM, fact_id)
-        return result.to_pydantic() if result else None
+        if result is None:
+            return None
+        return (await self._with_display_tags([result.to_pydantic()]))[0]
 
     async def non_active_ids(self) -> set[str]:
         """Select only IDs positively known to be retired."""
@@ -162,7 +192,9 @@ class FactRepository:
         )
         return set(result.scalars().all())
 
-    async def find_existing(self, subject: str, predicate: str, object: str) -> Optional[Fact]:
+    async def find_existing(
+        self, subject: str, predicate: str, object: str, *, owner: str | None = None
+    ) -> Optional[Fact]:
         target_subject = normalize_spo_component(subject)
         target_predicate = normalize_spo_component(predicate)
         target_object = normalize_spo_component(object)
@@ -172,6 +204,10 @@ class FactRepository:
             (FactORM.object, target_object),
         )
         predicates = [FactORM.lifecycle_state.in_(ACTIVE_LIFECYCLE_STATES)]
+        if owner is None:
+            predicates.append(FactORM.owner.is_(None))
+        else:
+            predicates.append(FactORM.owner == owner)
         for column, component in components:
             for token in component.split():
                 predicates.append(column.contains(token, autoescape=True))
@@ -207,6 +243,8 @@ class FactRepository:
         limit: int = 50,
         *,
         context_order: bool = False,
+        owner_scope: str | None = None,
+        tags: list[str] | None = None,
     ) -> list[Fact]:
         """Search facts with FTS5 full-text search or LIKE fallback.
 
@@ -214,31 +252,44 @@ class FactRepository:
         prefix matching). Falls back to LIKE if FTS5 is not available or
         if the FTS5 query yields no results.
         """
+        terms = await TagRepository(self._session).resolve_filter_terms(tags) if tags else []
         # If text search is requested, try FTS5 first
         if text and await self._check_fts5():
             fts5_q = self._fts5_query(text)
             if fts5_q:
                 try:
-                    result = await self._session.execute(
-                        _CONTEXT_FTS5_SEARCH_SQL if context_order else FTS5_SEARCH_SQL,
-                        {
-                            "query": fts5_q,
-                            "limit": limit,
-                            "subject": subject,
-                            "predicate": predicate,
-                            "object": object,
-                            "source": source,
-                            "min_confidence": min_confidence,
-                            "max_confidence": max_confidence,
-                            "lifecycle_state": lifecycle_state,
-                        },
-                    )
+                    sql = _CONTEXT_FTS5_SEARCH_SQL if context_order else FTS5_SEARCH_SQL
+                    params = {
+                        "query": fts5_q,
+                        "limit": limit,
+                        "subject": subject,
+                        "predicate": predicate,
+                        "object": object,
+                        "source": source,
+                        "min_confidence": min_confidence,
+                        "max_confidence": max_confidence,
+                        "lifecycle_state": lifecycle_state,
+                    }
+                    if owner_scope is not None:
+                        sql = _SCOPED_CONTEXT_FTS5_SEARCH_SQL if context_order else _SCOPED_FTS5_SEARCH_SQL
+                        params["owner_scope"] = owner_scope
+                    if terms:
+                        clause, tag_params = _tag_predicate(terms)
+                        sql = sql_text(sql.text.replace("ORDER BY rank", f"AND {clause}\n    ORDER BY rank"))
+                        params.update(tag_params)
+                    result = await self._session.execute(sql, params)
                     rows = result.mappings().all()
                     if rows:
                         facts = []
                         for row in rows:
-                            facts.append(Fact(**row))
-                        return facts
+                            data = dict(row)
+                            owner = data.pop("owner")
+                            creator_kind = data.pop("creator_kind")
+                            fact = Fact(**data)
+                            fact._owner = owner
+                            fact._creator_kind = creator_kind
+                            facts.append(fact)
+                        return await self._with_display_tags(facts)
                 except _FTS_FALLBACK_ERRORS as exc:
                     if _is_expected_fts_failure(exc):
                         logger.debug("FTS5 search failed (%s); falling back to LIKE", exc)
@@ -254,6 +305,9 @@ class FactRepository:
 
         # Fallback: standard LIKE query with literal user text.
         stmt = select(FactORM)
+        if terms:
+            clause, tag_params = _tag_predicate(terms)
+            stmt = stmt.where(sql_text(clause))
         if subject is not None:
             stmt = stmt.where(FactORM.subject == subject)
         if predicate is not None:
@@ -279,11 +333,28 @@ class FactRepository:
                 | FactORM.predicate.like(pattern, escape="\\")
                 | FactORM.object.like(pattern, escape="\\")
             )
+        if owner_scope is not None:
+            stmt = stmt.where(
+                ((FactORM.creator_kind == "legacy_label") & FactORM.owner.is_(None))
+                | ((FactORM.creator_kind == "known_identity") & (FactORM.owner == owner_scope))
+            )
         stmt = stmt.order_by(FactORM.created_at.desc())
         if context_order:
             stmt = stmt.order_by(FactORM.id.asc())
-        result = await self._session.execute(stmt.limit(limit))
-        return [row.to_pydantic() for row in result.scalars().all()]
+        if terms:
+            result = await self._session.execute(stmt.limit(limit), tag_params)
+        else:
+            result = await self._session.execute(stmt.limit(limit))
+        return await self._with_display_tags([row.to_pydantic() for row in result.scalars().all()])
+
+    async def _with_display_tags(self, facts):
+        if not facts:
+            return facts
+        names = await TagRepository(self._session).load_fact_tag_names([f.id for f in facts])
+        for fact in facts:
+            if names.get(fact.id):
+                fact._tags = list(names[fact.id])
+        return facts
 
     async def update(self, fact_id: str, **kwargs) -> Optional[Fact]:
         orm = await self._session.get(FactORM, fact_id)

@@ -32,6 +32,8 @@ _MISSING_PROJECTION_MESSAGES = frozenset(
         "E_PROJECTION_UNAVAILABLE: vector requires migration",
         "E_PROJECTION_UNAVAILABLE: vector is not bound",
         "E_PROJECTION_UNAVAILABLE: embedder is not bound",
+        "E_PROJECTION_UNAVAILABLE: owner-scoped semantic projection unavailable",
+        "E_PROJECTION_UNAVAILABLE: owner-scoped graph projection unavailable",
     }
 )
 
@@ -83,45 +85,73 @@ class RetrievalService:
 
     async def search(self, command: SearchCommand) -> dict:
         limit = self._policy.search_default_limit if command.limit is None else command.limit
-        return await search(
-            self._provider,
+        identity = command.caller_identity
+        owner_scope = (
+            identity.canonical if identity is not None and not command.all_owners else None
+        )
+        kwargs = dict(
             query=command.query,
             subject=self._optional(command.subject),
             predicate=self._optional(command.predicate),
             limit=limit,
             include_inactive=command.include_inactive,
+            owner_scope=owner_scope,
+            all_owners=command.all_owners,
         )
+        if command.tags:
+            kwargs["tags"] = list(command.tags)
+        return await search(self._provider, **kwargs)
 
     async def get_context(self, command: ContextCommand) -> dict:
         max_results = self._policy.context_default_limit if command.max_results is None else command.max_results
+        identity = command.caller_identity
+        owner_scope = (
+            identity.canonical if identity is not None and not command.all_owners else None
+        )
 
-        return await get_context(
-            self._provider,
+        kwargs = dict(
             task=command.task,
             subject=self._optional(command.subject),
             max_results=max_results,
             include_inactive=command.include_inactive,
             overfetch_factor=self._policy.context_dedup_overfetch_factor,
-            context_sources=self.context_sources if self._context_native is not None else None,
+            context_sources=(
+                (lambda task, limit: self.context_sources(task, limit, owner_scope=owner_scope))
+                if self._context_native is not None
+                else None
+            ),
+            owner_scope=owner_scope,
+            all_owners=command.all_owners,
         )
+        if command.tags:
+            kwargs["tags"] = list(command.tags)
+        return await get_context(self._provider, **kwargs)
 
-    async def context_sources(self, task: str, limit: int) -> tuple[SourceOutcome | None, GraphOutcome | None]:
+    async def context_sources(
+        self, task: str, limit: int, *, owner_scope: str | None = None
+    ) -> tuple[SourceOutcome | None, GraphOutcome | None]:
         native = self._context_native
         if native is None:
             return None, None
         semantic = await _context_outcome(
-            self.gateway_semantic(SemanticSearchCommand(query=task, top_k=limit, score_threshold=None), native=native)
+            self.gateway_semantic(
+                SemanticSearchCommand(query=task, top_k=limit, score_threshold=None),
+                native=native,
+                owner_scope=owner_scope,
+            )
         )
         graph = None
         if self._context_graph is not None:
+            graph_kwargs: dict[str, Any] = {
+                "native": native,
+                "budget": retrieval_graph_budget(limit),
+                "partial": True,
+                "relation_limit": limit,
+            }
+            if owner_scope is not None:
+                graph_kwargs["owner_scope"] = owner_scope
             graph = await _context_outcome(
-                self._context_graph.query_bounded(
-                    GraphSearchCommand(query=task),
-                    native=native,
-                    budget=retrieval_graph_budget(limit),
-                    partial=True,
-                    relation_limit=limit,
-                )
+                self._context_graph.query_bounded(GraphSearchCommand(query=task), **graph_kwargs)
             )
         return semantic, graph
 
@@ -154,6 +184,7 @@ class RetrievalService:
         command: SemanticSearchCommand,
         *,
         native: NativeSubmitter,
+        owner_scope: str | None = None,
     ) -> SourceOutcome:
         if self._get_embedding_router is None:
             raise UnknownDependencyError("embedding router")
@@ -170,6 +201,7 @@ class RetrievalService:
                 self._policy.semantic_score_threshold if command.score_threshold is None else command.score_threshold
             ),
             native=native,
+            owner_scope=owner_scope,
         )
 
     async def route(self, command: RouteCommand) -> dict:

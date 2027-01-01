@@ -17,7 +17,7 @@ def server_params(tmp_path: Path) -> StdioServerParameters:
     """Return isolated server params — each test gets a unique DB file in tmp_path."""
     return StdioServerParameters(
         command="memory-server",
-        args=["serve"],
+        args=["serve", "--client-id", "integration-test"],
         cwd=str(tmp_path),
         env={"MEMORY_SERVER_DB_URL": f"sqlite+aiosqlite:///{tmp_path / 'memory.db'}"},
     )
@@ -30,6 +30,7 @@ class TestIntegration:
     async def _call_and_parse(self, session, tool_name: str, arguments: dict) -> dict:
         """Call an MCP tool and return the parsed JSON result."""
         result = await session.call_tool(tool_name, arguments=arguments)
+        assert not result.isError, result.content
         # Extract text content from the response
         for content_item in result.content:
             if isinstance(content_item, TextContent):

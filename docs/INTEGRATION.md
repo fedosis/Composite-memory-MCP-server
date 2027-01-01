@@ -27,7 +27,7 @@ stdio does not provide — it enables:
 - **Auto-recall** — Hermes calls `prefetch()` before every turn to inject relevant context
 - **Auto-retain** — Hermes calls `sync_turn()` after every turn to persist observations
 - **Session lifecycle hooks** — `on_session_end()` / `on_session_switch()` flush the writer queue
-- **First-class tools** — All 15 CMMS tools are available without the `mcp_` prefix
+- **First-class tools** — All 15 native CMMS tools are available without the `mcp_` prefix (18 MCP tools total; `add_relation`, `tag`, and `conflicts` are MCP-only)
 - **No MCP transport overhead** — Tool calls are in-process, not over HTTP/stdio
 
 ## Quick Start
@@ -291,7 +291,7 @@ Session Start
 | `prefetch(query)` | `get_context()` | Fast cached recall |
 | `queue_prefetch(query)` | Queue next-turn context load | Runtime-owned background task |
 | `sync_turn(user, asst, *, messages)` | `learn()` via writer queue | Async batch; native extraction uses `submit_native` |
-| `get_tool_schemas()` | All 15 CMMS tools | No `mcp_` prefix |
+| `get_tool_schemas()` | All 15 native CMMS tools (18 MCP tools total) | No `mcp_` prefix |
 | `handle_tool_call(name, args, **kwargs)` | Route to service layer | In-process |
 | `on_session_end(messages)` | Flush writer queue | Cleanup |
 | `on_session_switch(new_id, *, ...)` | Flush + update cache | Rotation |
@@ -316,7 +316,7 @@ hooks and writer config are unchanged.
 
 ## Tools
 
-All 15 CMMS tools are available as native Hermes tools via the MemoryProvider:
+All 15 native CMMS tools are available as native Hermes tools via the MemoryProvider:
 
 | # | Tool | Description |
 |---|------|-------------|
@@ -336,7 +336,7 @@ All 15 CMMS tools are available as native Hermes tools via the MemoryProvider:
 | 14 | `resolve_conflict` | Resolve belief conflicts |
 | 15 | `reflect` | 6-mode belief store analysis |
 
-`add_relation` is MCP-only; the native provider does not expose it.
+`add_relation`, `tag`, and `conflicts` are MCP-only; the native provider does not expose them.
 
 ## Profile Isolation
 

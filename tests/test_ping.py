@@ -8,8 +8,11 @@ from mcp.client.stdio import stdio_client
 @pytest.mark.asyncio
 async def test_ping(tmp_path):
     env = os.environ.copy()
+    env["MEMORY_SERVER_DATA_ROOT"] = str(tmp_path)
     env["MEMORY_SERVER_DB_URL"] = f"sqlite+aiosqlite:///{tmp_path / 'memory.db'}"
-    server_params = StdioServerParameters(command="memory-server", args=["serve"], env=env, cwd=tmp_path)
+    server_params = StdioServerParameters(
+        command="memory-server", args=["serve", "--client-id", "ping-test"], env=env, cwd=tmp_path,
+    )
     async with stdio_client(server_params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()

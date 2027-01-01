@@ -27,6 +27,7 @@ from storage.repositories.relation_revision_repo import (
 
 from memory_server.application.graph_read_service import decode_relation_id, map_relation, relation_id
 from memory_server.application.mutation_uow import MUTATION_REPLY, MutationReply, MutationUoW, _digest
+from memory_server.application.owner_identity import gateway_caller_identity
 from memory_server.control.policy import require_permission
 from memory_server.gateway_contracts import dto as d
 from memory_server.gateway_contracts.ports import AuditOutcome, AuditTicket, RequestContext
@@ -109,8 +110,11 @@ def _cas(ident, expected, actual):
 
 
 class RelationMutationHandler:
-    def __init__(self, ctx: RequestContext, *, audit_id: str):
+    def __init__(self, ctx: RequestContext, *, audit_id: str, owner_scope: str | None = None):
+        if owner_scope is not None and (type(owner_scope) is not str or not owner_scope):
+            raise ValueError("invalid owner scope")
         self.ctx, self.audit_id = ctx, audit_id
+        self._owner_scope = owner_scope
         self.statements = self.instructions = 0
 
     async def apply(self, session, command) -> d.RelationResult:
@@ -204,16 +208,29 @@ class RelationMutationHandler:
         before = await revisions.state(key, canonical.created_at if canonical else None)
         endpoints = {}
         for endpoint in dict.fromkeys(key[:2]):
-            query = " UNION ALL ".join(
-                f"SELECT '{kind}' AS kind,version FROM {table} WHERE id=:id"
-                for kind, table in (
-                    ("fact", "facts"),
-                    ("belief", "beliefs"),
-                    ("decision", "decisions"),
-                    ("skill", "skills"),
+            if self._owner_scope is None:
+                query = " UNION ALL ".join(
+                    f"SELECT '{kind}' AS kind,version FROM {table} WHERE id=:id"
+                    for kind, table in (
+                        ("fact", "facts"),
+                        ("belief", "beliefs"),
+                        ("decision", "decisions"),
+                        ("skill", "skills"),
+                    )
                 )
-            )
-            matches = (await session.execute(text(query), {"id": endpoint})).all()
+                params = {"id": endpoint}
+            else:
+                query = " UNION ALL ".join(
+                    f"SELECT '{kind}' AS kind,version FROM {table} WHERE id=:id "
+                    "AND creator_kind='known_identity' AND owner=:owner_scope"
+                    for kind, table in (
+                        ("fact", "facts"),
+                        ("belief", "beliefs"),
+                        ("decision", "decisions"),
+                    )
+                )
+                params = {"id": endpoint, "owner_scope": self._owner_scope}
+            matches = (await session.execute(text(query), params)).all()
             if len(matches) != 1:
                 raise HttpError("E_NOT_FOUND")
             endpoints[endpoint] = matches[0]
@@ -379,6 +396,7 @@ class RemoteRelationsWritePort:
             raise HttpError("E_RUNTIME_NOT_READY")
         started = monotonic()
         async with self._deps.leases.acquire(ctx) as scope:
+            owner_scope = gateway_caller_identity(ctx, scope).canonical
             factory = scope.application.memory.session_factory
             uow = MutationUoW(
                 factory,
@@ -386,7 +404,7 @@ class RemoteRelationsWritePort:
                 ticket_provider=lambda: ticket,
                 ttl_seconds=self._ttl,
             )
-            handler = RelationMutationHandler(ctx, audit_id=ticket)
+            handler = RelationMutationHandler(ctx, audit_id=ticket, owner_scope=owner_scope)
 
             async def run():
                 result = await uow.run(ctx, command, handler)

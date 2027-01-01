@@ -197,7 +197,7 @@ async def wrapped(self, t0, *, rollback=False):
     return report
 CMMSRuntime._cleanup = wrapped
 from memory_server import server
-server.run()
+server.run(client_id="mcp-shutdown-test")
 """
     env = _driver_env(root)
     (root / "stdio").mkdir(parents=True, exist_ok=True)
@@ -288,6 +288,39 @@ def _mcp_env(tmp_path, monkeypatch, name):
     monkeypatch.setenv("MEMORY_SERVER_VECTOR_BACKEND", "lancedb")
     settings.get_settings.cache_clear()
     return settings
+
+@pytest.mark.asyncio
+async def test_mcp_outbox_worker_stop_wakes_idle_poll_from_another_thread(monkeypatch):
+    from storage.outbox_worker import OutboxWorker
+
+    worker = OutboxWorker(poll_interval_seconds=30)
+    poll_calls = 0
+    polled = asyncio.Event()
+
+    async def poll_once():
+        nonlocal poll_calls
+        poll_calls += 1
+        polled.set()
+        return 0
+
+    async def compact():
+        return None
+
+    worker._poll_once = poll_once
+    worker._maybe_compact = compact
+    task = asyncio.create_task(worker.run())
+    try:
+        await asyncio.wait_for(polled.wait(), timeout=1)
+        await asyncio.to_thread(worker.stop)
+        await asyncio.wait_for(asyncio.shield(task), timeout=1)
+        assert poll_calls == 1
+    finally:
+        worker.stop()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 @pytest.mark.asyncio
 async def test_mcp_worker_parent_is_spawn_owned_task(tmp_path, monkeypatch):
     from memory_server.transports.mcp_stdio import MCPComposition
@@ -330,3 +363,282 @@ def test_mcp_missing_spawn_is_not_create_task_fallback():
     from memory_server.transports import mcp_stdio
     source = Path(mcp_stdio.__file__).read_text(encoding="utf-8")
     assert "create_task(worker.run())" not in source and "spawn_owned_task(worker.run" in source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["success", "optional-import-error", "runtime-error", "mock"])
+async def test_mcp_embedding_import_is_deferred_to_the_first_write(seam02_composition, monkeypatch, caplog, case):
+    import importlib
+    import threading
+
+    from memory_server.providers.embedding_provider import MockEmbeddingProvider, SentenceTransformerEmbeddingProvider
+    from memory_server.transports import mcp_stdio
+
+    events = []
+    original_import = importlib.import_module
+
+    def imported(name, *args, **kwargs):
+        if name != "sentence_transformers":
+            return original_import(name, *args, **kwargs)
+        events.append(("import", threading.current_thread() is not threading.main_thread()))
+        if case == "optional-import-error":
+            raise ImportError("optional dependency missing")
+        if case == "runtime-error":
+            raise RuntimeError("import failed")
+        return object()
+
+    async def write(**kwargs):
+        events.append("write")
+        return {}
+
+    monkeypatch.setattr(importlib, "import_module", imported)
+    monkeypatch.setattr(mcp_stdio, "learn_fn", write)
+    provider = MockEmbeddingProvider() if case == "mock" else SentenceTransformerEmbeddingProvider()
+    async with seam02_composition(overrides={"embedder": lambda _settings: provider}) as composition:
+        assert composition.worker_task is not None
+        assert json.loads(await mcp_stdio.ping()) == {"status": "ok"}
+        assert not events
+        for _ in range(2):
+            if case == "runtime-error":
+                with pytest.raises(RuntimeError, match="import failed"):
+                    await mcp_stdio.learn_tool("test")
+            else:
+                assert json.loads(await mcp_stdio.learn_tool("test")) == {}
+    expected = [] if case == "mock" else [("import", True)]
+    if case != "runtime-error":
+        expected.extend(["write", "write"])
+    assert events == expected
+    assert caplog.text.count("lazy error/retry path remains enabled") == (case == "optional-import-error")
+
+
+@pytest.mark.asyncio
+async def test_mcp_cancelled_first_writes_share_owned_embedding_import(seam02_composition, monkeypatch):
+    import importlib
+    import threading
+
+    from memory_server.transports import mcp_stdio
+
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    imports, writes = [], []
+    original_import = importlib.import_module
+
+    def imported(name, *args, **kwargs):
+        if name != "sentence_transformers":
+            return original_import(name, *args, **kwargs)
+        imports.append(name)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5), "native import barrier was not released"
+        return object()
+
+    async def write(**kwargs):
+        writes.append(kwargs["text"])
+        return {}
+
+    monkeypatch.setattr(importlib, "import_module", imported)
+    monkeypatch.setattr(mcp_stdio, "learn_fn", write)
+    async with seam02_composition() as composition:
+        runtime = composition.runtime
+        try:
+            async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+                first = group.create_task(mcp_stdio.learn_tool("cancelled"))
+                await entered.wait()
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                assert not writes
+                owned = composition._embedding_import_task
+                assert owned is not None and not owned.done() and runtime.lock is not None
+                assert any(row.task is owned for row in runtime.owned_snapshot()[1])
+                later = group.create_task(mcp_stdio.learn_tool("retried"))
+                await asyncio.sleep(0)
+                assert not later.done() and not writes
+                release.set()
+                await later
+        finally:
+            release.set()
+        assert imports == ["sentence_transformers"] and writes == ["retried"]
+    assert runtime.lock is None
+
+
+@pytest.mark.asyncio
+async def test_mcp_close_drains_pre_admitted_import_after_writer_cancel(seam02_composition, monkeypatch):
+    import importlib
+    import threading
+
+    from memory_server.transports import mcp_stdio
+
+    loop = asyncio.get_running_loop()
+    owned, submit, entered, closing = (asyncio.Event() for _ in range(4))
+    release = threading.Event()
+    original_import = importlib.import_module
+    original_warmup = mcp_stdio.MCPComposition._import_embedding_backend
+
+    def imported(name, *args, **kwargs):
+        if name != "sentence_transformers":
+            return original_import(name, *args, **kwargs)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5), "native import barrier was not released"
+        return object()
+
+    async def warmup(composition):
+        owned.set()
+        await submit.wait()
+        await original_warmup(composition)
+
+    async def unexpected_write(**kwargs):
+        pytest.fail("cancelled call must not enter the application write")
+
+    monkeypatch.setattr(importlib, "import_module", imported)
+    monkeypatch.setattr(mcp_stdio.MCPComposition, "_import_embedding_backend", warmup)
+    monkeypatch.setattr(mcp_stdio, "learn_fn", unexpected_write)
+    async with seam02_composition() as composition:
+        runtime = composition.runtime
+        hooks = runtime.dependencies.hooks
+        original_drain = hooks.drain_producers
+
+        async def drain(deadline):
+            closing.set()
+            await original_drain(deadline)
+
+        monkeypatch.setattr(hooks, "drain_producers", drain)
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            try:
+                writer = group.create_task(mcp_stdio.learn_tool("cancelled"))
+                await owned.wait()
+                writer.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await writer
+                close = group.create_task(composition.close())
+                await closing.wait()
+                assert runtime.lock is not None and not close.done()
+                submit.set()
+                await entered.wait()
+                assert runtime.lock is not None and not close.done()
+            finally:
+                submit.set()
+                release.set()
+            assert (await close).code is None
+    assert runtime.lock is None
+
+
+@pytest.mark.asyncio
+async def test_mcp_eof_waits_for_native_embedding_before_releasing_storage(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from unittest.mock import patch
+
+    root = tmp_path / "eof"
+    db = root / "data/memory.db"
+    db.parent.mkdir(parents=True)
+    from memory_server.storage_lock import RuntimeStorageLock, StorageLockError
+    from tests.test_v1_owner_identity import _v1_ini, _v1_run
+
+    _v1_run(_v1_ini(db), "upgrade", "head")
+    entered, release, eof, unlocked = (root / n for n in ("entered", "release", "eof", "unlocked"))
+    driver = f"""
+import json, sys, time
+from pathlib import Path
+from memory_server.providers.embedding_provider import SentenceTransformerEmbeddingProvider
+from memory_server.transports.mcp_stdio import _MCPRuntimeHooks, _runtime_or_raise
+from memory_server.storage_lock import RuntimeStorageLock
+root = Path({str(root)!r})
+def embed(self, texts):
+    assert 'lancedb' in sys.modules, 'the first write must prewarm LanceDB before enqueue'
+    with (root / 'batches').open('a') as batches:
+        batches.write(f"{{len(texts)}}\\n")
+    (root / 'entered').touch()
+    deadline = time.monotonic() + 10
+    while not (root / 'release').exists():
+        if time.monotonic() > deadline: raise TimeoutError('release missing')
+        time.sleep(.005)
+    return [[0.125] * 384 for _ in texts]
+SentenceTransformerEmbeddingProvider.embed_batch = embed
+original_drain = _MCPRuntimeHooks.drain_producers
+async def drain(self, deadline):
+    runtime = _runtime_or_raise().runtime
+    records = runtime.owned_snapshot()[2]
+    assert any(r.kind == 'outbox-embed-batch' and r.thread.is_alive() for r in records)
+    (root / 'eof').touch()
+    return await original_drain(self, deadline)
+_MCPRuntimeHooks.drain_producers = drain
+original_unlock = RuntimeStorageLock.release_exclusive
+def unlock(self):
+    runtime = _runtime_or_raise().runtime
+    tasks, natives = runtime.owned_snapshot()[1:]
+    evidence = {{'sqlite_closed': 'sqlite' in runtime._closed,
+                'vector_closed': 'vector' in runtime._closed,
+                'native_alive': sum(r.thread is not None and r.thread.is_alive() for r in natives),
+                'task_alive': sum(r.task is not None and not r.task.done() for r in tasks)}}
+    (root / 'unlocked').write_text(json.dumps(evidence))
+    return original_unlock(self)
+RuntimeStorageLock.release_exclusive = unlock
+from memory_server.cli import app
+app()
+"""
+    env = _driver_env(root)
+    (root / "stdio").mkdir()
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client import stdio
+
+    children = []
+    start = stdio._create_platform_compatible_process
+
+    async def observe(*args, **kwargs):
+        child = await start(*args, **kwargs)
+        children.append(child)
+        return child
+
+    async def wait_marker(path):
+        while not path.exists():
+            await asyncio.sleep(.01)
+
+    async def release_on_eof():
+        try:
+            await wait_marker(eof)
+            assert not unlocked.exists()
+            try:
+                lock = RuntimeStorageLock.acquire_exclusive(db.parent, timeout=0)
+            except StorageLockError as error:
+                assert error.code == "E_LOCK_TIMEOUT"
+            else:
+                lock.release_exclusive()
+                pytest.fail("exclusive storage lock acquired before EOF drain")
+        finally:
+            release.touch()
+
+    with patch.object(stdio, "_create_platform_compatible_process", observe):
+        async with asyncio.timeout(40), asyncio.TaskGroup() as group, stdio.stdio_client(
+            StdioServerParameters(
+                command=_python(), args=["-c", driver, "serve", "--client-id", "eof-test"],
+                env=env, cwd=str(root / "stdio"),
+            )
+        ) as (read, write):
+            try:
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    result = await session.call_tool("remember", {
+                        "subject": "eof-native", "predicate": "tests", "object": "drain", "source": "direct:eof",
+                    })
+                    assert not result.isError, result
+                    fact_id = json.loads(result.content[0].text)["fact"]["id"]
+                    await wait_marker(entered)
+                    group.create_task(release_on_eof())
+            except BaseException:
+                release.touch()
+                raise
+    [child] = children
+    assert child.returncode == 0
+    assert (root / "batches").read_text().splitlines() == ["1"]
+    assert json.loads(unlocked.read_text()) == {
+        "sqlite_closed": True, "vector_closed": True, "native_alive": 0, "task_alive": 0
+    }
+    lock = RuntimeStorageLock.acquire_exclusive(db.parent, timeout=0)
+    lock.release_exclusive()
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT status,retry_count FROM outbox_entries WHERE record_id=?", (fact_id,)
+        ).fetchall() == [("completed", 0)]
+    import lancedb
+    rows = lancedb.connect(db.parent / "lancedb").open_table("memories").to_arrow().to_pylist()
+    assert len(rows) == 1

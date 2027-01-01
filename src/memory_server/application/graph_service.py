@@ -8,7 +8,22 @@ from typing import Any, Awaitable, Callable, Literal
 
 from memory_server.application.contracts import GraphPolicy, GraphSearchCommand
 from memory_server.application.errors import InvalidCommandError, UnknownDependencyError
+from memory_server.providers.graph_provider import owner_visible, public_attributes
 from memory_server.router.embedding_router import NativeSubmitter
+
+OWNER_SCOPED_GRAPH_PROJECTION_ERROR = (
+    "E_PROJECTION_UNAVAILABLE: owner-scoped graph projection unavailable"
+)
+
+
+def _owner_capable(router: Any) -> bool:
+    probe = getattr(router, "supports_owner_filter", None)
+    if not callable(probe):
+        return False
+    try:
+        return probe() is True
+    except Exception:
+        return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,10 +82,12 @@ class GraphService:
     def policy(self) -> GraphPolicy:
         return self._policy
 
-    async def search(self, command: GraphSearchCommand) -> dict:
+    async def search(self, command: GraphSearchCommand, *, owner_scope: str | None = None) -> dict:
         if self._get_graph_router is None:
             raise UnknownDependencyError("graph router")
         router = await self._get_graph_router()
+        if owner_scope is not None and not _owner_capable(router):
+            raise RuntimeError(OWNER_SCOPED_GRAPH_PROJECTION_ERROR)
         graph = router.graph
         nodes: list[dict] = []
         edges: list[dict] = []
@@ -78,7 +95,12 @@ class GraphService:
 
         if command.relation_type:
             normalized_relation = command.relation_type.strip().lower()
-            matched_edges = graph.search_by_relation(normalized_relation)
+            if owner_scope is None:
+                matched_edges = graph.search_by_relation(normalized_relation)
+            else:
+                matched_edges = graph.search_by_relation(
+                    normalized_relation, owner_scope=owner_scope
+                )
             seen_nodes: dict[str, dict] = {}
             for edge in matched_edges:
                 source_node = graph.get_node(edge.source_id)
@@ -88,14 +110,14 @@ class GraphService:
                         "id": source_node.id,
                         "name": source_node.name,
                         "type": source_node.type,
-                        "attributes": source_node.attributes,
+                        "attributes": public_attributes(source_node.attributes),
                     }
                 if target_node is not None:
                     seen_nodes[target_node.id] = {
                         "id": target_node.id,
                         "name": target_node.name,
                         "type": target_node.type,
-                        "attributes": target_node.attributes,
+                        "attributes": public_attributes(target_node.attributes),
                     }
                 edges.append(
                     {
@@ -104,29 +126,32 @@ class GraphService:
                         "target_id": edge.target_id,
                         "target_name": target_node.name if target_node is not None else edge.target_id,
                         "relation": edge.relation,
-                        "attributes": edge.attributes,
+                        "attributes": public_attributes(edge.attributes),
                     }
                 )
             nodes = list(seen_nodes.values())
         elif command.entity_id:
             node = graph.get_node(command.entity_id)
-            if node is not None:
+            if node is not None and (owner_scope is None or owner_visible(node.attributes, owner_scope)):
                 nodes.append(
                     {
                         "id": node.id,
                         "name": node.name,
                         "type": node.type,
-                        "attributes": node.attributes,
+                        "attributes": public_attributes(node.attributes),
                     }
                 )
-                neighbors = graph.get_neighbors(command.entity_id)
+                if owner_scope is None:
+                    neighbors = graph.get_neighbors(command.entity_id)
+                else:
+                    neighbors = graph.get_neighbors(command.entity_id, owner_scope=owner_scope)
                 for neighbor_node, edge in neighbors:
                     nodes.append(
                         {
                             "id": neighbor_node.id,
                             "name": neighbor_node.name,
                             "type": neighbor_node.type,
-                            "attributes": neighbor_node.attributes,
+                            "attributes": public_attributes(neighbor_node.attributes),
                         }
                     )
                     edges.append(
@@ -134,21 +159,46 @@ class GraphService:
                             "source_id": edge.source_id,
                             "target_id": edge.target_id,
                             "relation": edge.relation,
-                            "attributes": edge.attributes,
+                            "attributes": public_attributes(edge.attributes),
                         }
                     )
         elif command.source_id and command.target_id:
-            found_paths = graph.find_path(
-                command.source_id,
-                command.target_id,
-                max_depth=self._policy.graph_max_path_depth,
-            )
+            if owner_scope is None:
+                found_paths = graph.find_path(
+                    command.source_id,
+                    command.target_id,
+                    max_depth=self._policy.graph_max_path_depth,
+                )
+            else:
+                found_paths = graph.find_path(
+                    command.source_id,
+                    command.target_id,
+                    max_depth=self._policy.graph_max_path_depth,
+                    owner_scope=owner_scope,
+                )
             for path in found_paths:
                 paths.append([{"id": node.id, "name": node.name, "type": node.type} for node in path])
         elif command.query:
-            result = router.query(command.query)
-            nodes = result.get("entities", [])
-            edges = result.get("relations", [])
+            if owner_scope is None:
+                result = router.query(command.query)
+            else:
+                result = router.query(command.query, owner_scope=owner_scope)
+            nodes = [
+                (
+                    {**entity, "attributes": public_attributes(entity["attributes"])}
+                    if isinstance(entity, dict) and "attributes" in entity
+                    else (dict(entity) if isinstance(entity, dict) else entity)
+                )
+                for entity in result.get("entities", [])
+            ]
+            edges = [
+                (
+                    {**edge, "attributes": public_attributes(edge["attributes"])}
+                    if isinstance(edge, dict) and "attributes" in edge
+                    else (dict(edge) if isinstance(edge, dict) else edge)
+                )
+                for edge in result.get("relations", [])
+            ]
             paths = result.get("paths", [])
 
         return {"nodes": nodes, "edges": edges, "paths": paths}
@@ -161,6 +211,7 @@ class GraphService:
         native: "NativeSubmitter",
         partial: bool = False,
         relation_limit: int | None = None,
+        owner_scope: str | None = None,
     ) -> GraphOutcome:
         if any(getattr(command, field) for field in ("entity_id", "source_id", "target_id", "relation_type")):
             raise InvalidCommandError("bounded graph search accepts query only")
@@ -174,20 +225,24 @@ class GraphService:
             raise UnknownDependencyError("graph router") from None
         if router is None:
             raise UnknownDependencyError("graph router")
+        if owner_scope is not None and not _owner_capable(router):
+            raise RuntimeError(OWNER_SCOPED_GRAPH_PROJECTION_ERROR)
         limits = budget if budget is not None else GraphBudget()
 
         def run() -> GraphOutcome:
             from memory_server.providers.graph_provider import GraphBudgetExceeded
 
             try:
-                result = router.query_bounded(
-                    command.query,
-                    max_nodes=limits.max_nodes,
-                    max_edges=limits.max_edges,
-                    max_pairs=limits.max_pairs,
-                    max_depth=limits.max_depth,
+                query_kwargs: dict[str, Any] = {
+                    "max_nodes": limits.max_nodes,
+                    "max_edges": limits.max_edges,
+                    "max_pairs": limits.max_pairs,
+                    "max_depth": limits.max_depth,
                     **({"partial": True} if partial else {}),
-                )
+                }
+                if owner_scope is not None:
+                    query_kwargs["owner_scope"] = owner_scope
+                result = router.query_bounded(command.query, **query_kwargs)
                 relations: list[dict[str, Any]] = []
                 seen = set()
                 graph = router.graph
@@ -234,6 +289,8 @@ class GraphService:
             except Exception as exc:
                 code = getattr(exc, "code", None)
                 if isinstance(code, str) and code.startswith("E_RUNTIME_"):
+                    raise
+                if isinstance(exc, RuntimeError) and str(exc).startswith("E_PROJECTION_UNAVAILABLE"):
                     raise
                 if partial and not (
                     isinstance(exc, GraphBudgetExceeded) or isinstance(exc, RuntimeError) and _iterator_invalidated(exc)

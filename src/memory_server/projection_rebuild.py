@@ -209,7 +209,10 @@ def is_eligible(record: CanonicalProjectionRecord) -> bool:
 
 def map_projection_record(record: CanonicalProjectionRecord) -> MappedProjection:
     """Create the exact shared vector projection for a canonical row."""
+    from storage.outbox import projection_owner_value
+
     payload = record.payload
+    owner = projection_owner_value(payload.get("owner"), payload.get("creator_kind"))
     if record.record_type == "fact":
         value = {
             "subject": payload["subject"],
@@ -217,6 +220,7 @@ def map_projection_record(record: CanonicalProjectionRecord) -> MappedProjection
             "object": payload["object"],
             "source": payload.get("source", ""),
             "memory_type": "fact",
+            "owner": owner,
         }
         return MappedProjection(
             f"{payload['subject']} {payload['predicate']} {payload['object']}",
@@ -230,6 +234,7 @@ def map_projection_record(record: CanonicalProjectionRecord) -> MappedProjection
             "tags": payload.get("tags", []),
             "source": payload.get("source", ""),
             "memory_type": "belief",
+            "owner": owner,
         }
         return MappedProjection(str(payload["proposition"]), deterministic_vector_id("belief", record.record_id), value)
     return MappedProjection()
@@ -241,32 +246,53 @@ def _node_id(router: GraphRouter, prefix: str, value: str) -> str:
 
 def build_shared_projection_graph(records: Sequence[CanonicalProjectionRecord]) -> SimpleGraph:
     """Build graph projections in pinned two phases without inventing nodes."""
+    from storage.outbox import projection_owner_value
+
     router = GraphRouter(graph=SimpleGraph())
     ordered = sorted((record for record in records if is_eligible(record)), key=lambda r: (r.record_type, r.record_id))
     facts = [r for r in ordered if r.record_type == "fact"]
     decisions = [r for r in ordered if r.record_type == "decision"]
     skills = [r for r in ordered if r.record_type == "skill"]
+    node_owners: dict[str, set[str]] = {}
+
+    def record_owner(record: CanonicalProjectionRecord) -> str:
+        if record.record_type == "skill":
+            return "~unclassified"
+        payload = record.payload
+        return projection_owner_value(payload.get("owner"), payload.get("creator_kind"))
+
+    def add_node_owner(node_id: str, token: str) -> None:
+        node_owners.setdefault(node_id, set()).add(token)
+
     for record in facts:
         payload = record.payload
+        token = record_owner(record)
         for name in (payload["subject"], payload["object"]):
             node_id = router._to_node_id(str(name))
+            add_node_owner(node_id, token)
             if router.graph.get_node(node_id) is None:
                 router.graph.add_node(id=node_id, type="entity", name=str(name))
     for record in decisions:
         payload = record.payload
+        token = record_owner(record)
         node_id = _node_id(router, "decision-", str(payload["choice"]))
+        add_node_owner(node_id, token)
         if router.graph.get_node(node_id) is None:
             router.graph.add_node(
                 id=node_id, type="decision", name=str(payload["choice"]), attributes={"reason": payload["reason"]}
             )
     for record in skills:
         payload = record.payload
+        token = record_owner(record)
         node_id = _node_id(router, "skill-", str(payload["purpose"]))
+        add_node_owner(node_id, token)
         if router.graph.get_node(node_id) is None:
             router.graph.add_node(
                 id=node_id, type="skill", name=str(payload["purpose"]), attributes={"steps": payload["steps"]}
             )
+
     seen: set[tuple[str, str, str]] = set()
+    edge_owners: dict[tuple[str, str, str], set[str]] = {}
     for record in facts:
         payload = record.payload
         key = (
@@ -274,19 +300,29 @@ def build_shared_projection_graph(records: Sequence[CanonicalProjectionRecord]) 
             router._to_node_id(str(payload["object"])),
             str(payload["predicate"]),
         )
+        edge_owners.setdefault(key, set()).add(record_owner(record))
         if key not in seen:
             seen.add(key)
             router.graph.add_edge(*key)
     for record in decisions:
         payload = record.payload
-        key = (
-            _node_id(router, "decision-", str(payload["choice"])),
-            router._to_node_id(str(payload["context"])),
-            "decides",
-        )
-        if key not in seen and router.graph.get_node(key[1]) is not None:
-            seen.add(key)
-            router.graph.add_edge(*key)
+        decision_id = _node_id(router, "decision-", str(payload["choice"]))
+        target_id = router._to_node_id(str(payload["context"]))
+        if router.graph.get_node(target_id) is not None:
+            token = record_owner(record)
+            add_node_owner(target_id, token)
+            key = (decision_id, target_id, "decides")
+            edge_owners.setdefault(key, set()).add(token)
+            if key not in seen:
+                seen.add(key)
+                router.graph.add_edge(*key)
+
+    for node in router.graph.get_all_nodes():
+        node.attributes["owners"] = sorted(node_owners.get(node.id, set()) or {"~unclassified"})
+    for (source_id, target_id, relation), tokens in edge_owners.items():
+        for edge in router.graph._edges.get(source_id, {}).get(target_id, ()):
+            if edge.relation == relation:
+                edge.attributes["owners"] = sorted(tokens)
     return router.graph
 
 
@@ -1340,7 +1376,7 @@ def _owned_vector_read(path, records, dimension, end):
                 for record in records if is_eligible(record) and record.record_type in {"fact", "belief"}}
     database = lancedb.connect(str(path))
     table = database.open_table("memories")
-    if not {"id", "vector", "_metadata"}.issubset(table.schema.names):
+    if not {"id", "vector", "_metadata", "owner"}.issubset(table.schema.names):
         raise MaintenanceError("E_VECTOR_BACKEND")
     vector = table.schema.field("vector").type
     if not pa.types.is_fixed_size_list(vector) or vector.list_size != dimension:
@@ -1354,7 +1390,14 @@ def _owned_vector_read(path, records, dimension, end):
             verified += batch.nbytes
             for row in batch.to_pylist():
                 payload, key = json.loads(row["_metadata"]), row["id"]
-                if key in seen or key not in expected or _payload_error(payload) or payload != expected[key]:
+                if (
+                    key in seen
+                    or key not in expected
+                    or not isinstance(row.get("owner"), str)
+                    or row.get("owner") != payload.get("owner")
+                    or _payload_error(payload)
+                    or payload != expected[key]
+                ):
                     raise MaintenanceError("E_VECTOR_BACKEND")
                 if len(row["vector"]) != dimension or any(not math.isfinite(v) for v in row["vector"]):
                     raise MaintenanceError("E_VECTOR_BACKEND")
@@ -1385,7 +1428,7 @@ def _owned_stage(path, records, targets, embedder, dimension, end):
 
         database = lancedb.connect(str(path / "vector"))
         schema = pa.schema([("id", pa.string()), ("vector", pa.list_(pa.float32(), dimension)),
-                            ("_metadata", pa.string())])
+                            ("_metadata", pa.string()), ("owner", pa.string())])
         table = database.create_table("memories", schema=schema)
         batch, size = [], 0
 
@@ -1394,7 +1437,8 @@ def _owned_stage(path, records, targets, embedder, dimension, end):
             vectors = embedder.embed_batch([item.vector_text for item in batch])
             if len(vectors) != len(batch) or any(len(vector) != dimension for vector in vectors):
                 raise MaintenanceError("E_VECTOR_BACKEND")
-            table.add([{"id": item.point_id, "vector": vector, "_metadata": _owned_json(dict(item.payload)).decode()}
+            table.add([{"id": item.point_id, "vector": vector, "_metadata": _owned_json(dict(item.payload)).decode(),
+                        "owner": dict(item.payload)["owner"]}
                        for item, vector in zip(batch, vectors)])
 
         for record in records:

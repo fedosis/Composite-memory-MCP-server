@@ -355,11 +355,10 @@ MAX_DISTINCT_OUTBOX_STATUSES = 16
 REQUIRED_SNAPSHOT_TABLES = ("alembic_version", "facts", OUTBOX_TABLE_NAME)
 # Migration head of THIS tree, derived from BOTH ``version_locations`` that
 # alembic.ini configures: ``%(here)s/alembic/versions`` AND
-# ``%(here)s/migrations/versions``. Those ten revision files form ONE merged DAG
-# whose single head is the mergepoint ``0005``, whose ``down_revision`` is the
-# pair ("b2f3a4c5d6e7", "7a1b2c3d4e5f"). ``7a1b2c3d4e5f`` is therefore an
-# INTERIOR node of the merged DAG (it is consumed as a parent by ``0005``), NOT
-# a head; reading only one version location is what made S2-03 accept it. An
+# ``%(here)s/migrations/versions``. The two locations form ONE DAG with
+# single head ``0014`` after the ``0005`` merge. ``7a1b2c3d4e5f`` is an
+# interior node (a parent of ``0005``), not a head; reading only one version
+# location is what made S2-03 accept it. An
 # intermediate or unknown revision is a blocker, never silently accepted for a
 # rebuild source.
 #
@@ -372,7 +371,7 @@ REQUIRED_SNAPSHOT_TABLES = ("alembic_version", "facts", OUTBOX_TABLE_NAME)
 # ``tests/test_profile_migration.py::test_s203_accepted_revisions_are_the_tree_head_from_both_version_locations``,
 # which recomputes the head from both configured locations (stdlib only) and
 # fails when it changes.
-ACCEPTED_SQLITE_SCHEMA_REVISIONS = frozenset({"0007"})
+ACCEPTED_SQLITE_SCHEMA_REVISIONS = frozenset({"0014"})
 _RUNTIME_STOP_INSTRUCTIONS = (
     "stop every CMMS runtime for this profile and confirm no writer remains",
     "re-run this dry-run after shutdown; a zero-byte WAL is still an apply blocker",

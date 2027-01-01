@@ -22,6 +22,7 @@ from storage.repositories.relation_revision_repo import RelationRevisionReposito
 
 from memory_server.admission import MemoryAdmissionGate
 from memory_server.application.memory_read_service import ReadResources, project_for_caller
+from memory_server.application.owner_identity import gateway_caller_identity
 from memory_server.control.policy import require_permission
 from memory_server.evaluation.validator import is_valid_transition
 from memory_server.gateway_contracts import dto as d
@@ -37,33 +38,69 @@ from memory_server.transports.http.routes.inspectors import (
 )
 from memory_server.transports.http.routes.profiles import validate_profile_id
 
-_PROBE = """
-SELECT id,'fact' AS kind,version,lifecycle_state FROM facts WHERE id=:id
-UNION ALL SELECT id,'belief' AS kind,version,lifecycle_state FROM beliefs WHERE id=:id
-UNION ALL SELECT id,'decision' AS kind,version,lifecycle_state FROM decisions WHERE id=:id
-UNION ALL SELECT id,'skill' AS kind,version,lifecycle_state FROM skills WHERE id=:id
+
+def _vis(alias):
+    return (
+        f"(({alias}.creator_kind='legacy_label' AND {alias}.owner IS NULL)"
+        f" OR ({alias}.creator_kind='known_identity' AND {alias}.owner=:owner_scope))"
+    )
+
+
+_PROBE = f"""
+SELECT id,'fact' AS kind,version,lifecycle_state FROM facts
+WHERE id=:id AND {_vis('facts')}
+UNION ALL SELECT id,'belief' AS kind,version,lifecycle_state FROM beliefs
+WHERE id=:id AND {_vis('beliefs')}
+UNION ALL SELECT id,'decision' AS kind,version,lifecycle_state FROM decisions
+WHERE id=:id AND {_vis('decisions')}
 ORDER BY kind COLLATE BINARY LIMIT 4
 """
-_BATCH = """
-SELECT id,'fact' AS kind,version,lifecycle_state FROM facts WHERE id IN :ids
-UNION ALL SELECT id,'belief' AS kind,version,lifecycle_state FROM beliefs WHERE id IN :ids
-UNION ALL SELECT id,'decision' AS kind,version,lifecycle_state FROM decisions WHERE id IN :ids
-UNION ALL SELECT id,'skill' AS kind,version,lifecycle_state FROM skills WHERE id IN :ids
+_BATCH = f"""
+SELECT id,'fact' AS kind,version,lifecycle_state FROM facts
+WHERE id IN :ids AND {_vis('facts')}
+UNION ALL SELECT id,'belief' AS kind,version,lifecycle_state FROM beliefs
+WHERE id IN :ids AND {_vis('beliefs')}
+UNION ALL SELECT id,'decision' AS kind,version,lifecycle_state FROM decisions
+WHERE id IN :ids AND {_vis('decisions')}
 ORDER BY id COLLATE BINARY,kind COLLATE BINARY LIMIT 400
 """
-_REFS = """
+_REFS = f"""
 SELECT source_id FROM claim_relations
 WHERE target_id=:id AND relation_type='derived_from'
+AND (
+  EXISTS(SELECT 1 FROM facts f WHERE f.id=claim_relations.source_id
+    AND {_vis('f')})
+  OR EXISTS(SELECT 1 FROM beliefs b WHERE b.id=claim_relations.source_id
+    AND {_vis('b')})
+  OR EXISTS(SELECT 1 FROM decisions d WHERE d.id=claim_relations.source_id
+    AND {_vis('d')})
+)
 ORDER BY source_id COLLATE BINARY LIMIT 513
 """
-_IMPACT_ONE = """
+_IMPACT_ONE = f"""
 SELECT DISTINCT source_id FROM claim_relations
 WHERE target_id=:a AND relation_type='derived_from' AND source_id<>:a
+AND (
+  EXISTS(SELECT 1 FROM facts f WHERE f.id=claim_relations.source_id
+    AND {_vis('f')})
+  OR EXISTS(SELECT 1 FROM beliefs b WHERE b.id=claim_relations.source_id
+    AND {_vis('b')})
+  OR EXISTS(SELECT 1 FROM decisions d WHERE d.id=claim_relations.source_id
+    AND {_vis('d')})
+)
 ORDER BY source_id COLLATE BINARY LIMIT 101
 """
-_IMPACT_PAIR = """
+_IMPACT_PAIR = f"""
 SELECT DISTINCT source_id FROM claim_relations
 WHERE target_id IN (:a,:b) AND relation_type='derived_from' AND source_id NOT IN (:a,:b)
+AND (
+  EXISTS(SELECT 1 FROM facts f WHERE f.id=claim_relations.source_id
+    AND {_vis('f')})
+  OR EXISTS(SELECT 1 FROM beliefs b WHERE b.id=claim_relations.source_id
+    AND {_vis('b')})
+  OR EXISTS(SELECT 1 FROM decisions d WHERE d.id=claim_relations.source_id
+    AND {_vis('d')})
+)
 ORDER BY source_id COLLATE BINARY LIMIT 101
 """
 _INVALIDATING = frozenset(("superseded", "contradicted", "discarded"))
@@ -203,12 +240,13 @@ class InspectionService:
                 if op == "admission.preview":
                     result = await self._admission(command.payload)
                 else:
+                    owner_scope = gateway_caller_identity(ctx, scope).canonical
                     resources = self.bind_read(scope)
                     if not callable(getattr(resources, "session_factory", None)) or not callable(
                         getattr(resources.provider, "read_memory", None)
                     ):
                         raise HttpError("E_CAPABILITY_UNAVAILABLE")
-                    result = await self._preview(ctx, command, resources)
+                    result = await self._preview(ctx, command, resources, owner_scope)
                 self.deps.tokens.verify_principal(ctx.principal, now=datetime.now(UTC))
                 _deadline(ctx)
                 validator = _result_admission if op == "admission.preview" else _result_preview
@@ -258,8 +296,10 @@ class InspectionService:
         except Exception:
             raise HttpError("E_INTERNAL") from None
 
-    async def _preview(self, ctx: RequestContext, command: d.Command, resources: ReadResources) -> d.PreviewResult:
-        snapshot = _PreviewSnapshot(resources.session_factory(), resources, ctx, self.clock)
+    async def _preview(
+        self, ctx: RequestContext, command: d.Command, resources: ReadResources, owner_scope
+    ) -> d.PreviewResult:
+        snapshot = _PreviewSnapshot(resources.session_factory(), resources, ctx, self.clock, owner_scope)
         return await snapshot.execute(command)
 
     def _validate_binding(self, command, result):
@@ -296,8 +336,11 @@ class InspectionService:
 
 
 class _PreviewSnapshot:
-    def __init__(self, session, resources, ctx, clock):
+    def __init__(self, session, resources, ctx, clock, owner_scope):
+        if type(owner_scope) is not str or not owner_scope:
+            raise HttpError("E_INTERNAL")
         self.session, self.resources, self.ctx, self.clock = session, resources, ctx, clock
+        self.owner_scope = owner_scope
         self.statements = 0
         self.instructions = 0
         self.abort_reason = None
@@ -396,20 +439,20 @@ class _PreviewSnapshot:
     async def _probe(self, ids):
         found = {}
         for ident in dict.fromkeys(ids):
-            result = await self._query(_PROBE, {"id": ident})
+            result = await self._query(_PROBE, {"id": ident, "owner_scope": self.owner_scope})
             if len(result) != 1:
                 raise HttpError("E_NOT_FOUND")
             found[ident] = result[0]
         return found
 
     async def _refs(self, ident):
-        return [row[0] for row in await self._query(_REFS, {"id": ident})]
+        return [row[0] for row in await self._query(_REFS, {"id": ident, "owner_scope": self.owner_scope})]
 
     async def _impact(self, parents, mandatory):
         selected = []
         truncated = False
         if parents:
-            params = {"a": parents[0]}
+            params = {"a": parents[0], "owner_scope": self.owner_scope}
             sql = _IMPACT_ONE
             if len(parents) == 2:
                 params["b"] = parents[1]
@@ -419,7 +462,9 @@ class _PreviewSnapshot:
             candidates = raw[:100]
             if candidates:
                 query = text(_BATCH).bindparams(bindparam("ids", expanding=True))
-                result = await self.session.execute(query, {"ids": candidates})
+                result = await self.session.execute(
+                    query, {"ids": candidates, "owner_scope": self.owner_scope}
+                )
                 grouped = {}
                 for row in result.all():
                     grouped.setdefault(row.id, []).append(row)
@@ -531,7 +576,9 @@ class _PreviewSnapshot:
                 allowed = ["invalidate"] if "discarded" in allowed else []
             parents = [root] if requested in _INVALIDATING and len(refs) <= 512 else []
             mandatory, observed = [root], {root: _version(row)}
-        record = await self.resources.provider.read_memory(self.session, root, memory_type=found[root].kind)
+        record = await self.resources.provider.read_memory(
+            self.session, root, memory_type=found[root].kind, owner_scope=self.owner_scope
+        )
         projection = project_for_caller(self.ctx, "mutations.preview", record, "unknown").projection
         selected, truncated = await self._impact(parents, mandatory)
         affected = mandatory + [row.id for row in selected]

@@ -122,7 +122,14 @@ async def seed(h, ident=ROOT, kind="fact", profile="alpha", state="active", vers
     fact happy path below separately seeds via the real application API/lease.
     """
     async with h.factories[profile]() as session, session.begin():
-        common = dict(id=ident, lifecycle_state=state, confidence=confidence, source="S14_SOURCE_CANARY")
+        common = dict(
+            id=ident,
+            lifecycle_state=state,
+            confidence=confidence,
+            source="S14_SOURCE_CANARY",
+            owner=f"gateway:{profile}",
+            creator_kind="known_identity",
+        )
         if kind == "fact":
             session.add(
                 FactORM(
@@ -155,12 +162,19 @@ async def seed(h, ident=ROOT, kind="fact", profile="alpha", state="active", vers
 
 
 async def seed_application_fact(h):
-    from memory_server.application.contracts import RememberCommand
+    from memory_server.application.contracts import DirectCallerIdentity, RememberCommand
 
     ctx = RequestContext("seed-remember", h.principal, "alpha", None, asyncio.get_running_loop().time() + 30)
     async with h.deps.leases.acquire(ctx) as scope:
         result = await scope.application.memory.remember(
-            RememberCommand("S14_CONTENT_CANARY", "p", "o", confidence=0.8, source="S14_SOURCE_CANARY")
+            RememberCommand(
+                "S14_CONTENT_CANARY",
+                "p",
+                "o",
+                confidence=0.8,
+                source="S14_SOURCE_CANARY",
+                caller_identity=DirectCallerIdentity("gateway:alpha"),
+            )
         )
         return result["fact"].id
 
@@ -615,7 +629,7 @@ async def test_propagation_bound_512_and_overflow_513(lifecycle, monkeypatch, co
     await seed(lifecycle)
     ids = [str(uuid4()) for _ in range(count)]
     # Include fully hydrated fanout as well as dangling references in the bound.
-    if count == 512:
+    if count >= 512:
         async with lifecycle.factories["alpha"]() as session, session.begin():
             session.add_all(
                 [
@@ -628,6 +642,8 @@ async def test_propagation_bound_512_and_overflow_513(lifecycle, monkeypatch, co
                         confidence=0.8,
                         version="1",
                         lifecycle_state="active",
+                        owner="gateway:alpha",
+                        creator_kind="known_identity",
                     )
                     for ident in ids
                 ]
@@ -647,7 +663,8 @@ async def test_propagation_bound_512_and_overflow_513(lifecycle, monkeypatch, co
     monkeypatch.setattr(AsyncSession, "execute", trace)
     r = await post(lifecycle, op="invalidate")
     assert len(queries) == 1 and "LIMIT 513" in queries[0][0]
-    assert queries[0][1] == count and queries[0][1] <= 513
+    expected_rows = count if count >= 512 else 0
+    assert queries[0][1] == expected_rows and queries[0][1] <= 513
     if count == 513:
         code(r, "E_STORAGE", 503)
         assert await snapshot(lifecycle) == before

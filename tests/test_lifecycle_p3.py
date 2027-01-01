@@ -571,6 +571,12 @@ class TestServerBeliefReinforcement:
         async with seam02_composition() as composition:
             provider = composition.runtime.dependencies.sqlite
             assert provider._url == composition.layout.sqlite.effective_url
+            from storage.repositories.tag_repo import TagRepository
+            async with await provider._get_session() as session:
+                repo = TagRepository(session)
+                await repo.create("docker")
+                await repo.create("infra")
+                await session.commit()
             original = Belief(proposition="User prefers Docker", confidence=0.4)
             await provider.create_belief(original)
 

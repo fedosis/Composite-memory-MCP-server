@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 
 class Belief(BaseModel):
@@ -29,3 +29,6 @@ class Belief(BaseModel):
     version: int = Field(default=1, ge=1)  # integer revision counter
     verification_status: str = "candidate"
     lifecycle_state: str = "active"
+
+    _owner: str | None = PrivateAttr()
+    _creator_kind: str = PrivateAttr()

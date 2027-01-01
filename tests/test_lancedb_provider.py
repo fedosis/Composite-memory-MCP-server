@@ -29,6 +29,29 @@ def provider():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("create_directory", [False, True])
+async def test_empty_store_count_and_optimize_do_not_create_table(tmp_path, create_directory):
+    from memory_server.runtime.local_vector import RuntimeLanceDBProvider
+
+    root = tmp_path / "lancedb"
+    if create_directory:
+        root.mkdir()
+    provider = RuntimeLanceDBProvider(db_path=str(root))
+
+    assert await provider.count_points() == 0
+    assert await provider.optimize() is True
+    assert root.exists() == create_directory
+    assert not list(root.glob("*"))
+
+    assert await provider.upsert(point_id="point", vector=[0.1] * 384)
+    await provider.close()
+    reopened = RuntimeLanceDBProvider(db_path=str(root))
+    assert await reopened.count_points() == 1
+    assert await reopened.optimize() is True
+    await reopened.close()
+
+
+@pytest.mark.asyncio
 class TestLanceDBCollectionManagement:
     """Test table (collection) CRUD operations."""
 
@@ -638,6 +661,7 @@ def _make_validation_store(path: Path, rows, dimension=3, table="memories"):
             pa.field("id", pa.utf8()),
             pa.field("vector", pa.list_(pa.float32(), dimension)),
             pa.field("_metadata", pa.utf8()),
+            pa.field("owner", pa.utf8()),
         ]
     )
     table_obj = db.create_table(table, schema=schema)
@@ -920,7 +944,7 @@ def _s305_min_corpus(path: Path) -> str:
         CREATE TABLE skills (id TEXT PRIMARY KEY, purpose TEXT, steps TEXT,
             lifecycle_state TEXT);
         CREATE TABLE outbox_entries (id TEXT PRIMARY KEY, status TEXT, created_at TEXT);
-        INSERT INTO alembic_version VALUES ('0007');
+        INSERT INTO alembic_version VALUES ('0008');
         INSERT INTO facts VALUES ('f1', 'Widget', 'uses', 'Caddy', 's', 'active');
         INSERT INTO outbox_entries VALUES ('o1', 'pending', '2026-09-13T00:00:00Z');
     """)
@@ -959,6 +983,7 @@ async def test_s305_seam_consumes_the_duplicate_id_diagnostic(tmp_path: Path) ->
         "id": pa.array([point_id, point_id], type=pa.utf8()),
         "vector": pa.array([[0.1, 0.2, 0.3, 0.4], [0.1, 0.2, 0.3, 0.4]], type=pa.list_(pa.float32())),
         "_metadata": pa.array([payload, payload], type=pa.utf8()),
+        "owner": pa.array(["~unclassified", "~unclassified"], type=pa.utf8()),
     }))
     graph_path.parent.mkdir(parents=True, exist_ok=True)
     graph_path.write_text(json.dumps({
@@ -1073,8 +1098,14 @@ async def test_runtime_submitter_is_used_for_upsert_search_delete_describe_valid
     async def submitter(fn, /, *args, kind, **kwargs):
         calls.append(kind)
         return _RecHandle(fn(*args, **kwargs))
-    provider = LanceDBProvider(db_path=str(tmp_path / "ldb2"), table="memories", vector_size=4, native_submitter=submitter)
-    await provider.upsert(point_id="p1", vector=[0.1, 0.2, 0.3, 0.4], payload={"subject": "a", "predicate": "b", "object": "c", "source": "s", "memory_type": "fact"})
+    provider = LanceDBProvider(
+        db_path=str(tmp_path / "ldb2"), table="memories", vector_size=4, native_submitter=submitter
+    )
+    await provider.upsert(
+        point_id="p1",
+        vector=[0.1, 0.2, 0.3, 0.4],
+        payload={"subject": "a", "predicate": "b", "object": "c", "source": "s", "memory_type": "fact"},
+    )
     await provider.search(vector=[0.1, 0.2, 0.3, 0.4], limit=1)
     await provider.delete(point_id="p1")
     await provider.describe_collection()
@@ -1093,9 +1124,13 @@ async def test_direct_provider_without_submitter_keeps_to_thread(tmp_path, monke
     assert recorded
 @pytest.mark.asyncio
 async def test_cancelled_optimize_waiter_leaves_native_record(tmp_path):
-    import asyncio, threading
+    import asyncio
+    import threading
+
     from tests.test_runtime_lifecycle import runtime as make_runtime
-    r = make_runtime(tmp_path); await r.start(); handles = []
+    r = make_runtime(tmp_path)
+    await r.start()
+    handles = []
     async def capturing(fn, /, *args, kind, **kwargs):
         handle = await r.submit_native(fn, *args, kind=kind, **kwargs)
         handles.append(handle)
@@ -1118,4 +1153,6 @@ async def test_cancelled_optimize_waiter_leaves_native_record(tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await waiter
     assert handles and handles[-1].terminated is False
-    barrier.set(); await handles[-1].result(); await r.close()
+    barrier.set()
+    await handles[-1].result()
+    await r.close()

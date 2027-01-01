@@ -406,8 +406,10 @@ class CMMSRuntime:
                 if getattr(worker, "_task_spawner", None) is None or getattr(worker, "_native_submitter", None) is None:
                     raise RuntimeError("runtime-created OutboxWorker missing task_spawner/native_submitter")
             vector = getattr(self.dependencies, "vector", None)
-            if vector is not None and type(vector).__name__ == "LanceDBProvider":
-                if getattr(vector, "_native_submitter", None) is None:
+            if vector is not None:
+                from memory_server.providers.lancedb_provider import LanceDBProvider
+
+                if isinstance(vector, LanceDBProvider) and vector._native_submitter is None:
                     raise RuntimeError("runtime-created LanceDBProvider missing native_submitter")
             if self.state != "STARTING":
                 raise RuntimeClosingError()

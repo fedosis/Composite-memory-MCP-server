@@ -59,6 +59,21 @@ def _indexes(conn):
     return [tuple(row) for row in conn.execute("PRAGMA index_list('facts')")]
 
 
+def _upgrade_occupied_f1_db(db):
+    from tests.test_migration_fact_dedup import run_upgrade, write_copy_ini
+    from tests.test_v1_owner_identity import _historical_v1_fact
+
+    db.touch()
+    ini = db.with_suffix(".ini")
+    write_copy_ini(ini, db.resolve())
+    result = run_upgrade(db, ini, target="0007")
+    assert result.returncode == 0, result.stderr
+    with sqlite3.connect(db) as conn:
+        _historical_v1_fact(conn)
+    result = run_upgrade(db, ini, target="head")
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.asyncio
 async def test_f1_fresh_and_upgraded_schema_have_same_fact_contract(tmp_path):
     fresh = tmp_path / "fresh.db"
@@ -67,31 +82,35 @@ async def test_f1_fresh_and_upgraded_schema_have_same_fact_contract(tmp_path):
     await provider.initialize()
     await provider.close()
 
-    from tests.test_migration_fact_dedup import create_fixture_database, run_upgrade, write_copy_ini
+    _upgrade_occupied_f1_db(upgraded)
 
-    create_fixture_database(upgraded)
-    ini = tmp_path / "upgrade.ini"
-    write_copy_ini(ini, upgraded.resolve())
-    result = run_upgrade(upgraded, ini)
-    assert result.returncode == 0, result.stderr
+    def dedup_indexes(conn):
+        rows = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='facts' "
+            "AND name IN ('uq_facts_spo_active', 'uq_facts_spo_common_active', 'uq_facts_owner_spo_active')"
+        )
+        return {name: " ".join(sql.upper().split()) for name, sql in rows}
 
     with sqlite3.connect(fresh) as conn:
         fresh_schema = _facts_schema(conn)
-        fresh_index = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND name='uq_facts_spo_active'"
-        ).fetchone()[0]
+        fresh_indexes = dedup_indexes(conn)
     with sqlite3.connect(upgraded) as conn:
         migrated_schema = _facts_schema(conn)
-        migrated_index = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND name='uq_facts_spo_active'"
-        ).fetchone()[0]
+        migrated_indexes = dedup_indexes(conn)
+        assert conn.execute("SELECT id, creator, owner, creator_kind FROM facts").fetchall() == [
+            ("common", "direct:desk-a", None, "legacy_label"),
+        ]
     fresh_attrs = {r[1]: ("VARCHAR" if r[2] == "DATETIME" else r[2], r[3]) for r in fresh_schema}
     migrated_attrs = {r[1]: (r[2], r[3]) for r in migrated_schema}
     assert fresh_attrs == migrated_attrs
     assert fresh_attrs["dedup_key"][1] == 1
-    assert fresh_index and migrated_index
-    assert "UNIQUE INDEX" in fresh_index.upper()
-    assert "lifecycle_state" in fresh_index and "dedup_key" in fresh_index
+    assert fresh_indexes == migrated_indexes
+    assert fresh_indexes["uq_facts_spo_active"].startswith("CREATE INDEX ")
+    common = fresh_indexes["uq_facts_spo_common_active"]
+    owned = fresh_indexes["uq_facts_owner_spo_active"]
+    assert common.startswith("CREATE UNIQUE INDEX ") and "(DEDUP_KEY)" in common and "OWNER IS NULL" in common
+    assert owned.startswith("CREATE UNIQUE INDEX ") and "(OWNER, DEDUP_KEY)" in owned and "OWNER IS NOT NULL" in owned
+    assert all("LIFECYCLE_STATE" in sql for sql in fresh_indexes.values())
 
 
 def test_f1_fact_orm_computes_missing_canonical_key():
@@ -102,14 +121,8 @@ def test_f1_fact_orm_computes_missing_canonical_key():
 
 @pytest.mark.asyncio
 async def test_f1_real_provider_upgrade_remember_learn_and_reinforce(tmp_path):
-    from tests.test_migration_fact_dedup import create_fixture_database, run_upgrade, write_copy_ini
-
     db = tmp_path / "provider-upgrade.db"
-    create_fixture_database(db)
-    ini = tmp_path / "upgrade.ini"
-    write_copy_ini(ini, db.resolve())
-    result = run_upgrade(db, ini)
-    assert result.returncode == 0, result.stderr
+    _upgrade_occupied_f1_db(db)
 
     provider = SQLiteProvider(url=f"sqlite+aiosqlite:///{db}")
     await provider.initialize()

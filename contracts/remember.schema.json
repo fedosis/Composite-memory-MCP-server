@@ -38,6 +38,11 @@
         "type": "string",
         "description": "Source identifier",
         "default": "user"
+      },
+      "tags": {
+        "type": "string",
+        "description": "Optional JSON array of canonical tag names; must resolve strictly (no auto-create)",
+        "default": "[]"
       }
     },
     "required": ["subject", "predicate", "object"],

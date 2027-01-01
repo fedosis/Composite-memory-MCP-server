@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_COLLECTION = "memories"
 DEFAULT_VECTOR_SIZE = 384
 DEFAULT_DISTANCE = qmodels.Distance.COSINE
+_OWNER_INDEX_METADATA = {"owner_payload_index": "keyword"}
 
 
 def _is_not_found(exc: Exception) -> bool:
@@ -128,6 +129,7 @@ class QdrantProvider:
         backend at boot must not crash server startup (server.py constructs
         without try).
         """
+        created = False
         try:
             collections = self._client.get_collections()
             existing = {c.name for c in collections.collections}
@@ -139,6 +141,16 @@ class QdrantProvider:
                         distance=self._distance,
                     ),
                 )
+                created = True
+                self._client.create_payload_index(
+                    collection_name=name,
+                    field_name="owner",
+                    field_schema=qmodels.PayloadSchemaType.KEYWORD,
+                )
+                self._client.update_collection(
+                    collection_name=name,
+                    metadata=dict(_OWNER_INDEX_METADATA),
+                )
                 logger.info(
                     "Created collection '%s' (size=%d, distance=%s)",
                     name,
@@ -147,6 +159,11 @@ class QdrantProvider:
                 )
             return True
         except Exception as exc:
+            if created:
+                try:
+                    self._client.delete_collection(collection_name=name)
+                except Exception:
+                    pass
             logger.warning("Failed to ensure collection '%s': %s", name, exc)
             return False
 
@@ -174,6 +191,7 @@ class QdrantProvider:
         Returns:
             True if created, False if already exists or error.
         """
+        created = False
         try:
             collections = await self._run(self._client.get_collections)
             existing = {c.name for c in collections.collections}
@@ -188,8 +206,25 @@ class QdrantProvider:
                     distance=_normalize_distance(distance) if distance else self._distance,
                 ),
             )
+            created = True
+            await self._run(
+                self._client.create_payload_index,
+                collection_name=name,
+                field_name="owner",
+                field_schema=qmodels.PayloadSchemaType.KEYWORD,
+            )
+            await self._run(
+                self._client.update_collection,
+                collection_name=name,
+                metadata=dict(_OWNER_INDEX_METADATA),
+            )
             return True
         except Exception as exc:
+            if created:
+                try:
+                    await self._run(self._client.delete_collection, collection_name=name)
+                except Exception:
+                    pass
             if _is_conflict(exc):
                 logger.info("Collection '%s' already exists", name)
                 return False
@@ -197,6 +232,26 @@ class QdrantProvider:
             raise ProviderWriteError(
                 f"qdrant create_collection failed: {exc}"
             ) from exc
+
+    async def supports_owner_filter(self, collection: str | None = None) -> bool:
+        """True iff the collection exposes the owner schema/metadata marker."""
+        name = collection or self._collection
+        try:
+            info = await self._run(self._client.get_collection, collection_name=name)
+        except Exception:
+            return False
+        try:
+            schema = getattr(info, "payload_schema", None)
+            if isinstance(schema, dict) and "owner" in schema:
+                return True
+            config = getattr(info, "config", None)
+            metadata = getattr(config, "metadata", None)
+            return bool(
+                isinstance(metadata, dict)
+                and metadata.get("owner_payload_index") == "keyword"
+            )
+        except Exception:
+            return False
 
     async def delete_collection(self, name: str) -> bool:
         """Delete a collection.
@@ -350,14 +405,12 @@ class QdrantProvider:
                 with_payload=True,
                 with_vectors=False,
             )
-            return [
-                {
-                    "id": str(h.id),
-                    "score": h.score,
-                    "payload": h.payload or {},
-                }
-                for h in resp.points
-            ]
+            parsed = []
+            for h in resp.points:
+                payload = dict(h.payload or {})
+                payload.pop("owner", None)
+                parsed.append({"id": str(h.id), "score": h.score, "payload": payload})
+            return parsed
         except Exception as exc:
             if _is_not_found(exc):
                 return []  # missing collection → empty result (kept degradation)
@@ -390,13 +443,12 @@ class QdrantProvider:
                 scroll_filter=qfilter,
                 with_vectors=False,
             )
-            return [
-                {
-                    "id": str(r.id),
-                    "payload": r.payload or {},
-                }
-                for r in records
-            ]
+            parsed = []
+            for r in records:
+                payload = dict(r.payload or {})
+                payload.pop("owner", None)
+                parsed.append({"id": str(r.id), "payload": payload})
+            return parsed
         except Exception as exc:
             if _is_not_found(exc):
                 return []  # missing collection → empty result (kept degradation)

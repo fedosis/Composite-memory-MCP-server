@@ -556,12 +556,12 @@ CMMS supports **two access paths**:
 
 ### Path 1: MCP (for external agents) — ADR-004 preserved
 - MCP transport at `src/memory_server/transports/mcp_stdio.py`
-- All 16 tools available over stdio MCP (an optional loopback HTTP gateway is a separate surface, not a remote MCP endpoint)
+- All 18 tools available over stdio MCP (an optional loopback HTTP gateway is a separate surface, not a remote MCP endpoint)
 - JSON Schema 2020-12 contract validation (`contracts/`)
 
 ### Path 2: Hermes MemoryProvider (v0.8)
 - Native `MemoryProvider` plugin at `plugins/hermes/provider.py`
-- The 15 native CMMS tools as first-class Hermes tools (no `mcp_` prefix; `add_relation` is MCP-only)
+- The 15 native CMMS tools as first-class Hermes tools (no `mcp_` prefix; `add_relation`, `tag`, and `conflicts` are MCP-only, 18 MCP tools total)
 - Lifecycle: `initialize`, `prefetch`, `queue_prefetch`, `sync_turn`, `on_session_end`, `on_session_switch`, `shutdown`
 - Background writer queue for non-blocking writes
 - Single storage engine shared between both paths
@@ -590,7 +590,7 @@ server.py                  plugins/hermes/provider.py
 | `prefetch(query)` | `get_context()` | Fast cached recall |
 | `queue_prefetch(query)` | Queue next-turn context load | Background |
 | `sync_turn(user, asst, *, messages)` | `learn()` via writer queue | Async batch |
-| `get_tool_schemas()` | All 15 CMMS tools | No `mcp_` prefix |
+| `get_tool_schemas()` | All 15 native CMMS tools (18 MCP tools total) | No `mcp_` prefix |
 | `handle_tool_call(name, args, **kwargs)` | Route to service layer | In-process |
 | `on_session_end(messages)` | Flush writer queue | Cleanup |
 | `on_session_switch(new_id, *, ...)` | Flush + update cache | Rotation |
@@ -612,7 +612,7 @@ server.py                  plugins/hermes/provider.py
 
 Advantages:
 - Hermes gains auto-recall, auto-retain, session hooks
-- All 15 CMMS tools become first-class Hermes tools
+- All 15 native CMMS tools become first-class Hermes tools (18 CMMS tools are advertised over MCP)
 - No MCP transport overhead for Hermes-to-CMMS calls
 
 Disadvantages:

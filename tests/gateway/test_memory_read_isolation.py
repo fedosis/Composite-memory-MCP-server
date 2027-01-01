@@ -141,9 +141,11 @@ async def test_t4_fixed_upper_backdated_allowed_and_continuation(reads):
     first = await r.call(query={"limit": 1})
     assert first.status == 200, first.body
     token = first.json["next_cursor"]
-    backdated = str(uuid4())
+    backdated = "00000000-0000-4000-8000-000000000001"
     future = str(uuid4())
-    # First key is belief; an equal-time fact sorts between it and skill upper.
+    # At equal time, the new fact sorts after belief but before the fixed fact upper.
+    assert first.json["items"][0]["id"] == IDS["belief"]
+    assert backdated < IDS["fact"]
     await seed(r.providers["alpha"], ident=backdated, marker="backdated")
     await seed(r.providers["alpha"], ident=future, marker="future", at=STAMP + timedelta(days=1))
     found = [(m["memory_type"], m["id"]) for m in first.json["items"]]
@@ -154,8 +156,9 @@ async def test_t4_fixed_upper_backdated_allowed_and_continuation(reads):
         assert page.status == 200, page.body
         found.extend((m["memory_type"], m["id"]) for m in page.json["items"])
         token = page.json["next_cursor"]
-    assert token is None and len(found) == 5 and len(set(found)) == 5
+    assert token is None and len(found) == 4 and len(set(found)) == 4
     assert ("fact", backdated) in found and ("fact", future) not in found
+    assert ("skill", IDS["skill"]) not in found and ("decision", IDS["decision"]) in found
 
 
 async def test_t4_history_cross_item_and_sql_continuation(reads):

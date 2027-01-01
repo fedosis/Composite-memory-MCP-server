@@ -32,6 +32,7 @@ from memory_server.application.mutation_uow import (
     _digest,
     _is_busy,
 )
+from memory_server.application.owner_identity import gateway_caller_identity
 from memory_server.control.policy import require_permission
 from memory_server.gateway_contracts import dto as d
 from memory_server.gateway_contracts.ports import AuditOutcome, AuditTicket, GatewayDependencies, RequestContext
@@ -130,8 +131,9 @@ class _LifecycleMutationUoW(MutationUoW):
 
 
 class LifecycleHandler:
-    def __init__(self, scope, ctx, *, ticket: str):
+    def __init__(self, scope, ctx, *, ticket: str, owner_scope: str):
         self._scope, self._ctx, self._ticket = scope, ctx, ticket
+        self._owner_scope = owner_scope
         self.committed_events = ()
 
     async def apply(self, session: AsyncSession, command: d.ProfileMutationCommand) -> d.TransitionResult:
@@ -192,7 +194,9 @@ class LifecycleHandler:
             triggered_by=self._ctx.principal.subject,
             expected_version=payload.expected_version,
         )
-        result = await self._scope.application.lifecycle.transition_in_session(session, native, strict_remote=True)
+        result = await self._scope.application.lifecycle.transition_in_session(
+            session, native, strict_remote=True, owner_scope=self._owner_scope
+        )
         records = list(captured.values())
         expected = [(native.memory_id, payload.memory_type, payload.expected_version + 1)] + [
             (p["memory_id"], p["memory_type"], normalize_version(p["version"])) for p in result.propagated
@@ -374,6 +378,7 @@ class RemoteLifecyclePort:
             raise HttpError("E_RUNTIME_NOT_READY")
         started = monotonic()
         async with self._deps.leases.acquire(ctx) as scope:
+            identity = gateway_caller_identity(ctx, scope)
             factory = scope.application.memory.session_factory
             uow = _LifecycleMutationUoW(
                 factory,
@@ -381,7 +386,7 @@ class RemoteLifecyclePort:
                 ticket_provider=lambda: ticket,
                 ttl_seconds=self._ttl,
             )
-            handler = LifecycleHandler(scope, ctx, ticket=ticket)
+            handler = LifecycleHandler(scope, ctx, ticket=ticket, owner_scope=identity.canonical)
             try:
                 result = await uow.run(ctx, command, handler)
             except asyncio.CancelledError:

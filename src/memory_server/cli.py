@@ -59,6 +59,10 @@ from memory_server.runtime.daemon_cli import daemon as daemon_command  # noqa: E
 
 app.command(name="daemon")(daemon_command)
 
+from memory_server.admin_cli import app as admin_app  # noqa: E402
+
+app.add_typer(admin_app, name="admin")
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -757,9 +761,9 @@ def main(ctx: typer.Context):
 
 
 @app.command()
-def serve():
+def serve(client_id: Optional[str] = typer.Option(None, "--client-id", metavar="NAME")):
     """Start the MCP server (stdio transport)"""
-    _get_run_server()()
+    _get_run_server()(client_id=client_id)
 
 
 @app.command()

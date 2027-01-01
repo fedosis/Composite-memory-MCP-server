@@ -171,6 +171,7 @@ PROVIDER_GUARD = "settings if settings is not None else get_settings()"
 ENGINE_GUARD = "SimpleNamespace(**settings) if settings is not None else get_settings()"
 RUNTIME_CONSTRUCTORS = (
     "LanceDBProvider",
+    "RuntimeLanceDBProvider",
     "QdrantProvider",
     "OpenAIEmbeddingProvider",
     "SentenceTransformerEmbeddingProvider",

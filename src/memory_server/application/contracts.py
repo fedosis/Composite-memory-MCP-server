@@ -99,6 +99,13 @@ class AuditCommand:
 
 
 @dataclass(frozen=True, slots=True)
+class DirectCallerIdentity:
+    """Canonical identity from the direct stdio launch arguments."""
+
+    canonical: str
+
+
+@dataclass(frozen=True, slots=True)
 class RememberCommand:
     """Input DTO for the ``remember`` use case."""
 
@@ -109,6 +116,8 @@ class RememberCommand:
     source: str = "user"
     metadata: dict[str, Any] | None = None
     admission: Any | None = None
+    caller_identity: DirectCallerIdentity | None = None
+    tags: list[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +132,8 @@ class LearnCommand:
     llm_timeout_seconds: Optional[float] = None
     llm_max_input_chars: Optional[int] = None
     llm_confidence_gate: Optional[float] = None
+    caller_identity: DirectCallerIdentity | None = None
+    tags: list[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +182,9 @@ class SearchCommand:
     predicate: str | None = None
     limit: int | None = None
     include_inactive: bool = False
+    caller_identity: DirectCallerIdentity | None = None
+    all_owners: bool = False
+    tags: list[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +193,9 @@ class ContextCommand:
     subject: str | None = None
     max_results: int | None = None
     include_inactive: bool = False
+    caller_identity: DirectCallerIdentity | None = None
+    all_owners: bool = False
+    tags: list[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)

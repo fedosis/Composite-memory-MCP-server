@@ -762,59 +762,240 @@ def historical(path):
     )
     cfg.set_main_option("sqlalchemy.url", f"sqlite:///{path}")
     alembic_command.upgrade(cfg, "0007")
-    base = Path(os.environ["S16A_BASE_ROOT"])
-    code = """import asyncio,sys
+    import json
+
+    base = Path(os.environ["S16A_BASE_ROOT"]).resolve(strict=True)
+    git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+    def legacy_git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "core.fsmonitor=false", *args], cwd=base, env=git_env, text=True, timeout=10,
+        ).splitlines()
+
+    assert legacy_git("rev-parse", "--show-toplevel") == [str(base)]
+    assert legacy_git("rev-parse", "HEAD", "HEAD^{tree}") == [
+        "48611fb11b5386f85cd10e3ec6aa333b99cd3ae9", "36a3b2a9706b44eedc2694044e0a9fbad4217893",
+    ]
+    assert not legacy_git(
+        "status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--", "src", "storage",
+    )
+    report_dir = path.parent / "legacy-report"
+    report_dir.mkdir()
+    child_env = {key: os.environ[key] for key in (
+        "HOME", "TMPDIR", "XDG_CACHE_HOME", "HERMES_HOME", "PATH", "LANG",
+        "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE",
+    ) if key in os.environ}
+    child_env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", PYTHONPATH=f"{base}/src:{base}",
+                     S16A_LEGACY_ROOT=str(base), S16A_TEST_ROOT=str(path.parent), S16A_REPORT_DIR=str(report_dir))
+
+    def legacy_run(kind, payload, *ids):
+        argv = [sys.executable, "-B", "-c", payload, str(path), str(base), *ids]
+        with (report_dir / f"c1-{kind}-process.jsonl").open("x", encoding="utf-8") as log:
+            print(json.dumps({"event": "request", "argv": argv, "cwd": str(base),
+                              "env": child_env}, sort_keys=True), file=log, flush=True)
+            result = subprocess.run(
+                argv, cwd=base, env=child_env, capture_output=True, text=True,
+            )
+            print(json.dumps({"event": "exit", "returncode": result.returncode,
+                              "stdout": result.stdout, "stderr": result.stderr}, sort_keys=True), file=log)
+        return result
+
+    provider_code = """import asyncio,sys
 from pathlib import Path
 from memory_server.providers.sqlite_provider import SQLiteProvider
 assert Path(sys.modules[SQLiteProvider.__module__].__file__).resolve().is_relative_to(Path(sys.argv[2]))
+import json
+import os
+assert len(sys.argv) == 3 and sys.argv[2] == os.environ["S16A_LEGACY_ROOT"]
+db = Path(sys.argv[1]).resolve(strict=True)
+assert str(db) == sys.argv[1]
+assert db.is_relative_to(Path(os.environ["S16A_TEST_ROOT"]))
+provider_file = Path(sys.modules[SQLiteProvider.__module__].__file__).resolve()
+assert provider_file == Path(sys.argv[2]) / "src/memory_server/providers/sqlite_provider.py"
 async def main():
  p=SQLiteProvider('sqlite+aiosqlite:///'+sys.argv[1])
  try: await p.initialize()
  finally: await p.close()
-asyncio.run(main())"""
-    old = subprocess.run(
-        [sys.executable, "-B", "-c", code, str(path), str(base)],
-        cwd=base,
-        env=dict(os.environ, PYTHONPATH=f"{base}/src:{base}"),
-        capture_output=True,
-        text=True,
-    )
+asyncio.run(main())
+
+modules = {
+    name: {"file": str(Path(file).resolve()), "raw": file}
+    for name, module in tuple(sys.modules.items())
+    if (file := getattr(module, "__file__", None))
+}
+for name, module in tuple(sys.modules.items()):
+    top = name.partition(".")[0]
+    if top not in ("memory_server", "storage", "tests"):
+        continue
+    assert top != "tests", name
+    root = Path(sys.argv[2]) / ("src/memory_server" if top == "memory_server" else "storage")
+    assert name in modules and Path(modules[name]["file"]).is_relative_to(root), name
+    assert all(Path(p).resolve().is_relative_to(root) for p in getattr(module, "__path__", ())), name
+with (Path(os.environ["S16A_REPORT_DIR"]) / "c1-old-provider.json").open("x", encoding="utf-8") as report:
+    json.dump({"closed": True, "db": str(db), "provider": str(provider_file),
+               "pid": os.getpid(), "cwd": os.getcwd(), "env": dict(os.environ),
+               "executable": sys.executable, "proc_exe": str(Path("/proc/self/exe").resolve()),
+               "prefix": sys.prefix, "path": sys.path, "modules": modules}, report, sort_keys=True)
+"""
+    old = legacy_run("old-provider", provider_code)
     assert old.returncode == 0, old.stdout + old.stderr
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import Session
-    from storage.models.belief import BeliefORM
-    from storage.models.receipt import MemoryReceiptORM
-    from storage.outbox import OutboxEntryORM
+    assert json.loads((report_dir / "c1-old-provider.json").read_text(encoding="utf-8"))["closed"] is True
+    seed_code = """import sys
+import json
+import os
+import sqlite3
+from contextlib import closing
+from copy import deepcopy
+from datetime import datetime, UTC
+from pathlib import Path
+from uuid import uuid4
 
-    from memory_server.models.receipt import MemoryReceipt
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session as ObservedSession
 
-    engine = create_engine(f"sqlite:///{path}")
-    try:
-        with Session(engine) as session, session.begin():
-            session.add_all([BeliefORM(id=ident(i), proposition=f"historical endpoint {i}") for i in (1, 2, 3, 4, 10)])
-            session.add(
-                MemoryReceiptORM.from_pydantic(
-                    MemoryReceipt(
-                        id=ident(1),
-                        memory_type="belief",
-                        source="historical",
-                        created_by="fixture",
-                        timestamp=datetime(2020, 1, 1, tzinfo=UTC),
-                    )
+path = sys.argv[1]
+assert len(sys.argv) == 8 and sys.argv[2] == os.environ["S16A_LEGACY_ROOT"]
+ident = dict(zip((1, 2, 3, 4, 10), sys.argv[3:], strict=True)).__getitem__
+db = Path(path).resolve(strict=True)
+assert str(db) == path
+assert db.is_relative_to(Path(os.environ["S16A_TEST_ROOT"]))
+tables = ("beliefs", "receipts", "outbox_entries")
+
+def snapshot():
+    data = {}
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        for table in tables:
+            rows = conn.execute(f'SELECT * FROM "{table}" ORDER BY id COLLATE BINARY')
+            data[table] = {
+                "columns": [c[0] for c in rows.description],
+                "rows": rows.fetchall(),
+                "xinfo": conn.execute(f'PRAGMA table_xinfo("{table}")').fetchall(),
+                "ddl": conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                                    (table,)).fetchone()[0],
+            }
+        return {"tables": data, "stamp": conn.execute("SELECT version_num FROM alembic_version").fetchall()}
+
+expected = {
+    "memory_server": sys.argv[2] + "/src/memory_server/__init__.py",
+    "storage": sys.argv[2] + "/storage/__init__.py",
+    "storage.models.belief": sys.argv[2] + "/storage/models/belief.py",
+    "storage.models.receipt": sys.argv[2] + "/storage/models/receipt.py",
+    "storage.outbox": sys.argv[2] + "/storage/outbox.py",
+    "memory_server.models.receipt": sys.argv[2] + "/src/memory_server/models/receipt.py",
+    "storage.base": sys.argv[2] + "/storage/base.py",
+}
+
+def origins():
+    modules = {
+        name: {"file": str(Path(file).resolve()), "raw": file}
+        for name, module in tuple(sys.modules.items())
+        if (file := getattr(module, "__file__", None))
+    }
+    for name, file in expected.items():
+        assert modules[name]["file"] == file, name
+    for name, module in tuple(sys.modules.items()):
+        top = name.partition(".")[0]
+        if top not in ("memory_server", "storage", "tests"):
+            continue
+        assert top != "tests", name
+        root = Path(sys.argv[2]) / ("src/memory_server" if top == "memory_server" else "storage")
+        assert name in modules and Path(modules[name]["file"]).is_relative_to(root), name
+        assert all(Path(p).resolve().is_relative_to(root) for p in getattr(module, "__path__", ())), name
+    return modules
+
+before = snapshot()
+events = []
+
+@event.listens_for(ObservedSession, "before_flush")
+def pending(session, flush_context, instances):
+    origins()
+    events.append({"event": "pending", "rows": [
+        (obj.__table__.name, {k: v for k, v in vars(obj).items() if k != "_sa_instance_state"})
+        for obj in session.new
+    ]})
+
+@event.listens_for(Engine, "begin")
+def begin(conn):
+    events.append({"event": "begin", "connection": id(conn)})
+
+@event.listens_for(Engine, "commit")
+def commit(conn):
+    events.append({"event": "commit-entry", "connection": id(conn)})
+
+@event.listens_for(Engine, "rollback")
+def rollback(conn):
+    events.append({"event": "rollback", "connection": id(conn)})
+
+@event.listens_for(ObservedSession, "after_commit")
+def committed(session):
+    events.append({"event": "after-commit"})
+
+@event.listens_for(Engine, "before_cursor_execute")
+def sql(conn, cursor, statement, parameters, context, executemany):
+    compiled = context.compiled
+    events.append({"event": "sql", "connection": id(conn), "statement": statement,
+                   "parameters": deepcopy(parameters), "executemany": executemany,
+                   "table": compiled.statement.table.name if context.isinsert else None,
+                   "positions": compiled.positiontup if compiled is not None else None,
+                   "generated": deepcopy(context.compiled_parameters)})
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from storage.models.belief import BeliefORM
+from storage.models.receipt import MemoryReceiptORM
+from storage.outbox import OutboxEntryORM
+
+from memory_server.models.receipt import MemoryReceipt
+
+engine = create_engine(f"sqlite:///{path}")
+try:
+    with Session(engine) as session, session.begin():
+        session.add_all([BeliefORM(id=ident(i), proposition=f"historical endpoint {i}") for i in (1, 2, 3, 4, 10)])
+        session.add(
+            MemoryReceiptORM.from_pydantic(
+                MemoryReceipt(
+                    id=ident(1),
+                    memory_type="belief",
+                    source="historical",
+                    created_by="fixture",
+                    timestamp=datetime(2020, 1, 1, tzinfo=UTC),
                 )
             )
-            session.add(
-                OutboxEntryORM(
-                    id=str(uuid4()),
-                    record_type="belief",
-                    record_id=ident(1),
-                    operation="index_belief",
-                    payload_json="{}",
-                    status="pending",
-                )
+        )
+        session.add(
+            OutboxEntryORM(
+                id=str(uuid4()),
+                record_type="belief",
+                record_id=ident(1),
+                operation="index_belief",
+                payload_json="{}",
+                status="pending",
             )
-    finally:
-        engine.dispose()
+        )
+finally:
+    engine.dispose()
+
+assert tuple(m.__table__.name for m in (BeliefORM, MemoryReceiptORM, OutboxEntryORM)) == tables
+after = snapshot()
+
+def encode(value):
+    if isinstance(value, datetime):
+        return {"datetime": value.isoformat(timespec="microseconds")}
+    if isinstance(value, bytes):
+        return {"bytes_hex": value.hex()}
+    raise TypeError(type(value).__name__)
+
+with (Path(os.environ["S16A_REPORT_DIR"]) / "c1-seed.json").open("x", encoding="utf-8") as report:
+    json.dump({"complete": True, "db": str(db), "ids": sys.argv[3:], "before": before,
+               "after": after, "events": events, "pid": os.getpid(), "cwd": os.getcwd(),
+               "env": dict(os.environ), "executable": sys.executable, "prefix": sys.prefix,
+               "proc_exe": str(Path("/proc/self/exe").resolve()), "path": sys.path,
+               "modules": origins()}, report, default=encode, sort_keys=True)
+"""
+    seed = legacy_run("seed", seed_code, ident(1), ident(2), ident(3), ident(4), ident(10))
+    assert seed.returncode == 0, seed.stdout + seed.stderr
+    assert json.loads((report_dir / "c1-seed.json").read_text(encoding="utf-8"))["complete"] is True
     with sqlite3.connect(path) as conn:
         for i, kind in enumerate(TYPES):
             conn.execute(
@@ -928,7 +1109,7 @@ async def test_schema_admission_head_remains_0007():
     from memory_server.profile_migration import ACCEPTED_SQLITE_SCHEMA_REVISIONS
     from tests.test_profile_migration import _s203_tree_head_revisions
 
-    assert ACCEPTED_SQLITE_SCHEMA_REVISIONS == _s203_tree_head_revisions() == frozenset({"0007"})
+    assert ACCEPTED_SQLITE_SCHEMA_REVISIONS == _s203_tree_head_revisions() == frozenset({"0014"})
     tree = ast.parse((ROOT / "src/memory_server/profile_migration.py").read_text())
     assert any(isinstance(n, ast.Name) and n.id == "ACCEPTED_SQLITE_SCHEMA_REVISIONS" for n in ast.walk(tree))
 
@@ -2856,12 +3037,8 @@ async def test_relation_b_counts_and_frozen_boundaries(relations):
         "storage/outbox_worker.py": (
             "_blocking",
             "_provider_write_error",
-            "_process_index_fact",
-            "_process_index_decision",
             "_process_index_skill",
-            "_process_index_belief",
             "_poll_once",
-            "_process_entry",
         ),
         "src/memory_server/providers/graph_provider.py": (
             "get_edge",

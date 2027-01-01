@@ -525,12 +525,13 @@ async def resolve_socket(tmp_path, monkeypatch):
                 text(
                     "INSERT INTO "
                     "beliefs(id,proposition,confidence,source,creator,source_ids,tags,created_at"
-                    ",updated_at,last_reinforced_at,version,verification_status,lifecycle_state)"
+                    ",updated_at,last_reinforced_at,version,verification_status,lifecycle_state,owner,creator_kind)"
                     " VALUES(:a,'Database atomic "
                     "transactions',0.8,'test','test','[]','[]',CURRENT_TIMESTAMP,CURRENT_TIMESTA"
-                    "MP,CURRENT_TIMESTAMP,1,'candidate','active'),(:b,'SQLite serializes "
+                    "MP,CURRENT_TIMESTAMP,1,'candidate','active','gateway:alpha','known_identity')"
+                    ",(:b,'SQLite serializes "
                     "writes',0.6,'test','test','[]','[]',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CUR"
-                    "RENT_TIMESTAMP,1,'candidate','active')"
+                    "RENT_TIMESTAMP,1,'candidate','active','gateway:alpha','known_identity')"
                 ),
                 dict(a=ident(1), b=ident(2)),
             )

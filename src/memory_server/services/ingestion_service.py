@@ -8,6 +8,8 @@ Card 003: Learn-to-Belief Bridge — optional belief extraction after the
 main transaction, using a separate session for belief CRUD.
 """
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import math
@@ -16,20 +18,21 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 from uuid import uuid4
 
-from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from storage.dedup import fact_dedup_key
+from storage.dedup import decision_dedup_key, fact_dedup_key
 from storage.models.belief import BeliefORM
 from storage.outbox import OutboxRepository
 from storage.repositories import (
     BeliefRepository,
+    ConflictRepository,
     DecisionRepository,
     EvidenceRepository,
     FactRepository,
     ReceiptRepository,
     RelationRepository,
     SkillRepository,
+    TagRepository,
 )
 from storage.repositories.lifecycle_repo import normalize_version
 
@@ -50,6 +53,7 @@ from memory_server.models import (
 )
 
 if TYPE_CHECKING:
+    from memory_server.application.contracts import DirectCallerIdentity
     from memory_server.application.remote_ingestion import LearnPlan
 
 logger = logging.getLogger(__name__)
@@ -157,6 +161,9 @@ async def reinforce_belief_item(
     source: str,
     parsed_sources: list[dict[str, Any]] | None = None,
     parsed_tags: list[str] | None = None,
+    owner: str | None = None,
+    tag_ids: list[str] | None = None,
+    tag_names: list[str] | None = None,
 ) -> tuple[Belief, MemoryReceipt] | None:
     """Reinforce an existing active belief inside the caller's UoW.
 
@@ -164,19 +171,7 @@ async def reinforce_belief_item(
     through to the normal create path without opening a second session.
     """
     belief_repo = BeliefRepository(session)
-    result = await session.execute(
-        select(BeliefORM).where(BeliefORM.lifecycle_state == "active")
-    )
-    candidates = [row.to_pydantic() for row in result.scalars().all()]
-    norm = proposition.strip().lower()
-    match = next(
-        (
-            b
-            for b in candidates
-            if b.proposition.strip().lower() == norm and b.lifecycle_state == "active"
-        ),
-        None,
-    )
+    match = await belief_repo.find_active_exact(proposition, owner=owner)
     if match is None:
         return None
 
@@ -202,7 +197,16 @@ async def reinforce_belief_item(
         raise RuntimeError(f"belief disappeared during reinforcement: {match.id}")
 
     belief_orm.confidence = top_confidence
-    if parsed_tags:
+    if tag_ids is not None or tag_names is not None:
+        canonical_names = list(dict.fromkeys(tag_names or []))
+        merged_tags = list(belief_orm.tags or [])
+        for tag in canonical_names:
+            if tag not in merged_tags:
+                merged_tags.append(tag)
+        belief_orm.tags = merged_tags
+        if tag_ids:
+            await TagRepository(session).set_membership(match.id, tag_ids)
+    elif parsed_tags:
         merged_tags = list(belief_orm.tags or [])
         for tag in parsed_tags:
             if tag not in merged_tags:
@@ -288,6 +292,40 @@ def _validate_remember_inputs(subject, predicate, object, confidence) -> None:
         raise ValueError(f"'confidence' must be between 0.0 and 1.0, got {confidence}")
 
 
+def _owner_scope(owner: str | None) -> dict[str, str]:
+    """Pass an owner partition only when identified; the default partition is common."""
+    return {"owner": owner} if owner is not None else {}
+
+
+async def _record_fact_conflicts(session: AsyncSession, fact: Fact) -> None:
+    """Insert pending conflict rows for a stored fact in the caller's transaction."""
+    await ConflictRepository(session).record_fact_write(
+        fact_id=fact.id,
+        subject=fact.subject,
+        predicate=fact.predicate,
+        object=fact.object,
+        owner=getattr(fact, "_owner", None),
+    )
+
+
+async def _resolve_learn_tags(tag_repo: TagRepository, raw_tags: list[str] | None) -> tuple[list[str], list[str]]:
+    tag_ids: list[str] = []
+    names: list[str] = []
+    for raw in raw_tags or []:
+        if not isinstance(raw, str) or not raw.strip():
+            logger.warning("Dropped unresolved extracted belief tag %r (status=invalid)", raw)
+            continue
+        res = await tag_repo.resolve(raw)
+        if res.status != "match":
+            logger.warning("Dropped unresolved extracted belief tag %r (status=%s)", raw, res.status)
+            continue
+        if res.tag.id not in tag_ids:
+            tag_ids.append(res.tag.id)
+        if res.tag.canonical_name not in names:
+            names.append(res.tag.canonical_name)
+    return tag_ids, names
+
+
 class MemoryIngestionService:
     """Transactional service for memory ingestion (remember + learn).
 
@@ -327,6 +365,9 @@ class MemoryIngestionService:
         confidence: float = 1.0,
         source: str = "user",
         metadata: dict[str, Any] | None = None,
+        *,
+        caller_identity: DirectCallerIdentity | None = None,
+        tags: list[str] | None = None,
     ) -> dict:
         """Store a fact + receipt + outbox entry in a single transaction.
 
@@ -348,15 +389,18 @@ class MemoryIngestionService:
         _validate_remember_inputs(subject, predicate, object, confidence)
         async with self._session_factory() as session:
             async with session.begin():
-                return await self.remember_in_session(
-                    session,
+                kwargs = dict(
                     subject=subject,
                     predicate=predicate,
                     object=object,
                     confidence=confidence,
                     source=source,
                     metadata=metadata,
+                    caller_identity=caller_identity,
                 )
+                if tags:
+                    kwargs["tags"] = tags
+                return await self.remember_in_session(session, **kwargs)
 
     async def remember_in_session(
         self,
@@ -368,14 +412,21 @@ class MemoryIngestionService:
         confidence: float = 1.0,
         source: str = "user",
         metadata: dict[str, Any] | None = None,
+        caller_identity: DirectCallerIdentity | None = None,
+        tags: list[str] | None = None,
     ) -> dict:
         """Write using only the caller's session, without commit or external effects."""
         _validate_remember_inputs(subject, predicate, object, confidence)
+        tag_repo = TagRepository(session)
+        tag_ids: list[str] = []
+        if tags:
+            tag_ids, _ = await tag_repo.resolve_many_strict(tags)
         now = datetime.now(timezone.utc)
         fact_id = str(uuid4())
+        owner = caller_identity.canonical if caller_identity is not None else None
 
         fact_repo = FactRepository(session)
-        existing = await fact_repo.find_existing(subject, predicate, object)
+        existing = await fact_repo.find_existing(subject, predicate, object, **_owner_scope(owner))
         if existing is not None:
             stored_fact, stored_receipt = await reinforce_memory_item(
                 session,
@@ -385,6 +436,9 @@ class MemoryIngestionService:
                 source=source,
                 previous_confidence=existing.confidence,
             )
+            await _record_fact_conflicts(session, stored_fact)
+            if tag_ids:
+                await tag_repo.set_fact_membership(stored_fact.id, tag_ids)
             return {"receipt": stored_receipt, "fact": stored_fact}
 
         # Create fact. The savepoint makes a concurrent duplicate
@@ -399,12 +453,36 @@ class MemoryIngestionService:
             source=source,
             created_at=now,
         )
+        if caller_identity is not None:
+            fact.creator = caller_identity.canonical
+            fact._owner = caller_identity.canonical
+            fact._creator_kind = "known_identity"
+
+        if session.get_bind().dialect.name == "sqlite":
+            connection = await session.connection()
+            raw = await connection.get_raw_connection()
+            # SQLite's logical transaction need not enclose a SAVEPOINT. Start
+            # the physical transaction after the dedup read to avoid a stale WAL snapshot.
+            if not raw.dbapi_connection._connection.in_transaction:
+                await connection.exec_driver_sql("BEGIN IMMEDIATE")
         try:
             async with session.begin_nested():
                 stored_fact = await fact_repo.create(fact)
-        except IntegrityError:
-            keeper = await fact_repo.find_existing(subject, predicate, object)
-            if keeper is None:
+                if tag_ids:
+                    await tag_repo.set_fact_membership(stored_fact.id, tag_ids)
+        except IntegrityError as exc:
+            expected_message = (
+                "UNIQUE constraint failed: facts.owner, facts.dedup_key"
+                if owner is not None
+                else "UNIQUE constraint failed: facts.dedup_key"
+            )
+            if (
+                getattr(exc.orig, "sqlite_errorname", None) != "SQLITE_CONSTRAINT_UNIQUE"
+                or str(exc.orig) != expected_message
+            ):
+                raise
+            keeper = await fact_repo.find_existing(subject, predicate, object, owner=owner)
+            if keeper is None or keeper._owner != owner or keeper.dedup_key != fact.dedup_key:
                 raise
             stored_fact, stored_receipt = await reinforce_memory_item(
                 session,
@@ -414,6 +492,9 @@ class MemoryIngestionService:
                 source=source,
                 previous_confidence=keeper.confidence,
             )
+            await _record_fact_conflicts(session, stored_fact)
+            if tag_ids:
+                await tag_repo.set_fact_membership(stored_fact.id, tag_ids)
             return {"receipt": stored_receipt, "fact": stored_fact}
 
         # Create receipt
@@ -466,6 +547,7 @@ class MemoryIngestionService:
                 "source": source,
             },
         )
+        await _record_fact_conflicts(session, stored_fact)
         return {"receipt": stored_receipt, "fact": stored_fact}
 
     async def learn(
@@ -478,6 +560,8 @@ class MemoryIngestionService:
         llm_timeout_seconds: float = 15.0,
         llm_max_input_chars: int = 8000,
         llm_confidence_gate: float = LLM_CONFIDENCE_GATE,
+        caller_identity: DirectCallerIdentity | None = None,
+        tags: list[str] | None = None,
     ) -> dict:
         """Extract and store facts, decisions, skills in one transaction.
 
@@ -536,6 +620,7 @@ class MemoryIngestionService:
         skills_result: list[dict] = []
         beliefs_result: list[dict] = []
         receipts: list[dict] = []
+        owner = caller_identity.canonical if caller_identity is not None else None
 
         if not text or not text.strip():
             return {
@@ -656,6 +741,10 @@ class MemoryIngestionService:
                 skill_repo = SkillRepository(session)
                 receipt_repo = ReceiptRepository(session)
                 outbox_repo = OutboxRepository(session)
+                tag_repo = TagRepository(session)
+                tag_ids: list[str] = []
+                if tags:
+                    tag_ids, _ = await tag_repo.resolve_many_learn(tags)
 
                 created_facts: list[Fact] = []
 
@@ -663,7 +752,7 @@ class MemoryIngestionService:
                     subject, predicate, object = (
                         ef.get(k, "") for k in ("subject", "predicate", "object")
                     )
-                    existing = await fact_repo.find_existing(subject, predicate, object)
+                    existing = await fact_repo.find_existing(subject, predicate, object, **_owner_scope(owner))
                     if existing is not None:
                         stored_fact, stored_receipt = await reinforce_memory_item(
                             session,
@@ -675,6 +764,9 @@ class MemoryIngestionService:
                             source=source,
                             previous_confidence=existing.confidence,
                         )
+                        await _record_fact_conflicts(session, stored_fact)
+                        if tag_ids:
+                            await tag_repo.set_fact_membership(stored_fact.id, tag_ids)
                         facts_result.append({
                             "receipt": stored_receipt.model_dump(mode="json"),
                             "item": stored_fact.model_dump(mode="json"),
@@ -692,13 +784,28 @@ class MemoryIngestionService:
                         dedup_key=dedup_key,
                         confidence=fact_conf,
                         source=source,
-                        creator=source,
+                        creator=owner or source,
                         created_at=now,
                     )
+                    if owner is not None:
+                        fact._owner = owner
+                        fact._creator_kind = "known_identity"
                     try:
                         async with session.begin_nested():
                             stored_fact = await fact_repo.create(fact)
-                    except IntegrityError:
+                            if tag_ids:
+                                await tag_repo.set_fact_membership(stored_fact.id, tag_ids)
+                    except IntegrityError as exc:
+                        expected_message = (
+                            "UNIQUE constraint failed: facts.owner, facts.dedup_key"
+                            if owner is not None
+                            else "UNIQUE constraint failed: facts.dedup_key"
+                        )
+                        if (
+                            getattr(exc.orig, "sqlite_errorname", None) != "SQLITE_CONSTRAINT_UNIQUE"
+                            or str(exc.orig) != expected_message
+                        ):
+                            raise
                         logger.debug(
                             "Concurrent duplicate fact insert for "
                             "(subject=%r, predicate=%r, object=%r) — unique index "
@@ -707,9 +814,13 @@ class MemoryIngestionService:
                             predicate,
                             object,
                         )
-                        keeper_fact = await fact_repo.find_existing(subject, predicate, object)
+                        keeper_fact = await fact_repo.find_existing(
+                            subject, predicate, object, **_owner_scope(owner)
+                        )
                         if keeper_fact is None:
                             raise RuntimeError("fact dedup race lost but keeper could not be reloaded")
+                        if keeper_fact._owner != owner or keeper_fact.dedup_key != fact.dedup_key:
+                            raise
                         stored_fact, stored_receipt = await reinforce_memory_item(
                             session,
                             memory_type="fact",
@@ -720,6 +831,9 @@ class MemoryIngestionService:
                             source=source,
                             previous_confidence=keeper_fact.confidence,
                         )
+                        await _record_fact_conflicts(session, stored_fact)
+                        if tag_ids:
+                            await tag_repo.set_fact_membership(stored_fact.id, tag_ids)
                         facts_result.append({
                             "receipt": stored_receipt.model_dump(mode="json"),
                             "item": stored_fact.model_dump(mode="json"),
@@ -751,6 +865,7 @@ class MemoryIngestionService:
                             "source": source,
                         },
                     )
+                    await _record_fact_conflicts(session, stored_fact)
 
                     facts_result.append({
                         "receipt": stored_receipt.model_dump(mode="json"),
@@ -778,7 +893,7 @@ class MemoryIngestionService:
                     # rejected/archived row must not permanently block
                     # re-ingestion of the same decision.
                     existing = await decision_repo.find_existing(
-                        context=context, choice=choice
+                        context=context, choice=choice, **_owner_scope(owner)
                     )
                     if existing is not None:
                         logger.debug(
@@ -801,10 +916,13 @@ class MemoryIngestionService:
                         rejected_alternatives=ed.get("alternatives", []),
                         reason=ed.get("reason", ""),
                         source=source,
-                        creator=source,
+                        creator=owner or source,
                         confidence=decision_conf,
                         created_at=now,
                     )
+                    if owner is not None:
+                        decision._owner = owner
+                        decision._creator_kind = "known_identity"
                     try:
                         # B1: two concurrent learn() calls can both pass
                         # find_existing() before either commits. The partial
@@ -815,7 +933,17 @@ class MemoryIngestionService:
                         # entry.
                         async with session.begin_nested():
                             stored_decision = await decision_repo.create(decision)
-                    except IntegrityError:
+                    except IntegrityError as exc:
+                        expected_message = (
+                            "UNIQUE constraint failed: decisions.owner, decisions.context, decisions.dedup_key"
+                            if owner is not None
+                            else "UNIQUE constraint failed: decisions.context, decisions.dedup_key"
+                        )
+                        if (
+                            getattr(exc.orig, "sqlite_errorname", None) != "SQLITE_CONSTRAINT_UNIQUE"
+                            or str(exc.orig) != expected_message
+                        ):
+                            raise
                         logger.debug(
                             "Concurrent duplicate decision insert for "
                             "(context=%r, choice=%r) — unique index fired, "
@@ -823,7 +951,20 @@ class MemoryIngestionService:
                             context,
                             choice,
                         )
+                        keeper = await decision_repo.find_existing(
+                            context=context, choice=choice, **_owner_scope(owner)
+                        )
+                        if (
+                            keeper is None
+                            or keeper._owner != owner
+                            or decision_dedup_key(keeper.context, keeper.choice)
+                            != decision_dedup_key(context, choice)
+                        ):
+                            raise
                         continue
+
+                    if tag_ids:
+                        await tag_repo.set_decision_membership(stored_decision.id, tag_ids)
 
                     receipt = MemoryReceipt(
                         id=decision_id,
@@ -928,6 +1069,7 @@ class MemoryIngestionService:
                     source=source,
                     min_belief_confidence=min_belief_confidence,
                     created_facts=created_facts,
+                    owner=owner,
                 )
             except Exception:
                 logger.exception("Belief extraction failed — learn() results still returned")
@@ -947,6 +1089,7 @@ class MemoryIngestionService:
         source: str,
         min_belief_confidence: float,
         created_facts: list[Fact],
+        owner: str | None = None,
     ) -> list[dict]:
         """Extract beliefs from text and store/reinforce them.
 
@@ -958,6 +1101,7 @@ class MemoryIngestionService:
         async with self._session_factory() as session:
             belief_repo = BeliefRepository(session)
             ev_repo = EvidenceRepository(session)
+            tag_repo = TagRepository(session)
 
             # 1. Check soft limit (captured once at construction; ambient
             #    MEMORY_SERVER_MAX_ACTIVE_BELIEFS is no longer read here)
@@ -991,12 +1135,9 @@ class MemoryIngestionService:
                     continue
 
                 # Check for existing active belief (case-insensitive exact match)
-                existing = await belief_repo.search(
-                    proposition=eb.proposition,
-                    lifecycle_state="active",
-                    limit=100,
+                match = await belief_repo.find_active_exact(
+                    eb.proposition, owner=owner, limit=100
                 )
-                match = _find_exact_match(existing, eb.proposition)
 
                 if match:
                     # Reinforcement: weighted average confidence
@@ -1037,13 +1178,17 @@ class MemoryIngestionService:
                     })
                 else:
                     # Create new belief
+                    tag_ids, canonical_names = await _resolve_learn_tags(tag_repo, eb.tags)
                     belief = Belief(
                         proposition=eb.proposition,
                         confidence=eb.confidence,
                         source=source,
-                        tags=eb.tags,
-                        creator=source,
+                        tags=canonical_names,
+                        creator=owner or source,
                     )
+                    if owner is not None:
+                        belief._owner = owner
+                        belief._creator_kind = "known_identity"
 
                     # Build evidence from linked facts
                     actual_source_ids = [
@@ -1074,6 +1219,8 @@ class MemoryIngestionService:
 
                     # Store belief + evidence + receipt + outbox in one transaction
                     await belief_repo.create(belief)
+                    if tag_ids:
+                        await tag_repo.set_membership(belief.id, tag_ids)
                     for ev in evidence_list:
                         ev.belief_id = belief.id
                         await ev_repo.create(ev)
@@ -1089,7 +1236,7 @@ class MemoryIngestionService:
                         operation="index_belief",
                         payload={
                             "proposition": eb.proposition,
-                            "tags": eb.tags,
+                            "tags": canonical_names,
                             "confidence": eb.confidence,
                             "source": source,
                         },
@@ -1164,9 +1311,11 @@ def check_fact_version(row: Fact, expected_versions: Mapping[str, int]) -> None:
         raise FactVersionError("E_VERSION_CONFLICT", details={"expected": expected, "actual": actual})
 
 
-async def _checked_fact(session: AsyncSession, s: str, p: str, o: str, expected: Mapping[str, int]) -> Fact | None:
+async def _checked_fact(
+    session: AsyncSession, s: str, p: str, o: str, expected: Mapping[str, int], *, owner: str | None = None
+) -> Fact | None:
     """Find an active duplicate and apply its fact-version precondition."""
-    row = await FactRepository(session).find_existing(s, p, o)
+    row = await FactRepository(session).find_existing(s, p, o, **_owner_scope(owner))
     if row is not None:
         check_fact_version(row, expected)
     return row
@@ -1229,12 +1378,14 @@ async def _remote_fact(
     expected: Mapping[str, int],
     outbox: list[str],
     reinforced: list[str],
+    *,
+    owner: str | None = None,
 ) -> tuple[Fact, MemoryReceipt]:
     """Persist one admitted fact, including the race-safe CAS recovery path."""
     s, p, o = (candidate.get(k, "") for k in ("subject", "predicate", "object"))
     confidence = _safe_confidence(candidate.get("confidence", 0.5))
     repo = FactRepository(session)
-    existing = await _checked_fact(session, s, p, o, expected)
+    existing = await _checked_fact(session, s, p, o, expected, owner=owner)
     if existing is not None:
         item, receipt = await reinforce_memory_item(
             session,
@@ -1244,6 +1395,7 @@ async def _remote_fact(
             source=source,
             previous_confidence=existing.confidence,
         )
+        await _record_fact_conflicts(session, item)
         reinforced.append(str(item.id))
         return item, receipt
     fact = Fact(
@@ -1254,15 +1406,18 @@ async def _remote_fact(
         dedup_key=fact_dedup_key(s, p, o),
         confidence=confidence,
         source=source,
-        creator=source,
+        creator=owner or source,
         created_at=now,
     )
+    if owner is not None:
+        fact._owner = owner
+        fact._creator_kind = "known_identity"
     try:
         async with session.begin_nested():
             item = await repo.create(fact)
     except IntegrityError:
-        keeper = await repo.find_existing(s, p, o)
-        if keeper is None:
+        keeper = await repo.find_existing(s, p, o, **_owner_scope(owner))
+        if keeper is None or getattr(keeper, "_owner", None) != owner:
             raise
         check_fact_version(keeper, expected)
         item, receipt = await reinforce_memory_item(
@@ -1273,22 +1428,30 @@ async def _remote_fact(
             source=source,
             previous_confidence=keeper.confidence,
         )
+        await _record_fact_conflicts(session, item)
         reinforced.append(str(item.id))
         return item, receipt
     receipt = await _receipt(session, item.id, "fact", source, confidence, now, candidate.get("_admission"))
     await _outbox(
         session, outbox, "fact", item.id, "index_fact", {"subject": s, "predicate": p, "object": o, "source": source}
     )
+    await _record_fact_conflicts(session, item)
     return item, receipt
 
 
 async def _remote_decision(
-    session: AsyncSession, candidate: Mapping[str, Any], source: str, now: datetime, outbox: list[str]
+    session: AsyncSession,
+    candidate: Mapping[str, Any],
+    source: str,
+    now: datetime,
+    outbox: list[str],
+    *,
+    owner: str | None = None,
 ) -> tuple[Decision, MemoryReceipt] | None:
     """Persist a non-duplicate decision and skip concurrent duplicate losers."""
     context, choice = (candidate.get("context") or "").strip(), candidate.get("choice") or ""
     repo = DecisionRepository(session)
-    if await repo.find_existing(context=context, choice=choice) is not None:
+    if await repo.find_existing(context=context, choice=choice, **_owner_scope(owner)) is not None:
         return None
     item = Decision(
         id=str(uuid4()),
@@ -1297,10 +1460,13 @@ async def _remote_decision(
         rejected_alternatives=candidate.get("alternatives", []),
         reason=candidate.get("reason", ""),
         source=source,
-        creator=source,
+        creator=owner or source,
         confidence=_safe_confidence(candidate.get("confidence", 0.5)),
         created_at=now,
     )
+    if owner is not None:
+        item._owner = owner
+        item._creator_kind = "known_identity"
     try:
         async with session.begin_nested():
             item = await repo.create(item)
@@ -1354,6 +1520,7 @@ async def _extract_and_store_beliefs_in_session(
     created_facts: list[Fact],
     max_active_beliefs: int | None = None,
     outbox_ids: list[str] | None = None,
+    owner: str | None = None,
 ) -> list[tuple[Belief, MemoryReceipt | None, bool]]:
     """Run belief extraction and CRUD inside the caller's transaction only."""
     from memory_server.settings import get_settings
@@ -1361,6 +1528,7 @@ async def _extract_and_store_beliefs_in_session(
     if max_active_beliefs is None:
         max_active_beliefs = get_settings().max_active_beliefs
     belief_repo = BeliefRepository(session)
+    tag_repo = TagRepository(session)
     if len(await belief_repo.search(lifecycle_state="active", limit=0)) >= max_active_beliefs:
         return []
     outbox_ids = outbox_ids if outbox_ids is not None else []
@@ -1370,15 +1538,27 @@ async def _extract_and_store_beliefs_in_session(
     for eb in await BeliefExtractor(llm_extractor=None).extract(text):
         if eb.confidence < min_belief_confidence:
             continue
-        matches = await belief_repo.search(proposition=eb.proposition, lifecycle_state="active", limit=100)
-        match = _find_exact_match(matches, eb.proposition)
+        if owner is None:
+            matches = await belief_repo.search(proposition=eb.proposition, lifecycle_state="active", limit=100)
+            match = _find_exact_match(matches, eb.proposition)
+        else:
+            match = await belief_repo.find_active_exact(eb.proposition, owner=owner)
         source_ids = [links[r] for r in eb.source_refs if r in links]
         if match is None:
-            belief = await belief_repo.create(
-                Belief(
-                    proposition=eb.proposition, confidence=eb.confidence, source=source, tags=eb.tags, creator=source
-                )
+            tag_ids, canonical_names = await _resolve_learn_tags(tag_repo, eb.tags)
+            belief = Belief(
+                proposition=eb.proposition,
+                confidence=eb.confidence,
+                source=source,
+                tags=canonical_names,
+                creator=owner or source,
             )
+            if owner is not None:
+                belief._owner = owner
+                belief._creator_kind = "known_identity"
+            belief = await belief_repo.create(belief)
+            if tag_ids:
+                await tag_repo.set_membership(belief.id, tag_ids)
             await _create_evidence(session, belief.id, source_ids, eb.confidence, source)
             receipt = await _receipt(session, belief.id, "belief", source, eb.confidence, datetime.now(timezone.utc))
             await _outbox(
@@ -1390,7 +1570,7 @@ async def _extract_and_store_beliefs_in_session(
                 {
                     "proposition": belief.proposition,
                     "confidence": belief.confidence,
-                    "tags": belief.tags,
+                    "tags": canonical_names,
                     "source": source,
                 },
             )
@@ -1433,8 +1613,10 @@ async def remote_learn_in_session(
     min_belief_confidence: float,
     expected_versions: Mapping[str, int],
     max_active_beliefs: int | None = None,
+    caller_identity: DirectCallerIdentity | None = None,
 ) -> RemoteLearnWrite:
     """Store admitted candidates and optional beliefs on the injected session."""
+    owner = caller_identity.canonical if caller_identity is not None else None
     now = datetime.now(timezone.utc)
     facts: list[Fact] = []
     decisions: list[Decision] = []
@@ -1445,12 +1627,12 @@ async def remote_learn_in_session(
     reinforced_ids: list[str] = []
     for candidate in admitted.facts:
         item, receipt = await _remote_fact(
-            session, candidate, source, now, expected_versions, outbox_ids, reinforced_ids
+            session, candidate, source, now, expected_versions, outbox_ids, reinforced_ids, owner=owner
         )
         facts.append(item)
         receipts.append(receipt)
     for candidate in admitted.decisions:
-        stored = await _remote_decision(session, candidate, source, now, outbox_ids)
+        stored = await _remote_decision(session, candidate, source, now, outbox_ids, owner=owner)
         if stored is not None:
             item, receipt = stored
             decisions.append(item)
@@ -1470,6 +1652,7 @@ async def remote_learn_in_session(
             created_facts=facts,
             max_active_beliefs=max_active_beliefs,
             outbox_ids=outbox_ids,
+            owner=owner,
         ):
             beliefs.append(belief)
             if receipt is not None:

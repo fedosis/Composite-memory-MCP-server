@@ -292,19 +292,23 @@ def _get(operation: str, model: type[d.DTO], request: Request, body: bytes, prin
 
 
 def parse_audit(request, body, principal):
-    return _get("audit", d.AuditQuery, request, body, principal)
+    _get("audit", d.AuditQuery, request, body, principal)
+    raise HttpError("E_CAPABILITY_UNAVAILABLE")
 
 
 def parse_indexes_status(request, body, principal):
-    return _get("indexes.status", d.Empty, request, body, principal)
+    _get("indexes.status", d.Empty, request, body, principal)
+    raise HttpError("E_CAPABILITY_UNAVAILABLE")
 
 
 def parse_outbox_list(request, body, principal):
-    return _get("outbox.list", d.OutboxQuery, request, body, principal)
+    _get("outbox.list", d.OutboxQuery, request, body, principal)
+    raise HttpError("E_CAPABILITY_UNAVAILABLE")
 
 
 def parse_overview(request, body, principal):
-    return _get("overview", d.Empty, request, body, principal)
+    _get("overview", d.Empty, request, body, principal)
+    raise HttpError("E_CAPABILITY_UNAVAILABLE")
 
 
 def parse_reflect(request: Request, body: bytes, principal: Principal):
@@ -327,9 +331,10 @@ def parse_reflect(request: Request, body: bytes, principal: Principal):
         if not {"topic", "min_confidence", "context"} <= set(values):
             raise ValueError
         payload = d.ReflectRequest.model_validate(values, strict=True)
-        return _command("reflect", request, payload)
+        _command("reflect", request, payload)
     except (ValidationError, ValueError, TypeError, UnicodeError, RecursionError):
         raise HttpError("E_VALIDATION") from None
+    raise HttpError("E_CAPABILITY_UNAVAILABLE")
 
 
 _ERROR_CODES = {

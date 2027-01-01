@@ -155,7 +155,7 @@ def _registered_tool_names() -> list[str]:
             for decorator in node.decorator_list:
                 target = decorator.func if isinstance(decorator, ast.Call) else decorator
                 named = (isinstance(target, ast.Attribute) and target.attr == "tool") or (
-                    isinstance(target, ast.Name) and target.id == "tool")
+                    isinstance(target, ast.Name) and target.id in {"tool", "_register_tool"})
                 if not named:
                     continue
                 explicit = None
@@ -606,11 +606,12 @@ async def test_application_builds_from_a_provider_without_importing_the_runtime(
 
 
 def test_bulk_import_is_not_published_as_a_new_tool() -> None:
-    """RED-by-absence — the registered tool inventory stays the C00 baseline."""
+    """Only the audited Owner Tags tools extend the frozen C00 inventory."""
     names = _registered_tool_names()
-    assert len(names) == 16 and "bulk_import" not in names, sorted(names)
+    expected = TOOL_NAMES_C00 | {"tag", "conflicts"}
+    assert "bulk_import" not in names and len(names) == len(expected) and set(names) == expected, sorted(names)
     tools = json.loads(WIRE_SNAPSHOT.read_text(encoding="utf-8"))["mcp"]["tools"]
-    assert set(names) == set(TOOL_NAMES_C00) == {tool["name"] for tool in tools}
+    assert TOOL_NAMES_C00 == {tool["name"] for tool in tools}
     import memory_server.application as application
     assert [a for a in dir(application) if any(t in a.lower() for t in ("tool", "mcp", "register"))] == []
 

@@ -232,6 +232,11 @@ async def test_reinforcement_persists_provenance_history_and_version_for_hermes_
         assert receipt.confidence == pytest.approx(0.6)
         assert receipt.history[-1]["confidence"] == pytest.approx(0.6)
 
+        from storage.repositories.tag_repo import TagRepository
+        async with await provider._get_session() as session:
+            repo = TagRepository(session)
+            await repo.create("server-tag")
+            await session.commit()
         import memory_server.server as server
         server_result = json.loads(
             await server.set_belief_tool(

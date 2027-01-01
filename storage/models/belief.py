@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, literal_column
+from sqlalchemy import CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, String, Text, literal_column
 from sqlalchemy.dialects.sqlite import JSON
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -39,8 +39,14 @@ class BeliefORM(Base):
         String(32), nullable=False, default="active", index=True
     )
 
+    owner: Mapped[str | None] = mapped_column(Text, nullable=True)
+    creator_kind: Mapped[str] = mapped_column(
+        Text, CheckConstraint("creator_kind IN ('unclassified','legacy_label','known_identity')"),
+        nullable=False, server_default="unclassified",
+    )
+
     def to_pydantic(self) -> Belief:
-        return Belief(
+        belief = Belief(
             id=self.id,
             proposition=self.proposition,
             confidence=self.confidence,
@@ -55,6 +61,9 @@ class BeliefORM(Base):
             verification_status=self.verification_status,
             lifecycle_state=self.lifecycle_state,
         )
+        belief._owner = self.owner
+        belief._creator_kind = self.creator_kind
+        return belief
 
     @classmethod
     def from_pydantic(cls, belief: Belief) -> "BeliefORM":
@@ -64,6 +73,8 @@ class BeliefORM(Base):
             confidence=belief.confidence,
             source=belief.source,
             creator=belief.creator,
+            owner=getattr(belief, "_owner", None),
+            creator_kind=getattr(belief, "_creator_kind", None),
             source_ids=belief.source_ids,
             tags=belief.tags,
             created_at=belief.created_at,

@@ -522,9 +522,9 @@ async def test_migration_upgrade_repeat_down_preserves_rows_fts_and_unique_index
         before = conn.execute("SELECT count(*) FROM facts").fetchone()[0]
         before_fts = conn.execute("SELECT count(*) FROM facts_fts").fetchone()[0]
         before_unique = conn.execute("SELECT name FROM sqlite_master WHERE name='uq_facts_spo_active'").fetchall()
-    upgraded = run("upgrade", "head")
+    upgraded = run("upgrade", "0007")
     assert upgraded.returncode == 0, upgraded.stderr
-    repeated = run("upgrade", "head")
+    repeated = run("upgrade", "0007")
     assert repeated.returncode == 0, repeated.stderr
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT count(*) FROM facts").fetchone()[0] == before
@@ -555,7 +555,7 @@ async def test_migration_upgrade_repeat_down_preserves_rows_fts_and_unique_index
 
     event.listen(Engine, "before_cursor_execute", trace_ddl)
     try:
-        refused = run("upgrade", "head")
+        refused = run("upgrade", "0007")
     finally:
         event.remove(Engine, "before_cursor_execute", trace_ddl)
     assert refused.returncode == 1 and "occupied" in refused.stderr

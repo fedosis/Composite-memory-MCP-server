@@ -516,7 +516,7 @@ def test_s301_exact_vector_mapping() -> None:
     assert mapped.point_id == str(uuid5(NAMESPACE_DNS, "fact:f1"))
     assert mapped.payload == {
         "subject": "Widget", "predicate": "uses", "object": "Caddy",
-        "source": "s", "memory_type": "fact",
+        "source": "s", "memory_type": "fact", "owner": "~unclassified",
     }
 
 
@@ -528,7 +528,10 @@ def test_s301_belief_mapping_has_vector_payload_and_no_graph_projection() -> Non
     mapped = projection_rebuild.map_projection_record(record)
     assert mapped.vector_text == "Sky is blue"
     assert mapped.point_id == str(uuid5(NAMESPACE_DNS, "belief:b1"))
-    assert set(mapped.payload) == {"proposition", "confidence", "tags", "source", "memory_type"}
+    assert set(mapped.payload) == {
+        "proposition", "confidence", "tags", "source", "memory_type", "owner",
+    }
+    assert mapped.payload["owner"] == "~unclassified"
     graph = projection_rebuild.build_shared_projection_graph([record])
     assert all(node.type != "belief" for node in graph.get_all_nodes())
 
@@ -2139,7 +2142,7 @@ def test_s203_accepted_revisions_are_the_tree_head_from_both_version_locations()
     ``ACCEPTED_SQLITE_SCHEMA_REVISIONS`` must be updated together.
     """
     heads = _s203_tree_head_revisions()
-    assert heads == frozenset({"0007"}), heads
+    assert heads == frozenset({"0014"}), heads
     assert frozenset(profile_migration.ACCEPTED_SQLITE_SCHEMA_REVISIONS) == heads
     # 7a1b2c3d4e5f is consumed as a parent by the merge revision 0005, so it is
     # an interior node of the merged DAG and never a head.
@@ -7113,7 +7116,7 @@ _S305_CANONICAL_TABLES = """
         CREATE TABLE skills (id TEXT PRIMARY KEY, purpose TEXT, steps TEXT,
             lifecycle_state TEXT);
         CREATE TABLE outbox_entries (id TEXT PRIMARY KEY, status TEXT, created_at TEXT);
-        INSERT INTO alembic_version VALUES ('0007');
+        INSERT INTO alembic_version VALUES ('0014');
 """
 
 
@@ -7255,7 +7258,7 @@ async def test_s305_staged_verification_is_green_on_real_artifacts(tmp_path: Pat
     assert verdict.graph_edge_count == 3
     # Snapshot integrity / schema / revision (DETAIL 10.3 first bullet).
     assert verdict.snapshot_integrity == "ok"
-    assert verdict.snapshot_revision == "0007"
+    assert verdict.snapshot_revision == "0014"
     assert verdict.outbox_counts.get("pending") == 1
     # R-S302-a: the plain-table metric is NOT artifact evidence.
     assert verdict.metric_verifiable is False

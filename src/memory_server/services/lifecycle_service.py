@@ -36,6 +36,21 @@ _INVALIDATING_STATES = {
 _VALID_MEMORY_TYPES = {"fact", "belief"}
 
 
+def _validate_owner_scope(owner_scope):
+    if owner_scope is not None and (type(owner_scope) is not str or not owner_scope):
+        raise ValueError("invalid owner scope")
+    return owner_scope
+
+
+def _owned_memory(memory, owner_scope) -> bool:
+    if owner_scope is None:
+        return True
+    return (
+        getattr(memory, "_creator_kind", None) == "known_identity"
+        and getattr(memory, "_owner", None) == owner_scope
+    )
+
+
 class InvalidLifecycleTransitionError(ValueError):
     pass
 
@@ -111,12 +126,15 @@ class LifecycleService:
         graph: SimpleGraph | None = None,
         *, strict_remote: bool = False,
         event_context: RelationEventContext | None = None,
+        owner_scope: str | None = None,
     ) -> LifecycleTransitionResult:
         """Use the caller's UOW; caller must commit or roll back on any error."""
+        _validate_owner_scope(owner_scope)
         return await self._transition_in_session(
             session, LifecycleRepository(session), FactRepository(session),
             BeliefRepository(session), request, graph,
             strict_remote=strict_remote, event_context=event_context,
+            owner_scope=owner_scope,
         )
 
     async def transition_many_in_session(
@@ -125,12 +143,14 @@ class LifecycleService:
         requests: list[LifecycleTransitionRequest],
         graph: SimpleGraph | None = None,
         *, strict_remote: bool = False,
+        owner_scope: str | None = None,
     ) -> list[LifecycleTransitionResult]:
         """Stage a batch; caller owns commit/rollback of the entire UOW.
 
         On any error the caller must roll back, not commit earlier writes.
         Results are provisional until that commit succeeds.
         """
+        _validate_owner_scope(owner_scope)
         lifecycle_repo = LifecycleRepository(session)
         fact_repo = FactRepository(session)
         belief_repo = BeliefRepository(session)
@@ -145,6 +165,7 @@ class LifecycleService:
                     request=request,
                     graph=graph,
                     strict_remote=strict_remote,
+                    owner_scope=owner_scope,
                 )
             )
         return results
@@ -174,6 +195,7 @@ class LifecycleService:
         graph: SimpleGraph | None,
         *, strict_remote: bool = False,
         event_context: RelationEventContext | None = None,
+        owner_scope: str | None = None,
     ) -> LifecycleTransitionResult:
         if event_context is not None:
             event_context.validate()
@@ -189,6 +211,8 @@ class LifecycleService:
 
         memory, repo = await self._load_memory(session, fact_repo, belief_repo, request.memory_id, memory_type)
         if memory is None or repo is None:
+            raise LifecycleMemoryNotFoundError(f"{memory_type} '{request.memory_id}' not found")
+        if not _owned_memory(memory, owner_scope):
             raise LifecycleMemoryNotFoundError(f"{memory_type} '{request.memory_id}' not found")
 
         current_state = self._normalize_state(memory.lifecycle_state)
@@ -222,6 +246,7 @@ class LifecycleService:
                 triggered_by=request.triggered_by,
                 graph=graph,
                 strict_remote=strict_remote,
+                owner_scope=owner_scope,
             )
 
         return LifecycleTransitionResult(
@@ -250,16 +275,30 @@ class LifecycleService:
         triggered_by: str,
         graph: SimpleGraph | None,
         *, strict_remote: bool = False,
+        owner_scope: str | None = None,
     ) -> list[dict[str, Any]]:
         dependent_ids: list[str] = []
         seen: set[str] = set()
 
         if strict_remote:
-            rows = (await session.execute(text("""
-                SELECT source_id FROM claim_relations
-                WHERE target_id = :parent_id AND relation_type = 'derived_from'
-                ORDER BY source_id COLLATE BINARY LIMIT 513
-            """), {"parent_id": invalidated_id})).scalars().all()
+            if owner_scope is None:
+                rows = (await session.execute(text("""
+                    SELECT source_id FROM claim_relations
+                    WHERE target_id = :parent_id AND relation_type = 'derived_from'
+                    ORDER BY source_id COLLATE BINARY LIMIT 513
+                """), {"parent_id": invalidated_id})).scalars().all()
+            else:
+                rows = (await session.execute(text("""
+                    SELECT source_id FROM claim_relations
+                    WHERE target_id = :parent_id AND relation_type = 'derived_from'
+                    AND (
+                      EXISTS(SELECT 1 FROM facts f WHERE f.id = claim_relations.source_id
+                             AND f.creator_kind = 'known_identity' AND f.owner = :owner_scope)
+                      OR EXISTS(SELECT 1 FROM beliefs b WHERE b.id = claim_relations.source_id
+                                AND b.creator_kind = 'known_identity' AND b.owner = :owner_scope)
+                    )
+                    ORDER BY source_id COLLATE BINARY LIMIT 513
+                """), {"parent_id": invalidated_id, "owner_scope": owner_scope})).scalars().all()
             if len(rows) > 512:
                 raise LifecyclePropagationLimitError("Lifecycle propagation limit exceeded")
             for dependent_id in rows:
@@ -298,12 +337,21 @@ class LifecycleService:
 
         propagated: list[dict[str, Any]] = []
         for dependent_id in dependent_ids:
-            dependent, dependent_type = await self._load_any_memory(
-                session=session,
-                fact_repo=fact_repo,
-                belief_repo=belief_repo,
-                memory_id=dependent_id,
-            )
+            if owner_scope is None:
+                dependent, dependent_type = await self._load_any_memory(
+                    session=session,
+                    fact_repo=fact_repo,
+                    belief_repo=belief_repo,
+                    memory_id=dependent_id,
+                )
+            else:
+                dependent, dependent_type = await self._load_any_memory(
+                    session=session,
+                    fact_repo=fact_repo,
+                    belief_repo=belief_repo,
+                    memory_id=dependent_id,
+                    owner_scope=owner_scope,
+                )
             if dependent is None:
                 continue
 
@@ -353,12 +401,13 @@ class LifecycleService:
         fact_repo: FactRepository,
         belief_repo: BeliefRepository,
         memory_id: str,
+        owner_scope: str | None = None,
     ) -> tuple[Any | None, str | None]:
         fact = await fact_repo.get(memory_id)
-        if fact is not None:
+        if fact is not None and _owned_memory(fact, owner_scope):
             return fact, "fact"
         belief = await belief_repo.get_by_id(memory_id)
-        if belief is not None:
+        if belief is not None and _owned_memory(belief, owner_scope):
             return belief, "belief"
         return None, None
 

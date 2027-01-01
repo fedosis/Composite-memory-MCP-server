@@ -108,6 +108,8 @@ async def seed(provider, kind="fact", ident=None, marker="alpha", at=STAMP, hist
             ),
         ),
     }[kind]
+    if kind != "skill":
+        fields.update(owner=None, creator_kind="legacy_label")
     if history is None:
         history = [
             dict(
@@ -238,11 +240,16 @@ async def test_t1_t14_all_gets_whole_null_and_live_reveal(reads, kind, reveal_en
         r.app.guard.pre_auth.buckets.clear()
         r.app.guard.per_token.buckets.clear()
         response = await r.call(path, bearer=bearer, query=query)
+        if kind == "skill" and path != "memories":
+            code(response, "E_NOT_FOUND", 404)
+            canary_evidence("GET", response.body)
+            continue
         assert response.status == 200, response.body
         canary_evidence("GET", response.body)
         obj = response.json
         if path == "memories":
-            assert len(obj["items"]) == 4
+            assert len(obj["items"]) == 3
+            assert {item["memory_type"] for item in obj["items"]} == {"fact", "belief", "decision"}
             for item in obj["items"]:
                 assert set(item) == set(d.Memory.model_fields)
                 assert item["payload"] is None and item["content"] is None and item["masked"]
@@ -265,6 +272,9 @@ async def test_t1_t14_all_gets_whole_null_and_live_reveal(reads, kind, reveal_en
         bearer=r.revealer,
         body=dict(reason="inspection", memory_type=kind, expected_revision=1 if kind in ("fact", "belief") else None),
     )
+    if kind == "skill":
+        code(response, "E_NOT_FOUND", 404)
+        return
     assert response.status == 200, response.body
     assert not response.json["masked"] and response.json["payload"] is not None
     canary_evidence("reveal-live", response.body, live=True)
@@ -360,6 +370,8 @@ async def test_t5_bounded_collection_history_and_receipt(reads):
                         object="sqlite",
                         dedup_key=f"bulk-{i:05}",
                         version="1",
+                        owner=None,
+                        creator_kind="legacy_label",
                         created_at=STAMP,
                         updated_at=STAMP,
                     )
@@ -658,6 +670,14 @@ async def test_t8_reveal_permission_revision_audit_privacy(reads, kind, caplog):
             "E_VERSION_CONFLICT",
             409,
         )
+    elif kind == "skill":
+        code(
+            await r.call(path, method="POST", body={**body, "expected_revision": 1}, bearer=r.revealer),
+            "E_NOT_FOUND",
+            404,
+        )
+        code(await r.call(path, method="POST", body=body, bearer=r.revealer), "E_NOT_FOUND", 404)
+        return
     else:
         code(
             await r.call(path, method="POST", body={**body, "expected_revision": 1}, bearer=r.revealer),
@@ -746,7 +766,10 @@ async def test_t15_real_heuristic_and_unknown_fail_closed(reads, mode):
             expected_revision=None if mode == "unsupported" else 1,
         ),
     )
-    assert result.status == 200 and result.json["masked"] and result.json["payload"] is None, result.body
+    if mode == "unsupported":
+        code(result, "E_NOT_FOUND", 404)
+    else:
+        assert result.status == 200 and result.json["masked"] and result.json["payload"] is None, result.body
     if mode == "benign":
         raw = ReadRecord({"object": "password is sensitive", "risk_tags": []}, "fact")
         assert classify_read_content(raw, MemoryAdmissionGate()) == "sensitive"

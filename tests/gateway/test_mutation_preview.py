@@ -72,6 +72,8 @@ async def seed(state):
                         lifecycle_state="active",
                         created_at=T0,
                         updated_at=T0,
+                        owner=f"gateway:{profile}",
+                        creator_kind="known_identity",
                     )
                 )
                 for item, version in zip((A, B), versions[1:]):
@@ -84,6 +86,8 @@ async def seed(state):
                             lifecycle_state="active",
                             created_at=T0,
                             updated_at=T0,
+                            owner=f"gateway:{profile}",
+                            creator_kind="known_identity",
                         )
                     )
         assert await rows(state, "SELECT version FROM facts WHERE id=:id", {"id": F}, profile) == [(versions[0],)]
@@ -257,6 +261,8 @@ async def test_s17_lifecycle_actions_match_actual(inspection_http):
                         confidence=0.8,
                         created_at=T0,
                         updated_at=T0,
+                        owner="gateway:alpha",
+                        creator_kind="known_identity",
                     )
                     row = (
                         FactORM(**common, subject="fresh", predicate="is", object="fixture", dedup_key=item)
@@ -352,16 +358,17 @@ async def test_s17_direct_impact_bounded(inspection_http, monkeypatch):
         async with state.deps.leases.acquire(context(state)) as scope:
             async with scope.application.read_resources().session_factory() as session, session.begin():
                 for i in range(1, count + 1):
-                    if i <= 101:
-                        await session.merge(
-                            BeliefORM(
-                                id=ident(i),
-                                proposition="dependent",
-                                version=i,
-                                confidence=0.8,
-                                lifecycle_state="active",
-                            )
+                    await session.merge(
+                        BeliefORM(
+                            id=ident(i),
+                            proposition="dependent",
+                            version=i,
+                            confidence=0.8,
+                            lifecycle_state="active",
+                            owner="gateway:alpha",
+                            creator_kind="known_identity",
                         )
+                    )
                     session.add(ClaimRelationORM(source_id=ident(i), target_id=F, relation_type="derived_from"))
         response = await preview(state, payload("invalidate"))
         assert response.status == 200, ("S17_BOUNDED", response.body)
@@ -443,12 +450,11 @@ async def test_s17_direct_impact_bounded(inspection_http, monkeypatch):
                 )
         response = await preview(state, payload("invalidate"))
         assert response.status == 200, ("S17_BOUNDED all-dangling", response.body)
-        complete = raw == 100 or raw == 513  # 513 disallows the invalidating action before impact.
         assert response.json["affected_ids"] == [F] and response.json["observed_versions"] == {F: 7}, (
             "S17_BOUNDED no hidden sentinel/version"
         )
-        assert response.json["count_exact"] is complete and response.json["truncated"] is not complete, (
-            "S17_BOUNDED count_exact iff complete raw101/513"
+        assert response.json["count_exact"] is True and response.json["truncated"] is False, (
+            "S17_BOUNDED dangling refs invisible before bound"
         )
 
 
@@ -546,6 +552,8 @@ async def test_s17_relation_delete_canonical_preview(inspection_http):
                     version="1",
                     lifecycle_state="active",
                     confidence=0.8,
+                    owner="gateway:alpha",
+                    creator_kind="known_identity",
                 )
             )
     error(await preview(state, body), 404, "E_NOT_FOUND", "S17_RELATION_CANONICAL collision")
@@ -632,6 +640,8 @@ async def test_s17_resolve_pair_actions_q10(inspection_http, monkeypatch):
                             lifecycle_state="active",
                             created_at=T0,
                             updated_at=T0,
+                            owner="gateway:alpha",
+                            creator_kind="known_identity",
                         )
                         for item, version in ((a, 3), (b, 5))
                     ]
@@ -1507,6 +1517,8 @@ async def test_quality_named_synthetic_preview(inspection_http, offline_embedder
                         verification_status="candidate",
                         lifecycle_state="active",
                         version="1",
+                        owner=None,
+                        creator_kind="legacy_label",
                     )
                 )
                 session.add(

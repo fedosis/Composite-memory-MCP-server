@@ -34,6 +34,11 @@
         "type": "string",
         "description": "Target entity for pathfinding",
         "default": ""
+      },
+      "all_owners": {
+        "type": "boolean",
+        "description": "Return rows from every owner partition (explicit all-owners read); default false",
+        "default": false
       }
     },
     "additionalProperties": false

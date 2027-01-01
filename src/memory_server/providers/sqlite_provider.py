@@ -35,6 +35,7 @@ from storage.repositories import (
     ReceiptRepository,
     RelationRepository,
     SkillRepository,
+    TagRepository,
 )
 from storage.sqlite_support import apply_sqlite_pragmas_async, install_busy_timeout_listener, validate_busy_timeout_ms
 
@@ -63,6 +64,8 @@ class FactRow:
     lifecycle_state: str
     confidence: float
     created_at: datetime
+    owner: str | None = None
+    creator_kind: str | None = None
 
 
 DiagnosticTable = Literal["facts", "beliefs", "decisions", "skills", "receipts"]
@@ -262,11 +265,9 @@ class SQLiteProvider:
                 "INSERT INTO facts_fts(rowid, subject, predicate, object) "
                 "VALUES (new.rowid, new.subject, new.predicate, new.object); END"
             )
-            if await self._fts_rebuild_required(
-                conn,
-                source_table="facts",
-                fts_table="facts_fts",
-            ):
+            if (await conn.exec_driver_sql("SELECT 1 FROM facts LIMIT 1")).first() and not (
+                await conn.exec_driver_sql("SELECT 1 FROM facts_fts_docsize LIMIT 1")
+            ).first():
                 await conn.exec_driver_sql("INSERT INTO facts_fts(facts_fts) VALUES ('rebuild')")
             # Create beliefs FTS5 virtual table
             await conn.exec_driver_sql(
@@ -393,22 +394,45 @@ class SQLiteProvider:
     @staticmethod
     def _record(kind: str, row: Any) -> dict[str, Any]:
         data = dict(row._mapping)
+        if kind in ("fact", "decision", "belief"):
+            data.pop("owner", None)
+            data.pop("creator_kind", None)
         data["memory_type"] = kind
         data["created_at"] = SQLiteProvider._utc(data["created_at"])
         data["updated_at"] = SQLiteProvider._utc(data["updated_at"])
         return data
 
-    async def read_memory(self, session: AsyncSession, memory_id: str, memory_type: str | None = None):
-        """Read raw storage columns; an untyped collision is a validation error."""
+    async def read_memory(
+        self,
+        session: AsyncSession,
+        memory_id: str,
+        memory_type: str | None = None,
+        *,
+        owner_scope: str | None = None,
+    ):
+        """Read raw storage columns; scoped reads hide skills and foreign rows."""
         from memory_server.application.memory_read_service import ReadRecord
         from memory_server.transports.http.errors import HttpError
 
+        if owner_scope is not None and (type(owner_scope) is not str or not owner_scope):
+            raise ValueError("invalid owner scope")
         tables = (("fact", "facts"), ("belief", "beliefs"), ("decision", "decisions"), ("skill", "skills"))
         hits: list[tuple[str, dict[str, Any]]] = []
         for kind, table in tables:
             if memory_type is not None and memory_type != kind:
                 continue
-            result = await session.execute(text(f"SELECT * FROM {table} WHERE id=:id LIMIT 1"), {"id": memory_id})
+            if owner_scope is not None and kind == "skill":
+                continue
+            sql = f"SELECT * FROM {table} WHERE id=:id LIMIT 1"
+            params: dict[str, Any] = {"id": memory_id}
+            if owner_scope is not None:
+                sql = (
+                    f"SELECT * FROM {table} WHERE id=:id AND "
+                    "((creator_kind = 'legacy_label' AND owner IS NULL) "
+                    "OR (creator_kind = 'known_identity' AND owner = :owner_scope)) LIMIT 1"
+                )
+                params["owner_scope"] = owner_scope
+            result = await session.execute(text(sql), params)
             row = result.first()
             if row is not None:
                 hits.append((kind, self._record(kind, row)))
@@ -419,6 +443,32 @@ class SQLiteProvider:
         kind, memory = hits[0]
         receipt = await self.read_receipt_metadata(session, memory_id, kind)
         return ReadRecord(memory=memory, memory_type=kind, receipt=receipt)
+
+    async def visible_memory_ids(
+        self,
+        session: AsyncSession,
+        ids: tuple[str, ...],
+        owner_scope: str,
+    ) -> frozenset[str]:
+        if type(owner_scope) is not str or not owner_scope:
+            raise ValueError("invalid owner scope")
+        if type(ids) is not tuple or len(ids) > 512:
+            raise ValueError("invalid memory ids")
+        if any(type(ident) is not str or not ident or len(ident) > 1024 for ident in ids):
+            raise ValueError("invalid memory ids")
+        if not ids:
+            return frozenset()
+        params: dict[str, Any] = {f"i{n}": ident for n, ident in enumerate(ids)}
+        params["owner_scope"] = owner_scope
+        names = ",".join(f":i{n}" for n in range(len(ids)))
+        clauses = [
+            f"SELECT id FROM {table} WHERE id IN ({names}) AND "
+            "((creator_kind = 'legacy_label' AND owner IS NULL) "
+            "OR (creator_kind = 'known_identity' AND owner = :owner_scope))"
+            for table in ("facts", "beliefs", "decisions")
+        ]
+        rows = await session.execute(text(" UNION ".join(clauses)), params)
+        return frozenset(row[0] for row in rows)
 
     def _key_clause(self, prefix: str, key: Any, op: str, *, kind: str | None = None) -> tuple[str, dict[str, Any]]:
         if key is None:
@@ -435,11 +485,21 @@ class SQLiteProvider:
             },
         )
 
-    async def read_memory_page(self, session: AsyncSession, query: Any, *, after: Any = None, upper: Any = None):
+    async def read_memory_page(
+        self,
+        session: AsyncSession,
+        query: Any,
+        *,
+        after: Any = None,
+        upper: Any = None,
+        owner_scope: str | None = None,
+    ):
         """Read a metadata-filtered UNION page, with a fixed creation-key upper bound."""
         from memory_server.application.memory_read_service import MemorySlice, ReadKey, ReadRecord
         from memory_server.transports.http.errors import HttpError
 
+        if owner_scope is not None and (type(owner_scope) is not str or not owner_scope):
+            raise ValueError("invalid owner scope")
         if type(query.limit) is not int or not 1 <= query.limit <= 200:
             raise HttpError("E_VALIDATION")
         conn = await session.connection()
@@ -455,7 +515,15 @@ class SQLiteProvider:
         for kind, table in tables:
             if allowed and kind not in allowed:
                 continue
+            if owner_scope is not None and kind == "skill":
+                continue
             clauses = ["1=1"]
+            if owner_scope is not None:
+                clauses.append(
+                    f"(({table}.creator_kind = 'legacy_label' AND {table}.owner IS NULL) "
+                    f"OR ({table}.creator_kind = 'known_identity' AND {table}.owner = :owner_scope))"
+                )
+                params["owner_scope"] = owner_scope
             if query.lifecycle_states:
                 placeholders = ",".join(":" + kind + "_ls" + str(i) for i in range(len(query.lifecycle_states)))
                 clauses.append(f"lifecycle_state IN ({placeholders})")
@@ -513,6 +581,9 @@ class SQLiteProvider:
             selects.append(
                 (kind, f"SELECT {fields}, {memory_type} AS memory_type FROM {table} WHERE {' AND '.join(clauses)}")
             )
+
+        if not selects:
+            return MemorySlice((), False, None)
 
         def build(bound):
             # Push both key predicates into EVERY arm, not just the last arm.
@@ -588,6 +659,7 @@ class SQLiteProvider:
         *,
         include_inactive: bool,
         active_indexed: bool = False,
+        owner_scope: str | None = None,
     ) -> tuple[FactRow, ...]:
         if (
             type(triples) is not tuple
@@ -595,23 +667,35 @@ class SQLiteProvider:
             or type(include_inactive) is not bool
             or type(active_indexed) is not bool
             or (active_indexed and include_inactive)
+            or (owner_scope is not None and (type(owner_scope) is not str or not owner_scope))
             or any(type(t) is not tuple or len(t) != 3 or any(type(v) is not str or not v for v in t) for t in triples)
         ):
             raise ValueError("invalid resolver input")
         triples = tuple(dict.fromkeys(triples))
         if not triples:
             return ()
-        columns = "id, subject, predicate, object, lifecycle_state, confidence, created_at"
+        columns = "id, subject, predicate, object, lifecycle_state, confidence, created_at, owner, creator_kind"
+
+        def owner_predicate(prefix: str = "") -> str:
+            if owner_scope is None:
+                return ""
+            return (
+                f" AND (({prefix}creator_kind = 'legacy_label' AND {prefix}owner IS NULL) "
+                f"OR ({prefix}creator_kind = 'known_identity' AND {prefix}owner = :owner_scope))"
+            )
+
         if active_indexed:
             keys = dict.fromkeys(fact_dedup_key(*triple) for triple in triples)
             params = {f"k{i}": key for i, key in enumerate(keys)}
             binds = ", ".join(f":{name}" for name in params)
+            if owner_scope is not None:
+                params["owner_scope"] = owner_scope
             rows = (
                 await session.execute(
                     text(
                         f"SELECT {columns} FROM facts INDEXED BY uq_facts_spo_active "
                         "WHERE lifecycle_state IN ('candidate', 'validated', 'active') "
-                        f"AND dedup_key IN ({binds}) ORDER BY created_at DESC, id ASC"
+                        f"AND dedup_key IN ({binds}){owner_predicate()} ORDER BY created_at DESC, id ASC"
                     ),
                     params,
                 )
@@ -623,6 +707,8 @@ class SQLiteProvider:
             for i, triple in enumerate(triples)
             for name, value in zip(("s", "p", "o"), triple, strict=True)
         }
+        if owner_scope is not None:
+            params["owner_scope"] = owner_scope
 
         def terms(prefix):
             return " OR ".join(
@@ -631,15 +717,16 @@ class SQLiteProvider:
             )
 
         active = "('candidate','validated','active')"
-        a = f"SELECT {columns} FROM facts WHERE ({terms('')}) AND lifecycle_state IN {active}"
+        a = f"SELECT {columns} FROM facts WHERE ({terms('')}) AND lifecycle_state IN {active}{owner_predicate()}"
         rows = list((await session.execute(text(a + " ORDER BY created_at DESC, id ASC"), params)).mappings())
         if include_inactive:
             b = (
                 f"SELECT {columns} FROM ("
                 "SELECT f.id, f.subject, f.predicate, f.object, f.lifecycle_state, f.confidence, f.created_at, "
+                "f.owner, f.creator_kind, "
                 "ROW_NUMBER() OVER (PARTITION BY f.subject, f.predicate, f.object "
                 "ORDER BY f.created_at DESC, f.id ASC) AS rn "
-                f"FROM facts f WHERE ({terms('f.')}) AND f.lifecycle_state NOT IN {active}"
+                f"FROM facts f WHERE ({terms('f.')}) AND f.lifecycle_state NOT IN {active}{owner_predicate('f.')}"
                 ") WHERE rn <= :k ORDER BY created_at DESC, id ASC"
             )
             rows.extend((await session.execute(text(b), {**params, "k": RESOLVER_INACTIVE_PER_TRIPLE})).mappings())
@@ -658,6 +745,8 @@ class SQLiteProvider:
             lifecycle_state=row["lifecycle_state"],
             confidence=row["confidence"],
             created_at=datetime.fromisoformat(self._utc(row["created_at"])),
+            owner=row["owner"],
+            creator_kind=row["creator_kind"],
         )
 
     async def read_fact_records(self, session: AsyncSession, ids: tuple[str, ...]):
@@ -690,14 +779,22 @@ class SQLiteProvider:
         memory_types: tuple[str, ...] = (),
         lifecycle_states: tuple[str, ...] = (),
         min_confidence: float | None = None,
+        owner_scope: str | None = None,
     ) -> list[Fact]:
         """Apply gateway metadata predicates in SQL, on the caller's session."""
         from sqlalchemy import text as sql_text
         from sqlalchemy.exc import OperationalError
 
+        if owner_scope is not None and (type(owner_scope) is not str or not owner_scope):
+            raise ValueError("invalid owner scope")
         if not memory_types and not lifecycle_states and min_confidence is None:
             repo = await self._get_fact_repo(session)
-            return await repo.search(text=text, limit=limit, lifecycle_state=None if include_inactive else "active")
+            return await repo.search(
+                text=text,
+                limit=limit,
+                lifecycle_state=None if include_inactive else "active",
+                owner_scope=owner_scope,
+            )
         if memory_types and "fact" not in memory_types:
             return []
         clauses = []
@@ -711,6 +808,12 @@ class SQLiteProvider:
         if min_confidence is not None:
             clauses.append("f.confidence >= :min_confidence")
             params["min_confidence"] = min_confidence
+        if owner_scope is not None:
+            clauses.append(
+                "((f.creator_kind = 'legacy_label' AND f.owner IS NULL) "
+                "OR (f.creator_kind = 'known_identity' AND f.owner = :owner_scope))"
+            )
+            params["owner_scope"] = owner_scope
         terms = [f'"{term.replace(chr(34), chr(34) * 2)}"*' for term in text.strip().split()]
         params["query"] = " AND ".join(terms)
         where = " AND ".join(clauses) or "1=1"
@@ -1064,22 +1167,34 @@ class SQLiteProvider:
         self._diagnostics_require(session, work)
         if type(limit) is not int or not 1 <= limit <= 100 or not isinstance(min_confidence, (int, float)):
             raise ValueError("invalid reflection bounds")
+        topic_id = None
+        if topic:
+            resolution = await TagRepository(session).resolve(topic)
+            if resolution.status == "ambiguous":
+                candidates = json.dumps([c.as_dict() for c in resolution.candidates], sort_keys=True)
+                raise ValueError("E_TAG_AMBIGUOUS: " + topic + ": candidates=" + candidates)
+            topic_id = resolution.tag.id if resolution.status == "match" and resolution.tag is not None else None
         result = await session.execute(
             text(
                 """SELECT id,proposition,confidence,source,creator,source_ids,tags,created_at,updated_at,
                 last_reinforced_at,version,verification_status,lifecycle_state FROM beliefs
-                WHERE confidence>=:confidence AND (:topic IS NULL OR EXISTS(
-                SELECT 1 FROM json_each(CASE WHEN json_valid(tags) THEN tags ELSE '[]' END) j
-                WHERE j.type='text' AND j.value=:topic)) ORDER BY id LIMIT :limit"""
+                WHERE confidence>=:confidence AND (:topic IS NULL OR (
+                  EXISTS (SELECT 1 FROM belief_tags bt WHERE bt.belief_id = beliefs.id AND bt.tag_id = :topic_id)
+                  OR (NOT EXISTS (SELECT 1 FROM belief_tags bt2 WHERE bt2.belief_id = beliefs.id)
+                      AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(tags) THEN tags ELSE '[]' END) j
+                                  WHERE j.type='text' AND j.value=:topic))))
+                ORDER BY id LIMIT :limit"""
             ),
-            {"confidence": float(min_confidence), "topic": topic or None, "limit": limit + 1},
+            {"confidence": float(min_confidence), "topic": topic or None, "topic_id": topic_id, "limit": limit + 1},
         )
         rows = result.mappings().all()
+        selected = rows[:limit]
+        names = await TagRepository(session).load_tag_names([row["id"] for row in selected]) if selected else {}
         beliefs = []
-        for row in rows[:limit]:
+        for row in selected:
             values = dict(row)
             values["source_ids"] = json.loads(values["source_ids"] or "[]")
-            values["tags"] = json.loads(values["tags"] or "[]")
+            values["tags"] = names.get(values["id"]) or json.loads(values["tags"] or "[]")
             beliefs.append(Belief.model_validate(values))
         work.check()
         return BeliefWindow(tuple(beliefs), len(rows) > limit)
@@ -1125,13 +1240,16 @@ class SQLiteProvider:
         limit: int = 50,
         include_inactive: bool = False,
         lifecycle_state: Optional[str] = None,
+        *,
+        owner_scope: str | None = None,
+        tags: list[str] | None = None,
     ) -> list[Fact]:
         async with await self._get_session() as session:
             repo = await self._get_fact_repo(session)
             effective_state = lifecycle_state
             if effective_state is None and not include_inactive:
                 effective_state = "active"
-            return await repo.search(
+            kwargs = dict(
                 subject=subject,
                 predicate=predicate,
                 object=object,
@@ -1141,7 +1259,11 @@ class SQLiteProvider:
                 max_confidence=max_confidence,
                 lifecycle_state=effective_state,
                 limit=limit,
+                owner_scope=owner_scope,
             )
+            if tags:
+                kwargs["tags"] = list(tags)
+            return await repo.search(**kwargs)
 
     async def update_fact(self, fact_id: str, **kwargs: Any) -> Optional[Fact]:
         async with await self._get_session() as session:
@@ -1191,12 +1313,26 @@ class SQLiteProvider:
         source: Optional[str] = None,
         text: Optional[str] = None,
         limit: int = 50,
+        *,
+        owner_scope: str | None = None,
+        active_only: bool = False,
+        tags: list[str] | None = None,
     ) -> list[Decision]:
         async with await self._get_session() as session:
             repo = await self._get_decision_repo(session)
-            return await repo.search(
-                context=context, choice=choice, reason=reason, source=source, text=text, limit=limit
+            kwargs = dict(
+                context=context,
+                choice=choice,
+                reason=reason,
+                source=source,
+                text=text,
+                limit=limit,
+                owner_scope=owner_scope,
+                active_only=active_only,
             )
+            if tags:
+                kwargs["tags"] = list(tags)
+            return await repo.search(**kwargs)
 
     async def delete_decision(self, decision_id: str) -> bool:
         async with await self._get_session() as session:
@@ -1461,6 +1597,8 @@ class SQLiteProvider:
         source_id: Optional[str] = None,
         limit: int = 10,
         include_inactive: bool = False,
+        *,
+        owner_scope: str | None = None,
     ) -> list[Belief]:
         """Search beliefs with various filters."""
         async with await self._get_session() as session:
@@ -1477,6 +1615,7 @@ class SQLiteProvider:
                 creator=creator,
                 source_id=source_id,
                 limit=limit,
+                owner_scope=owner_scope,
             )
 
     async def update_belief_confidence(self, belief_id: str, new_confidence: float) -> Optional[Belief]:
@@ -1561,6 +1700,7 @@ class SQLiteProvider:
         evidence_list: Optional[list["Evidence"]] = None,
         relation_entries: Optional[list[dict[str, Any]]] = None,
         transaction_callback: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
+        belief_tag_ids: Optional[list[str]] = None,
     ) -> None:
         """Create memory records in a single transaction.
 
@@ -1583,6 +1723,8 @@ class SQLiteProvider:
             if belief is not None:
                 belief_repo = await self._get_belief_repo(session)
                 await belief_repo.create(belief)
+                if belief_tag_ids:
+                    await TagRepository(session).set_membership(belief.id, belief_tag_ids)
                 if evidence_list:
                     ev_repo = await self._get_evidence_repo(session)
                     for ev in evidence_list:

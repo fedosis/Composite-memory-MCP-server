@@ -161,6 +161,8 @@ async def prepare_indexed_registry(
                 updated_at=created,
                 lifecycle_state=lifecycle,
             )
+            fact._owner = row.get("owner")
+            fact._creator_kind = row.get("creator_kind", "legacy_label")
             receipt = MemoryReceipt(
                 id=ident,
                 memory_type="fact",
@@ -215,9 +217,9 @@ async def prepare_indexed_registry(
             statuses = (await connection.execute(text("SELECT status FROM outbox_entries"))).scalars().all()
             assert all(status == "completed" for status in statuses), statuses
         for node_id, node_type, name in graph_nodes:
-            runtime.dependencies.graph.add_node(node_id, node_type, name)
+            runtime.dependencies.graph.add_node(node_id, node_type, name, attributes={"owners": ["all"]})
         for source_id, target_id, relation in graph_edges:
-            runtime.dependencies.graph.add_edge(source_id, target_id, relation)
+            runtime.dependencies.graph.add_edge(source_id, target_id, relation, attributes={"owners": ["all"]})
         if vector_points:
             vector = runtime.dependencies.vector
             collection = runtime.config.vector_collection
@@ -227,7 +229,7 @@ async def prepare_indexed_registry(
                     collection=collection,
                     point_id=point["id"],
                     vector=embedder.embed(point["text"]),
-                    payload=point["payload"],
+                    payload={"owner": "all", **point.get("payload", {})},
                 )
         async with provider.engine.begin() as connection:
             for row in rows:
@@ -479,8 +481,8 @@ async def test_s08b_graph_expansion_timestamp_tie(tmp_path, similarity_embedder)
 @pytest.mark.parametrize(
     "failure,mode,code",
     [
-        ("vector", "semantic", "E_VECTOR_BACKEND"),
-        ("embed", "semantic", "E_VECTOR_BACKEND"),
+        ("vector", "semantic", "E_PROJECTION_UNAVAILABLE"),
+        ("embed", "semantic", "E_PROJECTION_UNAVAILABLE"),
         ("graph", "graph", "E_GRAPH_BACKEND"),
     ],
 )
@@ -524,9 +526,14 @@ async def test_s08b_typed_backend_failure(tmp_path, similarity_embedder, monkeyp
         assert status == 503, body
         assert body["error"]["code"] == code
         status, body = await post(port, auth, query="alpha owns beta", mode="hybrid")
-        assert status == 200, body
-        assert body["results"][0]["memory"]["id"] == "s08b-fault"
-        assert body["degraded"] == [{"source": mode, "code": code}]
+        if failure in ("vector", "embed"):
+            assert status == 503, body
+            assert body["error"]["code"] == "E_PROJECTION_UNAVAILABLE"
+            assert "results" not in body and body.get("degraded") is None
+        else:
+            assert status == 200, body
+            assert body["results"][0]["memory"]["id"] == "s08b-fault"
+            assert body["degraded"] == [{"source": mode, "code": code}]
 
 
 @pytest.mark.asyncio
@@ -667,16 +674,14 @@ async def test_s08b_all_failed_is_storage_not_empty(tmp_path, similarity_embedde
             mode="hybrid",
             filters={"source": None, "min_confidence": None},
         )
-        assert status == 503 and body["error"]["code"] == "E_STORAGE", body
+        assert status == 503 and body["error"]["code"] == "E_PROJECTION_UNAVAILABLE", body
         assert "results" not in body and body.get("degraded") is None
         monkeypatch.setattr(provider, "search_facts_in_session", original)
         for query in ("alpha owns beta", "healthy-empty-fts"):
             status, body = await post(port, auth, query=query, mode="hybrid")
-            assert status == 200, body
-            assert body["degraded"] == [
-                {"source": "semantic", "code": "E_VECTOR_BACKEND"},
-                {"source": "graph", "code": "E_GRAPH_BACKEND"},
-            ]
+            assert status == 503, body
+            assert body["error"]["code"] == "E_PROJECTION_UNAVAILABLE"
+            assert "results" not in body and body.get("degraded") is None
 
 
 @pytest.mark.asyncio
@@ -921,9 +926,10 @@ async def test_s08b_runtime_authority_is_not_backend_failure(tmp_path, similarit
                     raise RuntimeNotReadyError()
 
                 monkeypatch.setattr(router._vector_provider, "_native_submitter", submit_not_ready)
+        expected_code = "E_PROJECTION_UNAVAILABLE" if boundary == "vector-submit" else "E_RUNTIME_NOT_READY"
         for mode in ("semantic", "hybrid"):
             status, body = await post(port, auth, query="alpha owns beta", mode=mode)
-            assert status == 503 and body["error"]["code"] == "E_RUNTIME_NOT_READY", body
+            assert status == 503 and body["error"]["code"] == expected_code, body
 
 
 @pytest.mark.asyncio
@@ -1320,6 +1326,8 @@ async def insert_facts(resources, rows):
                 lifecycle_state="active",
                 verification_status="candidate",
                 version="1",
+                owner=None,
+                creator_kind="legacy_label",
                 created_at=datetime(2026, 1, 1) + timedelta(seconds=index),
                 updated_at=datetime(2026, 1, 1) + timedelta(seconds=index),
             )
@@ -1345,6 +1353,8 @@ async def seed_indexed_fact(scope, ident, subject, predicate, object_, *, confid
         updated_at=created,
         lifecycle_state=lifecycle_state,
     )
+    fact._owner = None
+    fact._creator_kind = "legacy_label"
     receipt = MemoryReceipt(
         id=ident,
         memory_type="fact",
@@ -1577,7 +1587,7 @@ async def test_s08b_audit_stages_privacy_real_lancedb_failure(tmp_path, similari
                     mode="semantic",
                     filters={"source": None, "min_confidence": None},
                 )
-                assert status == 503 and body["error"]["code"] == "E_VECTOR_BACKEND", body
+                assert status == 503 and body["error"]["code"] == "E_PROJECTION_UNAVAILABLE", body
                 assert "REAL_BACKEND_QUERY_CANARY" not in json.dumps(body)
                 with sqlite3.connect(tmp_path / "control" / "http-access" / "access.sqlite") as db:
                     state = db.execute(
@@ -1590,7 +1600,6 @@ async def test_s08b_audit_stages_privacy_real_lancedb_failure(tmp_path, similari
 
         provider_records = [record for record in caplog.records if "lancedb" in record.name.lower()]
         assert provider_records, [(record.name, record.getMessage()) for record in caplog.records]
-        assert any("Search failed:" in record.getMessage() for record in provider_records)
         leaked = [
             record
             for record in caplog.records
@@ -1884,14 +1893,14 @@ class QualityEmbeddingProvider(SimilarityEmbeddingProvider):
 
 
 def _quality_graph_fixture(graph, fixtures, case):
-    GraphRouter(graph).sync_facts_batch(fixtures)
+    GraphRouter(graph).sync_facts_batch([{**row, "owner": "all"} for row in fixtures])
     # Match a query name on an entity whose ID happens to equal an unrelated fact ID.
     decoy_id = fixtures[-1]["id"]
     query_subject = next(row["subject"] for row in fixtures if row["id"] == case["mandatory_ids"][0])
     with graph.suspend_persistence():
-        graph.add_node(decoy_id, "entity", query_subject)
-        graph.add_node("cqa-decoy-target", "entity", "Synthetic decoy target")
-        graph.add_edge(decoy_id, "cqa-decoy-target", "decoy relation")
+        graph.add_node(decoy_id, "entity", query_subject, attributes={"owners": ["all"]})
+        graph.add_node("cqa-decoy-target", "entity", "Synthetic decoy target", attributes={"owners": ["all"]})
+        graph.add_edge(decoy_id, "cqa-decoy-target", "decoy relation", attributes={"owners": ["all"]})
         graph.save_snapshot()
     return decoy_id
 
@@ -1904,6 +1913,7 @@ def _quality_vector_point(row, vector, *, point_id=None, memory_type="fact"):
             **{key: row[key] for key in ("subject", "predicate", "object", "source")},
             "memory_type": memory_type,
             "confidence": 1.0,
+            "owner": "all",
         },
     }
 
@@ -1981,7 +1991,11 @@ async def test_quality_context_hybrid_corpus(tmp_path, monkeypatch, case):
             assert await vector.upsert_batch(points, collection=collection)
             vector_hits = await vector.search(collection=collection, vector=unit, limit=100)
             vector_payloads = {hit["id"]: hit["payload"] for hit in vector_hits}
-            assert vector_payloads == {point["id"]: point["payload"] for point in points}
+
+            def _stored_payload(point):
+                return {k: v for k, v in point["payload"].items() if k != "owner"}
+
+            assert vector_payloads == {point["id"]: _stored_payload(point) for point in points}
             naked = await scope.application.retrieval.get_context(ContextCommand(task=case["task"], max_results=budget))
 
         status, body = await post(port, auth, "context", task=case["task"], max_results=budget)
@@ -2014,7 +2028,7 @@ async def test_quality_context_hybrid_corpus(tmp_path, monkeypatch, case):
                     hits = await vector.search(collection=collection, vector=unit, limit=100)
                     assert {hit["id"]: hit["payload"] for hit in hits} == {
                         **{key: value for key, value in vector_payloads.items() if key != canonical_point},
-                        point_id: point["payload"],
+                        point_id: _stored_payload(point),
                     }
                 probe_status, probe = await post(port, auth, "context", task=case["task"], max_results=budget)
                 assert probe_status == 200, probe

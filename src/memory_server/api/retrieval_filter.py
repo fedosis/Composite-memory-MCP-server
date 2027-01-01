@@ -8,12 +8,21 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
-from memory_server.projection_rebuild import deterministic_vector_id
-
 RANK_ID_KEYS = ("vector_id", "id", "fact_id")
 
 
+def response_row(model: Any, *, include_owner: bool) -> dict[str, Any]:
+    """Serialize a read model; expose the owner partition only for scoped/all-owners reads."""
+    item = model.model_dump(mode="json")
+    if include_owner:
+        item["owner"] = getattr(model, "_owner", None)
+        item["creator_kind"] = getattr(model, "_creator_kind", None)
+    return item
+
+
 def retired_vector_ids(non_active: Iterable[str]) -> set[str]:
+    from memory_server.projection_rebuild import deterministic_vector_id
+
     ids = set(non_active)
     return {deterministic_vector_id("fact", i) for i in ids} | {
         deterministic_vector_id("belief", i) for i in ids

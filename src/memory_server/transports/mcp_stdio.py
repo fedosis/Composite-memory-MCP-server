@@ -10,17 +10,21 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import importlib
 import inspect
 import json
 import logging
 import os
+import re
 import uuid
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent
 from storage.outbox_worker import OutboxWorker
 
 from memory_server.api.add_relation import add_relation as add_relation_fn
@@ -31,6 +35,7 @@ from memory_server.api.retrieval_filter import (
     load_retired,
     rebuild_route_payload,
     rebuild_semantic_payload,
+    response_row,
 )
 from memory_server.api.search import search as search_fn
 from memory_server.application.application import MemoryApplication
@@ -38,6 +43,7 @@ from memory_server.application.contracts import (
     AuditCommand,
     BeliefPolicy,
     ContextCommand,
+    DirectCallerIdentity,
     GraphPolicy,
     GraphSearchCommand,
     MemoryPolicy,
@@ -57,13 +63,15 @@ from memory_server.paths import (
     serialize_layout_redacted,
     validate_write_target,
 )
+from memory_server.providers.embedding_provider import SentenceTransformerEmbeddingProvider
 from memory_server.providers.graph_provider import SimpleGraph
 from memory_server.providers.sqlite_provider import SQLiteProvider
 from memory_server.router.graph_router import GraphRouter
 from memory_server.runtime.dependencies import RuntimeDependencies
 from memory_server.runtime.errors import RuntimeNotReadyError
+from memory_server.runtime.local_vector import RuntimeLanceDBProvider
 from memory_server.runtime.runtime import ShutdownReport
-from memory_server.runtime.runtime_factory import RuntimeFactory
+from memory_server.runtime.runtime_factory import RuntimeFactory, build_vector
 from memory_server.services.ingestion_service import reinforce_belief_item
 from memory_server.services.lifecycle_service import (
     LifecycleService,
@@ -133,6 +141,7 @@ class MCPComposition:
         self.app: MemoryApplication | None = None
         self.routers: dict[str, Any] = {}
         self.worker_task: asyncio.Task | None = None
+        self._embedding_import_task: asyncio.Task[None] | None = None
 
     @classmethod
     def create(cls) -> "MCPComposition":
@@ -154,6 +163,7 @@ class MCPComposition:
             layout,
             settings=settings,
             dependencies=RuntimeDependencies(hooks=hooks, report_factory=_mcp_shutdown_report),
+            overrides={"vector": lambda runtime: build_vector(runtime, lazy_local=True)},
         )
         factory.runtime.preflight()
         return cls(
@@ -248,6 +258,38 @@ class MCPComposition:
         if worker is not None:
             self.worker_task = self.runtime.spawn_owned_task(worker.run, kind="mcp-worker-parent")
             self.runtime.dependencies.hooks.worker_task = self.worker_task
+
+    async def prepare_embedding_import(self) -> None:
+        """Share one runtime-owned prewarm before writes can queue embedding work."""
+        if self.worker_task is None or not isinstance(
+            self.runtime.dependencies.embedder, SentenceTransformerEmbeddingProvider
+        ):
+            return
+        if self._embedding_import_task is None:
+            self._embedding_import_task = self.runtime.spawn_owned_task(
+                self._import_embedding_backend, kind="mcp-embedding-prewarm"
+            )
+        await asyncio.shield(self._embedding_import_task)
+
+    async def _import_embedding_backend(self) -> None:
+        handle = await self.runtime.submit_native(
+            importlib.import_module, "sentence_transformers", kind="mcp-embedding-import"
+        )
+        try:
+            await handle.result()
+        except ImportError:
+            logger.warning("SentenceTransformer pre-import failed; lazy error/retry path remains enabled")
+
+        if isinstance(self.runtime.dependencies.vector, RuntimeLanceDBProvider):
+            # First-write prewarm, so the first vector flush can run during EOF
+            # without having to import the backend in the shutdown window.
+            handle = await self.runtime.submit_native(
+                importlib.import_module, "lancedb", kind="mcp-vector-import"
+            )
+            try:
+                await handle.result()
+            except Exception:
+                logger.warning("LanceDB pre-import failed; normal vector retry remains enabled")
 
     async def close(self) -> Any:
         return await self.runtime.close()
@@ -353,6 +395,9 @@ def __getattr__(name: str) -> Any:
 
 
 PROJECTION_MIGRATION_HINT = "Run `memory-server migrate-profile-storage` to rebuild unavailable projections."
+OWNER_SCOPED_GRAPH_PROJECTION_ERROR = (
+    "E_PROJECTION_UNAVAILABLE: owner-scoped graph projection unavailable"
+)
 
 
 def _projection_error(exc: BaseException) -> str | None:
@@ -477,7 +522,45 @@ async def lifespan(server: FastMCP):
                 _active_composition = None
 
 
-mcp = FastMCP("CompositeMemoryServer", lifespan=lifespan)
+_ID_REQUIRED = (
+    "CMMS_CLIENT_ID_REQUIRED: configure memory-server serve --client-id <id> "
+    "(1–64 lowercase ASCII letters/digits, dot, underscore or hyphen; start with a letter/digit; all is reserved)."
+)
+_request_identity: ContextVar[DirectCallerIdentity | None] = ContextVar("direct_caller_identity", default=None)
+
+
+class _DirectMCP(FastMCP):
+    def __init__(self, identity: DirectCallerIdentity | None = None):
+        self.__identity = identity
+        super().__init__("CompositeMemoryServer", lifespan=lifespan)
+
+    @property
+    def caller_identity(self) -> DirectCallerIdentity | None:
+        return self.__identity
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        identity = self.caller_identity
+        if identity is None:
+            if any(tool.name == name for tool in await self.list_tools()):
+                return CallToolResult(isError=True, content=[TextContent(type="text", text=_ID_REQUIRED)])
+            return await super().call_tool(name, arguments)
+        token = _request_identity.set(identity)
+        try:
+            return await super().call_tool(name, arguments)
+        finally:
+            _request_identity.reset(token)
+
+
+mcp = _DirectMCP()
+_tool_recipes: list[tuple[dict[str, Any], Callable[..., Any]]] = []
+
+
+def _register_tool(**options: Any):
+    def register(fn: Callable[..., Any]):
+        _tool_recipes.append((options, fn))
+        return mcp.tool(**options)(fn)
+
+    return register
 
 
 async def _get_provider() -> SQLiteProvider:
@@ -545,6 +628,45 @@ async def _get_hybrid_router() -> HybridRouter:
     return await _runtime_or_raise().get_hybrid_router()
 
 
+def _parse_tags_argument(raw: str) -> list[str]:
+    try:
+        parsed = json.loads(raw) if raw else []
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ValueError("E_TAG_INVALID: tags must be a JSON array of strings") from exc
+    if not isinstance(parsed, list) or any(not isinstance(tag, str) for tag in parsed):
+        raise ValueError("E_TAG_INVALID: tags must be a JSON array of strings")
+    return parsed
+
+
+async def _attach_display_tags(provider, *, facts=None, decisions=None) -> None:
+    facts = facts or []
+    decisions = decisions or []
+    if not facts and not decisions:
+        return
+    if not callable(getattr(provider, "_get_session", None)):
+        return  # fake-provider safety
+    fact_ids = [r["id"] for r in facts if isinstance(r, dict) and isinstance(r.get("id"), str)]
+    decision_ids = [
+        r["id"] for r in decisions if isinstance(r, dict) and isinstance(r.get("id"), str)
+    ]
+    if not fact_ids and not decision_ids:
+        return
+    from storage.repositories.tag_repo import TagRepository
+
+    async with await provider._get_session() as session:
+        repo = TagRepository(session)
+        fact_names = await repo.load_fact_tag_names(fact_ids) if fact_ids else {}
+        decision_names = await repo.load_decision_tag_names(decision_ids) if decision_ids else {}
+    for row in facts:
+        names = fact_names.get(row.get("id"))
+        if names:
+            row["tags"] = list(names)
+    for row in decisions:
+        names = decision_names.get(row.get("id"))
+        if names:
+            row["tags"] = list(names)
+
+
 def _find_exact_match(beliefs: list, proposition: str):
     norm = proposition.strip().lower()
     for b in beliefs:
@@ -553,7 +675,7 @@ def _find_exact_match(beliefs: list, proposition: str):
     return None
 
 
-@mcp.tool()
+@_register_tool()
 @_runtime_admitted
 def ping() -> str:
     """Connectivity check — returns OK if server is alive"""
@@ -562,7 +684,7 @@ def ping() -> str:
         return json.dumps({"status": "ok"})
 
 
-@mcp.tool(name="search")
+@_register_tool(name="search")
 @_runtime_admitted
 async def search_tool(
     query: str = "",
@@ -570,6 +692,8 @@ async def search_tool(
     predicate: str = "",
     limit: int = get_settings().search_default_limit,
     include_inactive: bool = False,
+    all_owners: bool = False,
+    tags: str = "",
 ) -> str:
     """Search stored facts by keyword text with optional filters.
 
@@ -581,24 +705,35 @@ async def search_tool(
     """
     collector = get_collector()
     with collector.tool_call("search") as _ctx:
+        parsed_tags = _parse_tags_argument(tags)
         provider = await _get_provider()
-        result = await search_fn(
-            provider,
-            query=query,
-            subject=subject if subject else None,
-            predicate=predicate if predicate else None,
-            limit=limit,
-            include_inactive=include_inactive,
-        )
+        identity = _request_identity.get()
+        owner_scope = identity.canonical if identity is not None and not all_owners else None
+        kwargs = {
+            "query": query,
+            "subject": subject if subject else None,
+            "predicate": predicate if predicate else None,
+            "limit": limit,
+            "include_inactive": include_inactive,
+            "owner_scope": owner_scope,
+            "all_owners": all_owners,
+        }
+        if parsed_tags:
+            kwargs["tags"] = parsed_tags
+        result = await search_fn(provider, **kwargs)
+        if result.get("results"):
+            await _attach_display_tags(provider, facts=result["results"])
         return json.dumps(result)
 
 
-@mcp.tool(name="get_context")
+@_register_tool(name="get_context")
 @_runtime_admitted
 async def get_context_tool(
     task: str,
     subject: str = "",
     max_results: int = get_settings().context_default_limit,
+    all_owners: bool = False,
+    tags: str = "",
 ) -> str:
     """Retrieve structured context about a task.
 
@@ -609,16 +744,30 @@ async def get_context_tool(
     """
     collector = get_collector()
     with collector.tool_call("get_context") as _ctx:
+        parsed_tags = _parse_tags_argument(tags)
         app = _runtime_or_raise().app
         if app is None:
             raise RuntimeNotReadyError()
         result = await app.retrieval.get_context(
-            ContextCommand(task=task, subject=subject or None, max_results=max_results),
+            ContextCommand(
+                task=task,
+                subject=subject or None,
+                max_results=max_results,
+                caller_identity=_request_identity.get(),
+                all_owners=all_owners,
+                tags=parsed_tags if parsed_tags else None,
+            ),
         )
+        if result.get("facts") or result.get("decisions"):
+            await _attach_display_tags(
+                await _get_provider(),
+                facts=result.get("facts", []),
+                decisions=result.get("decisions", []),
+            )
         return json.dumps(result)
 
 
-@mcp.tool(name="remember")
+@_register_tool(name="remember")
 @_runtime_admitted
 async def remember_tool(
     subject: str,
@@ -626,6 +775,7 @@ async def remember_tool(
     object: str,
     confidence: float = 1.0,
     source: str = "user",
+    tags: str = "[]",
 ) -> str:
     """Store a fact and generate a provenance receipt.
 
@@ -642,6 +792,8 @@ async def remember_tool(
     """
     collector = get_collector()
     with collector.tool_call("remember") as _ctx:
+        parsed_tags = _parse_tags_argument(tags)
+        await _runtime_or_raise().prepare_embedding_import()
         provider = await _get_provider()
         remember_kwargs = {
             "subject": subject,
@@ -649,7 +801,10 @@ async def remember_tool(
             "object": object,
             "confidence": confidence,
             "source": source,
+            "caller_identity": _request_identity.get(),
         }
+        if parsed_tags:
+            remember_kwargs["tags"] = parsed_tags
         try:
             graph_router = await _get_graph_router()
         except RuntimeError as exc:
@@ -669,13 +824,14 @@ async def remember_tool(
         return json.dumps(serialized)
 
 
-@mcp.tool(name="learn")
+@_register_tool(name="learn")
 @_runtime_admitted
 async def learn_tool(
     text: str,
     source: str = "user",
     extract_beliefs: bool = False,
     min_belief_confidence: float = get_settings().min_belief_confidence,
+    tags: str = "[]",
 ) -> str:
     """Extract and store facts, decisions, skills, and optionally beliefs from text.
 
@@ -695,14 +851,20 @@ async def learn_tool(
     """
     collector = get_collector()
     with collector.tool_call("learn") as _ctx:
+        parsed_tags = _parse_tags_argument(tags)
+        await _runtime_or_raise().prepare_embedding_import()
         provider = await _get_provider()
-        result = await learn_fn(
-            provider=provider,
-            text=text,
-            source=source,
-            extract_beliefs=extract_beliefs,
-            min_belief_confidence=min_belief_confidence,
-        )
+        learn_kwargs = {
+            "provider": provider,
+            "text": text,
+            "source": source,
+            "extract_beliefs": extract_beliefs,
+            "min_belief_confidence": min_belief_confidence,
+            "caller_identity": _request_identity.get(),
+        }
+        if parsed_tags:
+            learn_kwargs["tags"] = parsed_tags
+        result = await learn_fn(**learn_kwargs)
 
         return json.dumps(result)
 
@@ -720,7 +882,7 @@ def _serialize_route_result(result: dict) -> str:
     return serialize_route_result(result)
 
 
-@mcp.tool(name="semantic_search")
+@_register_tool(name="semantic_search")
 @_stable_projection_errors
 @_runtime_admitted
 async def semantic_search_tool(
@@ -728,6 +890,7 @@ async def semantic_search_tool(
     top_k: int = get_settings().semantic_top_k,
     score_threshold: float = get_settings().semantic_score_threshold,
     include_inactive: bool = False,
+    all_owners: bool = False,
 ) -> str:
     """Semantic search — embed a query and find similar facts via vector similarity.
 
@@ -742,18 +905,22 @@ async def semantic_search_tool(
     """
     collector = get_collector()
     with collector.tool_call("semantic_search") as _ctx:
+        identity = _request_identity.get()
+        # all_owners=True without identity is a harmless no-op (legacy unfiltered read).
+        owner_scope = identity.canonical if identity is not None and not all_owners else None
         router = await _get_router()
         results = await router.route(
             query=query,
             top_k=top_k,
             score_threshold=score_threshold,
+            owner_scope=owner_scope,
         )
         retired = set() if include_inactive else await load_retired(await _get_provider())
         results = rebuild_semantic_payload(results, retired, include_inactive)
         return _serialize_route_result(results)
 
 
-@mcp.tool(name="graph_search")
+@_register_tool(name="graph_search")
 @_preserve_graph_schema_name
 @_stable_projection_errors
 @_runtime_admitted
@@ -763,6 +930,7 @@ async def graph_search_tool(
     source_id: str = "",
     target_id: str = "",
     relation_type: str = "",
+    all_owners: bool = False,
 ) -> str:
     """Search the knowledge graph for entities and relations.
 
@@ -781,6 +949,9 @@ async def graph_search_tool(
     """
     collector = get_collector()
     with collector.tool_call("graph_search") as _ctx:
+        identity = _request_identity.get()
+        # all_owners=True without identity is a harmless no-op (legacy unfiltered read).
+        owner_scope = identity.canonical if identity is not None and not all_owners else None
         application = _runtime_or_raise().app
         if application is None:
             raise RuntimeNotReadyError()
@@ -791,7 +962,7 @@ async def graph_search_tool(
             target_id=target_id,
             relation_type=relation_type,
         )
-        result = await application.graph.search(command)
+        result = await application.graph.search(command, owner_scope=owner_scope)
         return json.dumps(result)
 
 
@@ -799,7 +970,7 @@ async def graph_search_tool(
 graph_search_fn = graph_search_tool
 
 
-@mcp.tool(name="add_relation")
+@_register_tool(name="add_relation")
 @_stable_projection_errors
 @_runtime_admitted
 async def add_relation_tool(
@@ -822,7 +993,7 @@ async def add_relation_tool(
         return json.dumps(result)
 
 
-@mcp.tool(name="invalidate")
+@_register_tool(name="invalidate")
 @_stable_projection_errors
 @_runtime_admitted
 async def invalidate_tool(
@@ -852,7 +1023,7 @@ async def invalidate_tool(
         return json.dumps(result)
 
 
-@mcp.tool(name="route")
+@_register_tool(name="route")
 @_stable_projection_errors
 @_runtime_admitted
 async def route_tool(
@@ -860,6 +1031,7 @@ async def route_tool(
     top_k: int = get_settings().semantic_top_k,
     score_threshold: float = get_settings().semantic_score_threshold,
     include_inactive: bool = False,
+    all_owners: bool = False,
 ) -> str:
     """Route a query through the 4-stage hybrid router (rules -> embeddings -> graph -> LLM).
 
@@ -873,11 +1045,15 @@ async def route_tool(
     """
     collector = get_collector()
     with collector.tool_call("route") as _ctx:
+        identity = _request_identity.get()
+        # all_owners=True without identity is a harmless no-op (legacy unfiltered read).
+        owner_scope = identity.canonical if identity is not None and not all_owners else None
         router = await _get_hybrid_router()
         result = await router.route(
             query=query,
             top_k=top_k,
             score_threshold=score_threshold,
+            owner_scope=owner_scope,
         )
         retired = set() if include_inactive else await load_retired(await _get_provider())
         result = rebuild_semantic_payload(result, retired, include_inactive)
@@ -891,7 +1067,7 @@ async def route_tool(
         return _serialize_route_result(result)
 
 
-@mcp.tool(name="audit")
+@_register_tool(name="audit")
 @_stable_projection_errors
 @_runtime_admitted
 async def audit_tool(
@@ -918,7 +1094,7 @@ async def audit_tool(
         return json.dumps(report)
 
 
-@mcp.tool(name="metrics")
+@_register_tool(name="metrics")
 @_runtime_admitted
 async def metrics_tool() -> str:
     """Return a Prometheus-formatted snapshot of all observability metrics."""
@@ -927,7 +1103,7 @@ async def metrics_tool() -> str:
     return generate_latest().decode("utf-8")
 
 
-@mcp.tool(name="set_belief")
+@_register_tool(name="set_belief")
 @_stable_projection_errors
 @_runtime_admitted
 async def set_belief_tool(
@@ -957,9 +1133,34 @@ async def set_belief_tool(
 
         # Parse JSON params
         parsed_sources = json.loads(sources) if sources else []
-        parsed_tags = json.loads(tags) if tags else []
+        try:
+            parsed_tags = json.loads(tags) if tags else []
+        except json.JSONDecodeError as exc:
+            raise ValueError("E_TAG_INVALID: tags must be a JSON array of strings") from exc
+        if not isinstance(parsed_tags, list) or any(not isinstance(tag, str) for tag in parsed_tags):
+            raise ValueError("E_TAG_INVALID: tags must be a JSON array of strings")
+        identity = _request_identity.get()
+        owner = identity.canonical if identity is not None else None
 
         async with await provider._get_session() as session:
+            from storage.repositories.tag_repo import TagRepository
+
+            tag_repo = TagRepository(session)
+            tag_ids: list[str] = []
+            canonical_names: list[str] = []
+            for raw in dict.fromkeys(parsed_tags):
+                resolution = await tag_repo.resolve(raw)
+                if resolution.status == "ambiguous":
+                    candidates = json.dumps([c.as_dict() for c in resolution.candidates], sort_keys=True)
+                    raise ValueError("E_TAG_AMBIGUOUS: " + raw + ": candidates=" + candidates)
+                if resolution.status == "none":
+                    raise ValueError(f"E_TAG_NOT_FOUND: tag not found: {raw}")
+                if resolution.tag is None:
+                    continue
+                if resolution.tag.id not in tag_ids:
+                    tag_ids.append(resolution.tag.id)
+                if resolution.tag.canonical_name not in canonical_names:
+                    canonical_names.append(resolution.tag.canonical_name)
             reinforced = await reinforce_belief_item(
                 session,
                 proposition=proposition,
@@ -967,6 +1168,9 @@ async def set_belief_tool(
                 source=source,
                 parsed_sources=parsed_sources,
                 parsed_tags=parsed_tags,
+                owner=owner,
+                tag_ids=tag_ids,
+                tag_names=canonical_names,
             )
             if reinforced is not None:
                 belief, receipt = reinforced
@@ -984,9 +1188,12 @@ async def set_belief_tool(
             proposition=proposition,
             confidence=confidence,
             source=source,
-            tags=parsed_tags,
-            creator=source,
+            tags=list(canonical_names),
+            creator=owner or source,
         )
+        if owner is not None:
+            belief._owner = owner
+            belief._creator_kind = "known_identity"
 
         # Create evidence entries
         evidence_list = []
@@ -1051,13 +1258,14 @@ async def set_belief_tool(
                     "operation": "index_belief",
                     "payload": {
                         "proposition": proposition,
-                        "tags": parsed_tags,
+                        "tags": list(canonical_names),
                         "confidence": confidence,
                         "source": source,
                     },
                 }
             ],
             transaction_callback=_transaction_callback if old_belief is not None else None,
+            belief_tag_ids=tag_ids,
         )
 
         serialized = {
@@ -1069,7 +1277,7 @@ async def set_belief_tool(
         return json.dumps(serialized)
 
 
-@mcp.tool(name="get_belief")
+@_register_tool(name="get_belief")
 @_runtime_admitted
 async def get_belief_tool(
     proposition: str = "",
@@ -1080,6 +1288,7 @@ async def get_belief_tool(
     creator: str = "",
     source_id: str = "",
     limit: int = get_settings().belief_search_limit,
+    all_owners: bool = False,
 ) -> str:
     """Search beliefs with optional filters.
 
@@ -1096,6 +1305,8 @@ async def get_belief_tool(
     collector = get_collector()
     with collector.tool_call("get_belief") as _ctx:
         provider = await _get_provider()
+        identity = _request_identity.get()
+        owner_scope = identity.canonical if identity is not None and not all_owners else None
 
         parsed_tags = json.loads(tags) if tags else None
 
@@ -1108,11 +1319,14 @@ async def get_belief_tool(
             creator=creator or None,
             source_id=source_id or None,
             limit=min(limit, 100),
+            owner_scope=owner_scope,
         )
 
         serialized = {
             "total": len(results),
-            "beliefs": [b.model_dump(mode="json") for b in results],
+            "beliefs": [
+                response_row(b, include_owner=identity is not None or all_owners) for b in results
+            ],
             "query": {
                 "proposition": proposition,
                 "lifecycle_state": lifecycle_state,
@@ -1128,7 +1342,7 @@ async def get_belief_tool(
         return json.dumps(serialized)
 
 
-@mcp.tool(name="resolve_conflict")
+@_register_tool(name="resolve_conflict")
 @_stable_projection_errors
 @_runtime_admitted
 async def resolve_conflict_tool(
@@ -1444,7 +1658,7 @@ async def resolve_conflict_tool(
         return json.dumps(serialized)
 
 
-@mcp.tool(name="reflect")
+@_register_tool(name="reflect")
 @_runtime_admitted
 async def reflect_tool(
     mode: str = "overview",
@@ -1510,5 +1724,77 @@ async def reflect_tool(
         return json.dumps(result)
 
 
-def run():
-    mcp.run(transport="stdio")
+@_register_tool(name="tag")
+@_runtime_admitted
+async def tag_tool(
+    action: Literal["resolve", "create", "rename", "add_alias"],
+    name: str = "",
+    tag_id: str = "",
+    alias: str = "",
+) -> str:
+    """Manage canonical belief tags: resolve, create, rename, or add an alias."""
+    from storage.repositories.tag_repo import TagRepository
+
+    collector = get_collector()
+    with collector.tool_call("tag") as _ctx:
+        provider = await _get_provider()
+        async with await provider._get_session() as session:
+            repo = TagRepository(session)
+
+            def payload(status, tag=None, candidates=()):
+                return {"status": status, "tag": tag.as_dict() if tag is not None else None,
+                        "candidates": [c.as_dict() for c in candidates]}
+
+            if action == "resolve":
+                res = await repo.resolve(name)
+                body = payload(res.status, res.tag, res.candidates)
+            elif action == "create":
+                tag, created = await repo.create(name)
+                await session.commit()
+                body = payload("created" if created else "existing", tag)
+            elif action == "rename":
+                tag = await repo.rename(tag_id, name)
+                await session.commit()
+                body = payload("renamed", tag)
+            else:
+                tag = await repo.add_alias(tag_id, alias)
+                await session.commit()
+                body = payload("aliased", tag)
+            return json.dumps(body)
+
+
+@_register_tool(name="conflicts")
+@_runtime_admitted
+async def conflicts_tool(
+    action: Literal["list", "resolve"],
+    status: Literal["open", "resolved", "all"] = "open",
+    conflict_id: str = "",
+    reason: str = "",
+) -> str:
+    """List caller-profile pending conflicts or mark one resolved without modifying memory rows."""
+    from storage.repositories.conflict_repo import ConflictRepository
+
+    collector = get_collector()
+    with collector.tool_call("conflicts") as _ctx:
+        if action not in ("list", "resolve"):
+            raise ValueError("E_CONFLICT_INVALID: action must be one of: list, resolve")
+        identity = _request_identity.get()
+        caller = identity.canonical if identity is not None else None
+        provider = await _get_provider()
+        async with await provider._get_session() as session:
+            repo = ConflictRepository(session)
+            if action == "list":
+                conflicts = await repo.list_conflicts(caller, status=status)
+                return json.dumps({"status": "ok", "conflicts": conflicts})
+            conflict = await repo.resolve_conflict(conflict_id, reason, profile_owner=caller)
+            await session.commit()
+            return json.dumps({"status": "resolved", "conflict": conflict})
+
+
+def run(*, client_id: str | None = None):
+    server = mcp
+    if client_id is not None and client_id != "all" and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", client_id, re.ASCII):
+        server = _DirectMCP(DirectCallerIdentity(f"direct:{client_id}"))
+        for options, fn in _tool_recipes:
+            server.tool(**options)(fn)
+    server.run(transport="stdio")

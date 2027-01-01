@@ -51,6 +51,16 @@ def normalize_spo_component(value: object) -> str:
     return " ".join(str(value).split())
 
 
+def fact_boolean_value(value: object) -> bool | None:
+    """Return True/False only for strict textual booleans; otherwise None."""
+    text = "" if value is None else str(value).strip().casefold()
+    if text == "true":
+        return True
+    if text == "false":
+        return False
+    return None
+
+
 def fact_dedup_key(subject: object, predicate: object, object: object) -> str:
     """Canonical fact key; unit separator avoids component ambiguity."""
     return "\x1f".join(

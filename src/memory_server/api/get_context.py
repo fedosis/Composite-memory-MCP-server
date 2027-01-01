@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import text
 from storage.dedup import ACTIVE_LIFECYCLE_STATES, decision_dedup_key
 
+from memory_server.api.retrieval_filter import response_row
 from memory_server.models import Decision, Fact
 from memory_server.router.ranking import RankMerger, RankResult
 
@@ -34,8 +35,13 @@ def _words(task: str) -> list[str]:
     return list(words.values())
 
 
-async def _lexical(repo, task, subject, *, limit, include_inactive, active_intent):
-    filters: dict[str, Any] = {"lifecycle_state": None if include_inactive else "active"}
+async def _lexical(repo, task, subject, *, limit, include_inactive, active_intent, owner_scope=None, tags=None):
+    filters: dict[str, Any] = {
+        "lifecycle_state": None if include_inactive else "active",
+        "owner_scope": owner_scope,
+    }
+    if tags:
+        filters["tags"] = list(tags)
     if not include_inactive and task:
         filters["context_order"] = True
     facts = await repo.search(text=task or None, subject=subject, limit=limit, **filters)
@@ -55,7 +61,7 @@ async def _lexical(repo, task, subject, *, limit, include_inactive, active_inten
     return list(unique.values())
 
 
-async def _canonical_facts(provider, session, facts, outcomes, *, subject, limit, candidates):
+async def _canonical_facts(provider, session, facts, outcomes, *, subject, limit, candidates, owner_scope=None):
     from memory_server.application.retrieval_candidates import hydrate_candidates, resolve_graph, resolve_semantic
 
     lexical = {fact.id: fact for fact in facts}
@@ -76,6 +82,7 @@ async def _canonical_facts(provider, session, facts, outcomes, *, subject, limit
             include_inactive=False,
             eligible=eligible,
             active_indexed=True,
+            owner_scope=owner_scope,
         )
         batches[source] = sorted(
             ((ident, score) for ident, score in batch if subject is None or expected[ident].subject == subject),
@@ -97,10 +104,18 @@ async def _canonical_facts(provider, session, facts, outcomes, *, subject, limit
         for source, batch in batches.items()
     ]
     ranked = RankMerger().merge(*ranked_batches)[:limit]
-    return [
-        lexical[ident] if ident in lexical else Fact.model_validate(records[ident].memory)
-        for ident in (result.metadata["id"] for result in ranked)
-    ]
+
+    def canonical(ident):
+        if ident in lexical:
+            return lexical[ident]
+        fact = Fact.model_validate(records[ident].memory)
+        row = expected.get(ident)
+        if row is not None:
+            fact._owner = getattr(row, "owner", getattr(row, "_owner", None))
+            fact._creator_kind = getattr(row, "creator_kind", getattr(row, "_creator_kind", None))
+        return fact
+
+    return [canonical(result.metadata["id"]) for result in ranked]
 
 
 async def get_context(
@@ -112,6 +127,9 @@ async def get_context(
     *,
     overfetch_factor: int | None = None,
     context_sources: Callable[[str, int], Awaitable[tuple[SourceOutcome | None, GraphOutcome | None]]] | None = None,
+    owner_scope: str | None = None,
+    all_owners: bool = False,
+    tags: list[str] | None = None,
 ) -> dict:
     """Retrieve structured context for a task.
 
@@ -125,6 +143,11 @@ async def get_context(
     Returns:
         Dict with 'facts', 'decisions', and 'total' keys.
     """
+    if all_owners and owner_scope is not None:
+        raise ValueError("E_VALIDATION")
+    scope = None if all_owners else owner_scope
+    tag_filter = bool(tags)
+    tag_values = list(tags) if tag_filter else None
     if max_results is None or overfetch_factor is None:
         from memory_server.settings import get_settings
 
@@ -142,11 +165,17 @@ async def get_context(
             from memory_server.application.errors import UnknownDependencyError
 
             raise UnknownDependencyError("context SQLite session")
-        facts, decisions = await _legacy_reads(provider, task, subject, max_results, decision_limit, include_inactive)
+        facts, decisions = await _legacy_reads(
+            provider, task, subject, max_results, decision_limit, include_inactive, owner_scope=scope,
+            tags=tag_values,
+        )
     else:
         active_intent = not include_inactive and any(char.isalnum() for char in task)
         candidates = min(100, 2 * max_results)
-        outcomes = await context_sources(task, candidates) if active_intent and context_sources else (None, None)
+        if tag_filter:
+            outcomes = (None, None)
+        else:
+            outcomes = await context_sources(task, candidates) if active_intent and context_sources else (None, None)
         async with await provider._get_session() as session, session.begin():
             # SQLAlchemy's logical begin alone does not establish SQLite read custody.
             await session.execute(text("BEGIN"))
@@ -159,8 +188,10 @@ async def get_context(
                 limit=candidates if active_intent else max_results,
                 include_inactive=include_inactive,
                 active_intent=active_intent,
+                owner_scope=scope,
+                tags=tag_values,
             )
-            if active_intent:
+            if active_intent and not tag_filter:
                 facts = await _canonical_facts(
                     provider,
                     session,
@@ -169,18 +200,39 @@ async def get_context(
                     subject=subject,
                     limit=max_results,
                     candidates=candidates,
+                    owner_scope=scope,
                 )
-            decisions = await decision_repo.search(text=task or None, limit=decision_limit)
-    return _package(facts, decisions, max_results, include_inactive)
+            decision_kwargs: dict[str, Any] = {
+                "text": task or None,
+                "limit": decision_limit,
+                "owner_scope": scope,
+                "active_only": not include_inactive,
+            }
+            if tag_filter:
+                decision_kwargs["tags"] = tag_values
+            decisions = await decision_repo.search(**decision_kwargs)
+    return _package(
+        facts,
+        decisions,
+        max_results,
+        include_inactive,
+        include_owner=all_owners or owner_scope is not None,
+    )
 
 
-async def _legacy_reads(provider, task, subject, max_results, decision_limit, include_inactive):
+async def _legacy_reads(
+    provider, task, subject, max_results, decision_limit, include_inactive, *, owner_scope=None, tags=None
+):
     """Compatibility for non-SQLite callers without projection custody."""
+    fact_scope = {"owner_scope": owner_scope} if owner_scope is not None else {}
+    if tags:
+        fact_scope["tags"] = list(tags)
     facts = await provider.search_facts(
         text=task if task else None,
         subject=subject,
         limit=max_results,
         include_inactive=include_inactive,
+        **fact_scope,
     )
 
     # Also search by subject if task is a name or entity
@@ -189,6 +241,7 @@ async def _legacy_reads(provider, task, subject, max_results, decision_limit, in
             subject=task,
             limit=max_results,
             include_inactive=include_inactive,
+            **fact_scope,
         )
         # Merge deduped
         existing_ids = {f.id for f in facts}
@@ -196,14 +249,26 @@ async def _legacy_reads(provider, task, subject, max_results, decision_limit, in
             if f.id not in existing_ids:
                 facts.append(f)
 
-    decisions = await provider.search_decisions(
-        text=task if task else None,
-        limit=decision_limit,
-    )
+    decision_kwargs: dict[str, Any] = {
+        "text": task if task else None,
+        "limit": decision_limit,
+        "owner_scope": owner_scope,
+        "active_only": not include_inactive,
+    }
+    if tags:
+        decision_kwargs["tags"] = list(tags)
+    decisions = await provider.search_decisions(**decision_kwargs)
     return facts, decisions
 
 
-def _package(facts: list[Fact], decisions: list[Decision], max_results: int, include_inactive: bool) -> dict:
+def _package(
+    facts: list[Fact],
+    decisions: list[Decision],
+    max_results: int,
+    include_inactive: bool,
+    *,
+    include_owner: bool = False,
+) -> dict:
     if not include_inactive:
         decisions = [d for d in decisions if d.lifecycle_state in ACTIVE_LIFECYCLE_STATES]
     # Dedup by the NORMALIZED (context, choice) key — (context.strip(),
@@ -224,16 +289,16 @@ def _package(facts: list[Fact], decisions: list[Decision], max_results: int, inc
         ),
         reverse=True,
     )
-    seen: dict[tuple[str, str], Decision] = {}
+    seen: dict[tuple[str | None, str, str], Decision] = {}
     for d in decisions:
-        seen.setdefault(decision_dedup_key(d.context, d.choice), d)
+        seen.setdefault((getattr(d, "_owner", None), *decision_dedup_key(d.context, d.choice)), d)
     decisions = list(seen.values())[:max_results]
 
     # Limit to max_results
     facts = facts[:max_results]
 
     return {
-        "facts": [f.model_dump(mode="json") for f in facts],
-        "decisions": [d.model_dump(mode="json") for d in decisions],
+        "facts": [response_row(f, include_owner=include_owner) for f in facts],
+        "decisions": [response_row(d, include_owner=include_owner) for d in decisions],
         "total": len(facts) + len(decisions),
     }

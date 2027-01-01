@@ -30,6 +30,16 @@
         "default": 10,
         "minimum": 1,
         "maximum": 100
+      },
+      "all_owners": {
+        "type": "boolean",
+        "description": "Return rows from every owner partition (explicit all-owners read); default false",
+        "default": false
+      },
+      "tags": {
+        "type": "string",
+        "description": "Optional JSON array of tag names for AND filtering facts and decisions; resolved strictly; no auto-create",
+        "default": ""
       }
     },
     "required": ["task"],
@@ -45,7 +55,13 @@
       },
       "decisions": {
         "type": "array",
-        "items": { "type": "object" }
+        "items": {
+          "type": "object",
+          "description": "Stored decision; direct MCP reads include canonical tags on tagged rows only",
+          "properties": {
+            "tags": { "type": "array", "items": { "type": "string" } }
+          }
+        }
       },
       "total": {
         "type": "integer",

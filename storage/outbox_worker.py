@@ -22,6 +22,7 @@ from functools import wraps
 from time import monotonic
 from typing import TYPE_CHECKING, AsyncContextManager, Literal
 
+from sqlalchemy import bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
     from memory_server.runtime.runtime import CMMSRuntime, NativeRecord
 
 from storage.base import Base
-from storage.outbox import OutboxEntry, OutboxRepository
+from storage.outbox import OutboxEntry, OutboxRepository, projection_owner_value
 from storage.sqlite_support import apply_sqlite_pragmas_async, install_busy_timeout_listener, validate_busy_timeout_ms
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,69 @@ def _provider_write_error(message: str) -> Exception:
     from memory_server.providers.exceptions import ProviderWriteError
 
     return ProviderWriteError(message)
+
+
+async def _canonical_owner(session: AsyncSession, record_type: str, record_id: str) -> str | None:
+    table = {"fact": "facts", "belief": "beliefs", "decision": "decisions"}.get(record_type)
+    if table is None:
+        return None
+    try:
+        row = (
+            await session.execute(
+                text(f"SELECT owner, creator_kind FROM {table} WHERE id = :record_id"),
+                {"record_id": record_id},
+            )
+        ).mappings().first()
+    except SQLAlchemyError:
+        return None
+    if row is None:
+        return None
+    return projection_owner_value(row.get("owner"), row.get("creator_kind"))
+
+
+async def _entry_owner(worker, session: AsyncSession | None, record_type: str, record_id: str) -> str | None:
+    if record_type not in {"fact", "belief", "decision"}:
+        return None
+    if session is not None:
+        return await _canonical_owner(session, record_type, record_id)
+    factory = getattr(worker, "_session_factory", None)
+    if factory is None:
+        return None
+    async with factory() as owned_session:
+        return await _canonical_owner(owned_session, record_type, record_id)
+
+
+def _graph_owner_capable(router: object) -> bool:
+    probe = getattr(router, "supports_owner_filter", None)
+    if not callable(probe):
+        return False
+    try:
+        result = probe()
+    except Exception:
+        return False
+    return result is True
+
+
+async def _fact_owners(worker, record_ids: list[str]) -> dict[str, str]:
+    factory = getattr(worker, "_session_factory", None)
+    if factory is None or not record_ids:
+        return {}
+    async with factory() as session:
+        try:
+            rows = (
+                await session.execute(
+                    text("SELECT id, owner, creator_kind FROM facts WHERE id IN :ids").bindparams(
+                        bindparam("ids", expanding=True)
+                    ),
+                    {"ids": record_ids},
+                )
+            ).mappings().all()
+        except SQLAlchemyError:
+            return {}
+    return {
+        str(row["id"]): projection_owner_value(row.get("owner"), row.get("creator_kind"))
+        for row in rows
+    }
 
 
 class OutboxClaimError(Exception):
@@ -216,6 +280,7 @@ class OutboxWorker:
         self._active_claim = None
         self._retained_claims = set()
         self._stop_requested = False
+        self._run_wakeup: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
         self._maintenance_paused = False
         self._maintenance_pause_ack = False
         self._last_compact_at: float = 0.0
@@ -237,6 +302,14 @@ class OutboxWorker:
         cleanly instead of polling a disposed engine forever.
         """
         self._stop_requested = True
+        wakeup = self._run_wakeup
+        if wakeup is not None:
+            loop, event = wakeup
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
 
     async def initialize(self) -> None:
         """Initialize the worker — create session factory from existing engine."""
@@ -272,33 +345,47 @@ class OutboxWorker:
 
     async def run(self) -> None:
         """Main loop — poll outbox until ``stop()`` is requested."""
+        loop = asyncio.get_running_loop()
+        wakeup_event = asyncio.Event()
+        wakeup = (loop, wakeup_event)
+        self._run_wakeup = wakeup
         logger.info(
             "Outbox worker started, polling every %ss",
             self._poll_interval_seconds,
         )
-        while not self._stop_requested:
-            if self._maintenance_paused:
-                self._maintenance_pause_ack = True
-                await asyncio.sleep(0.05)
-                continue
-            try:
-                processed = await self._poll_once()
-            except Exception:
-                logger.error("Outbox worker poll cycle failed: %s", "E_OUTBOX", exc_info=False, stack_info=False)
-                processed = 0
-            # Adaptive backoff: keep draining while there is work, only sleep
-            # the full interval when the queue is empty. With a large backlog
-            # this avoids wasting ~50% of wall time in asyncio.sleep.
-            # Compaction is attempted every cycle (throttled internally by
-            # the compact interval) — gating it on an empty queue meant a
-            # permanent backlog skipped it forever, letting LanceDB versions
-            # accumulate unboundedly.
-            await self._maybe_compact()
-            if processed == 0:
-                await asyncio.sleep(self._poll_interval_seconds)
-            else:
-                await asyncio.sleep(0)
-        logger.info("Outbox worker stopped")
+        try:
+            while not self._stop_requested:
+                if self._maintenance_paused:
+                    self._maintenance_pause_ack = True
+                    await asyncio.sleep(0.05)
+                    continue
+                try:
+                    processed = await self._poll_once()
+                except Exception:
+                    logger.error("Outbox worker poll cycle failed: %s", "E_OUTBOX", exc_info=False, stack_info=False)
+                    processed = 0
+                # Adaptive backoff: keep draining while there is work, only sleep
+                # the full interval when the queue is empty. With a large backlog
+                # this avoids wasting ~50% of wall time in asyncio.sleep.
+                # Compaction is attempted every cycle (throttled internally by the
+                # compact interval) — gating it on an empty queue meant a
+                # permanent backlog skipped it forever, letting LanceDB versions
+                # accumulate unboundedly.
+                await self._maybe_compact()
+                if processed == 0:
+                    if self._stop_requested:
+                        break
+                    try:
+                        async with asyncio.timeout(self._poll_interval_seconds):
+                            await wakeup_event.wait()
+                    except TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(0)
+            logger.info("Outbox worker stopped")
+        finally:
+            if self._run_wakeup is wakeup:
+                self._run_wakeup = None
 
     async def _blocking(self, function, /, *args, kind: str, **kwargs):
         submitter = self._native_submitter
@@ -565,6 +652,7 @@ class OutboxWorker:
             for p in payloads
         ]
         record_ids = [e.record_id for e in chunk]
+        owners = await _fact_owners(self, record_ids)
 
         # Embed all texts in one batch call (sync, run in thread)
         if self._embedder:
@@ -582,18 +670,18 @@ class OutboxWorker:
                     point_uuid = str(
                         uuid.uuid5(uuid.NAMESPACE_DNS, f"fact:{record_ids[i]}")
                     )
+                    vector_payload = {
+                        "subject": payload.get("subject", ""),
+                        "predicate": payload.get("predicate", ""),
+                        "object": payload.get("object", ""),
+                        "source": payload.get("source", ""),
+                        "memory_type": "fact",
+                    }
+                    owner = owners.get(str(record_ids[i]))
+                    if owner is not None:
+                        vector_payload["owner"] = owner
                     points.append(
-                        {
-                            "id": point_uuid,
-                            "vector": vectors[i],
-                            "payload": {
-                                "subject": payload.get("subject", ""),
-                                "predicate": payload.get("predicate", ""),
-                                "object": payload.get("object", ""),
-                                "source": payload.get("source", ""),
-                                "memory_type": "fact",
-                            },
-                        }
+                        {"id": point_uuid, "vector": vectors[i], "payload": vector_payload}
                     )
                 ok = await self._qdrant.upsert_batch(points)
                 if ok is False:
@@ -606,8 +694,14 @@ class OutboxWorker:
         # Sync to graph in one batch (single snapshot write for the chunk
         # instead of ~6 per fact).
         if self._graph_router:
+            graph_payloads = payloads
+            if _graph_owner_capable(self._graph_router):
+                graph_payloads = [
+                    {**payload, "owner": owners.get(str(record_id), "~unclassified")}
+                    for payload, record_id in zip(payloads, record_ids)
+                ]
             result = await self._blocking(
-                self._graph_router.sync_facts_batch, payloads, kind="outbox-sync-facts-batch"
+                self._graph_router.sync_facts_batch, graph_payloads, kind="outbox-sync-facts-batch"
             )
             if result is False:
                 raise _provider_write_error(
@@ -682,13 +776,13 @@ class OutboxWorker:
         """
         try:
             if entry.operation == "index_fact":
-                await self._process_index_fact(entry)
+                await self._process_index_fact(entry, session=session)
             elif entry.operation == "index_decision":
-                await self._process_index_decision(entry)
+                await self._process_index_decision(entry, session=session)
             elif entry.operation == "index_skill":
                 await self._process_index_skill(entry)
             elif entry.operation == "index_belief":
-                await self._process_index_belief(entry)
+                await self._process_index_belief(entry, session=session)
             elif entry.operation == "relation_sync":
                 return await self._process_relation_sync(session, repo, entry)
             else:
@@ -926,7 +1020,7 @@ class OutboxWorker:
             raise asyncio.CancelledError
         return owned.result()
 
-    async def _process_index_fact(self, entry: OutboxEntry) -> None:
+    async def _process_index_fact(self, entry: OutboxEntry, session: AsyncSession | None = None) -> None:
         """Process an index_fact entry: embed + upsert to Qdrant + sync to graph.
 
         Idempotent: Qdrant upsert replaces by point_id, graph sync is additive.
@@ -938,6 +1032,7 @@ class OutboxWorker:
         obj = payload.get("object", "")
         source = payload.get("source", "")
         fact_id = entry.record_id
+        owner = await _entry_owner(self, session, "fact", fact_id)
 
         fact_text = f"{subject} {predicate} {obj}"
 
@@ -949,16 +1044,19 @@ class OutboxWorker:
             if self._qdrant:
                 import uuid
                 point_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"fact:{fact_id}"))
+                vector_payload = {
+                    "subject": subject,
+                    "predicate": predicate,
+                    "object": obj,
+                    "source": source,
+                    "memory_type": "fact",
+                }
+                if owner is not None:
+                    vector_payload["owner"] = owner
                 ok = await self._qdrant.upsert(
                     point_id=point_uuid,
                     vector=vector,
-                    payload={
-                        "subject": subject,
-                        "predicate": predicate,
-                        "object": obj,
-                        "source": source,
-                        "memory_type": "fact",
-                    },
+                    payload=vector_payload,
                 )
                 if ok is False:
                     raise _provider_write_error(
@@ -969,15 +1067,28 @@ class OutboxWorker:
 
         # Sync to graph (idempotent — additive)
         if self._graph_router:
-            result = await self._blocking(
-                self._graph_router.sync_fact, subject, predicate, obj, kind="outbox-sync-fact"
-            )
+            if _graph_owner_capable(self._graph_router):
+                token = owner if owner is not None else "~unclassified"
+                result = await self._blocking(
+                    self._graph_router.sync_fact,
+                    subject,
+                    predicate,
+                    obj,
+                    kind="outbox-sync-fact",
+                    owner=token,
+                )
+            else:
+                result = await self._blocking(
+                    self._graph_router.sync_fact, subject, predicate, obj, kind="outbox-sync-fact"
+                )
             if result is False:
                 raise _provider_write_error(
                     f"graph sync_fact returned False for fact:{fact_id}"
                 )
 
-    async def _process_index_decision(self, entry: OutboxEntry) -> None:
+    async def _process_index_decision(
+        self, entry: OutboxEntry, session: AsyncSession | None = None
+    ) -> None:
         """Process an index_decision entry: sync to graph.
 
         Idempotent: graph sync creates nodes/edges if they don't exist.
@@ -987,6 +1098,18 @@ class OutboxWorker:
             return
 
         payload = entry.payload
+        if _graph_owner_capable(self._graph_router):
+            owner = await _entry_owner(self, session, "decision", entry.record_id)
+            token = owner if owner is not None else "~unclassified"
+            await self._blocking(
+                self._graph_router.sync_decision,
+                kind="outbox-sync-decision",
+                choice=payload.get("choice", ""),
+                reason=payload.get("reason", ""),
+                entities=[payload.get("context", "")],
+                owner=token,
+            )
+            return
 
         await self._blocking(
             self._graph_router.sync_decision,
@@ -1014,7 +1137,7 @@ class OutboxWorker:
             steps=payload.get("steps", []),
         )
 
-    async def _process_index_belief(self, entry: OutboxEntry) -> None:
+    async def _process_index_belief(self, entry: OutboxEntry, session: AsyncSession | None = None) -> None:
         """Process an index_belief entry: embed + upsert to Qdrant.
 
         Beliefs are vector-indexed ONLY — graph sync is intentionally
@@ -1033,6 +1156,7 @@ class OutboxWorker:
         tags = payload.get("tags", [])
         source = payload.get("source", "system")
         belief_id = entry.record_id
+        owner = await _entry_owner(self, session, "belief", belief_id)
 
         # Embed and index into Qdrant
         if self._embedder and proposition:
@@ -1040,16 +1164,19 @@ class OutboxWorker:
 
             if self._qdrant:
                 point_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"belief:{belief_id}"))
+                vector_payload = {
+                    "proposition": proposition,
+                    "confidence": confidence,
+                    "tags": tags,
+                    "source": source,
+                    "memory_type": "belief",
+                }
+                if owner is not None:
+                    vector_payload["owner"] = owner
                 ok = await self._qdrant.upsert(
                     point_id=point_uuid,
                     vector=vector,
-                    payload={
-                        "proposition": proposition,
-                        "confidence": confidence,
-                        "tags": tags,
-                        "source": source,
-                        "memory_type": "belief",
-                    },
+                    payload=vector_payload,
                 )
                 if ok is False:
                     raise _provider_write_error(

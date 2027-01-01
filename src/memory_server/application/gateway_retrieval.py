@@ -20,6 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from memory_server.application.contracts import ContextCommand, GraphSearchCommand, SemanticSearchCommand
 from memory_server.application.errors import UnknownDependencyError
 from memory_server.application.memory_read_service import project_for_caller
+from memory_server.application.owner_identity import gateway_caller_identity
 from memory_server.application.retrieval_candidates import (
     CandidateReadError,
     hydrate_candidates,
@@ -76,6 +77,30 @@ def _notify(observer, method, *args):
         getattr(observer, method)(*deepcopy(args))
     except Exception:
         pass
+
+
+def _owner_projection_failure(exc: BaseException, owner_scope: str | None) -> bool:
+    if owner_scope is None:
+        return False
+    if isinstance(exc, TypeError):
+        return True
+    return isinstance(exc, RuntimeError) and str(exc).startswith("E_PROJECTION_UNAVAILABLE")
+
+
+def _strip_context_owner(raw: dict) -> dict:
+    if type(raw) is not dict:
+        return raw
+    result = dict(raw)
+    for group in ("facts", "decisions"):
+        rows = raw.get(group)
+        if type(rows) is list:
+            result[group] = [
+                {key: value for key, value in item.items() if key not in ("owner", "creator_kind")}
+                if type(item) is dict
+                else item
+                for item in rows
+            ]
+    return result
 
 
 def mask_context_package(package: dict) -> dict:
@@ -179,6 +204,8 @@ class GatewayRetrievalPort(RetrievalPort):
         if trace_requested and self.traces is None:
             raise HttpError("E_CAPABILITY_UNAVAILABLE")
         async with self.leases.acquire(ctx) as scope:
+            identity = gateway_caller_identity(ctx, scope)
+            owner_scope = identity.canonical
             if trace_requested and command.operation == "search" and command.payload.mode in ("semantic", "graph"):
                 try:
                     resources = self.bind_read(scope)
@@ -195,7 +222,11 @@ class GatewayRetrievalPort(RetrievalPort):
                 custody = self.native(scope)
                 self._deadline(ctx)
                 outcomes = await self._run_before_deadline(
-                    ctx, self._collect_native(ctx, command.payload, retrieval, scope, custody), custody
+                    ctx,
+                    self._collect_native(
+                        ctx, command.payload, retrieval, scope, custody, owner_scope=owner_scope
+                    ),
+                    custody,
                 )
                 await custody.drain()
                 outcome = outcomes[command.payload.mode]
@@ -207,7 +238,15 @@ class GatewayRetrievalPort(RetrievalPort):
                     result = await self._run_before_deadline(
                         ctx,
                         self._search_sources(
-                            ctx, command.payload, resources, retrieval, scope, custody, observer, outcomes
+                            ctx,
+                            command.payload,
+                            resources,
+                            retrieval,
+                            scope,
+                            custody,
+                            observer,
+                            outcomes,
+                            owner_scope=owner_scope,
                         ),
                         custody,
                     )
@@ -217,14 +256,15 @@ class GatewayRetrievalPort(RetrievalPort):
                     return result
             if trace_requested:
                 async with self.traces.observe(ctx, command.operation) as observer:
-                    result = await self._execute_in_lease(ctx, command, scope, observer)
+                    result = await self._execute_in_lease(ctx, command, scope, observer, identity=identity)
                 try:
                     return result.model_copy(update={"trace_id": observer.trace_id})
                 except Exception:
                     return result
-            return await self._execute_in_lease(ctx, command, scope, None)
+            return await self._execute_in_lease(ctx, command, scope, None, identity=identity)
 
-    async def _execute_in_lease(self, ctx, command, scope, observer):
+    async def _execute_in_lease(self, ctx, command, scope, observer, *, identity):
+        owner_scope = identity.canonical
         if command.operation == "search" and command.payload.mode != "keyword":
             try:
                 resources = self.bind_read(scope)
@@ -241,7 +281,16 @@ class GatewayRetrievalPort(RetrievalPort):
             custody = self.native(scope)
             return await self._run_before_deadline(
                 ctx,
-                self._search_sources(ctx, command.payload, resources, retrieval, scope, custody, observer),
+                self._search_sources(
+                    ctx,
+                    command.payload,
+                    resources,
+                    retrieval,
+                    scope,
+                    custody,
+                    observer,
+                    owner_scope=owner_scope,
+                ),
                 custody,
             )
         async with self._stage(ctx, "context" if command.operation == "context" else "fts"):
@@ -253,31 +302,39 @@ class GatewayRetrievalPort(RetrievalPort):
             if resources.provider is None or resources.session_factory is None or retrieval is None:
                 raise HttpError("E_RUNTIME_NOT_READY")
             if command.operation == "search":
-                return await self._search(ctx, command.payload, resources, observer)
+                return await self._search(ctx, command.payload, resources, observer, owner_scope=owner_scope)
             try:
                 async with asyncio.timeout_at(ctx.deadline):
-                    return await self._context(ctx, command.payload, retrieval, resources, observer)
+                    return await self._context(
+                        ctx, command.payload, retrieval, resources, observer, identity=identity
+                    )
             except TimeoutError:
                 raise HttpError("E_TIMEOUT") from None
             except CandidateReadError as exc:
                 raise HttpError(exc.code) from None
 
-    async def _search(self, ctx, query, resources, observer=None):
+    async def _search(self, ctx, query, resources, observer=None, *, owner_scope=None):
         if query.filters.memory_types and "fact" not in query.filters.memory_types:
             hits = []
         else:
             async with resources.session_factory() as session, session.begin():
                 # SQLAlchemy begin() alone does not begin a SQLite read snapshot.
                 await session.execute(text("BEGIN"))
-                facts = await resources.provider.search_facts_in_session(
-                    session,
-                    text=query.query,
-                    limit=query.limit,
-                    include_inactive=query.include_inactive,
-                    memory_types=tuple(query.filters.memory_types),
-                    lifecycle_states=tuple(query.filters.lifecycle_states),
-                    min_confidence=query.filters.min_confidence,
-                )
+                try:
+                    facts = await resources.provider.search_facts_in_session(
+                        session,
+                        text=query.query,
+                        limit=query.limit,
+                        include_inactive=query.include_inactive,
+                        memory_types=tuple(query.filters.memory_types),
+                        lifecycle_states=tuple(query.filters.lifecycle_states),
+                        min_confidence=query.filters.min_confidence,
+                        owner_scope=owner_scope,
+                    )
+                except (TypeError, RuntimeError) as exc:
+                    if _owner_projection_failure(exc, owner_scope):
+                        raise HttpError("E_PROJECTION_UNAVAILABLE") from None
+                    raise
                 if not isinstance(facts, list) or len(facts) > query.limit:
                     raise HttpError("E_INTERNAL")
                 ids = tuple(f.id for f in facts)
@@ -340,15 +397,22 @@ class GatewayRetrievalPort(RetrievalPort):
         if monotonic() >= ctx.deadline:
             raise HttpError("E_TIMEOUT")
 
-    async def _collect_native(self, ctx, query, retrieval, scope, custody):
+    async def _collect_native(self, ctx, query, retrieval, scope, custody, *, owner_scope=None):
         async def semantic():
             if not await retrieval.gateway_semantic_available():
                 return None
             async with self._stage(ctx, "semantic") as state:
-                outcome = await retrieval.gateway_semantic(
-                    SemanticSearchCommand(query=query.query, top_k=query.limit, score_threshold=None),
-                    native=custody,
-                )
+                try:
+                    outcome = await retrieval.gateway_semantic(
+                        SemanticSearchCommand(query=query.query, top_k=query.limit, score_threshold=None),
+                        native=custody,
+                        owner_scope=owner_scope,
+                    )
+                except (TypeError, RuntimeError) as exc:
+                    if _owner_projection_failure(exc, owner_scope):
+                        state["code"] = "E_PROJECTION_UNAVAILABLE"
+                        raise HttpError("E_PROJECTION_UNAVAILABLE") from None
+                    raise
                 state["code"] = outcome.code
                 return outcome
 
@@ -363,13 +427,21 @@ class GatewayRetrievalPort(RetrievalPort):
 
             try:
                 service = scope.application.graph
-                outcome = await service.query_bounded(GraphSearchCommand(query=query.query), native=native)
+                outcome = await service.query_bounded(
+                    GraphSearchCommand(query=query.query), native=native, owner_scope=owner_scope
+                )
                 code = outcome.code
                 return outcome
             except UnknownDependencyError:
                 return None
             except asyncio.CancelledError:
                 code = "E_TIMEOUT"
+                raise
+            except (TypeError, RuntimeError) as exc:
+                if _owner_projection_failure(exc, owner_scope):
+                    code = "E_PROJECTION_UNAVAILABLE"
+                    raise HttpError("E_PROJECTION_UNAVAILABLE") from None
+                code = error_code(exc)
                 raise
             except Exception as exc:
                 code = error_code(exc)
@@ -402,7 +474,7 @@ class GatewayRetrievalPort(RetrievalPort):
             and (filters.min_confidence is None or confidence >= filters.min_confidence)
         )
 
-    async def _resolve_semantic(self, query, provider, session, outcome, expected):
+    async def _resolve_semantic(self, query, provider, session, outcome, expected, *, owner_scope=None):
         try:
             return await resolve_semantic(
                 provider,
@@ -412,11 +484,12 @@ class GatewayRetrievalPort(RetrievalPort):
                 limit=query.limit,
                 include_inactive=query.include_inactive,
                 eligible=lambda state, confidence: self._eligible_fact(query, state, confidence),
+                owner_scope=owner_scope,
             )
         except CandidateReadError as exc:
             raise HttpError(exc.code) from None
 
-    async def _resolve_graph(self, query, provider, session, outcome, expected):
+    async def _resolve_graph(self, query, provider, session, outcome, expected, *, owner_scope=None):
         try:
             return await resolve_graph(
                 provider,
@@ -426,6 +499,7 @@ class GatewayRetrievalPort(RetrievalPort):
                 limit=query.limit,
                 include_inactive=query.include_inactive,
                 eligible=lambda state, confidence: self._eligible_fact(query, state, confidence),
+                owner_scope=owner_scope,
             )
         except CandidateReadError as exc:
             raise HttpError(exc.code) from None
@@ -436,10 +510,14 @@ class GatewayRetrievalPort(RetrievalPort):
         except CandidateReadError as exc:
             raise HttpError(exc.code) from None
 
-    async def _search_sources(self, ctx, query, resources, retrieval, scope, custody, observer=None, outcomes=None):
+    async def _search_sources(
+        self, ctx, query, resources, retrieval, scope, custody, observer=None, outcomes=None, *, owner_scope=None
+    ):
         self._deadline(ctx)
         if outcomes is None:
-            outcomes = await self._collect_native(ctx, query, retrieval, scope, custody)
+            outcomes = await self._collect_native(
+                ctx, query, retrieval, scope, custody, owner_scope=owner_scope
+            )
         # Projection threads must be terminated before opening the SQL snapshot.
         await custody.drain()
         self._deadline(ctx)
@@ -457,15 +535,21 @@ class GatewayRetrievalPort(RetrievalPort):
                 expected = {}
                 if query.mode == "hybrid":
                     async with self._stage(ctx, "fts"):
-                        facts = await resources.provider.search_facts_in_session(
-                            session,
-                            text=query.query,
-                            limit=query.limit,
-                            include_inactive=query.include_inactive,
-                            memory_types=tuple(query.filters.memory_types),
-                            lifecycle_states=tuple(query.filters.lifecycle_states),
-                            min_confidence=query.filters.min_confidence,
-                        )
+                        try:
+                            facts = await resources.provider.search_facts_in_session(
+                                session,
+                                text=query.query,
+                                limit=query.limit,
+                                include_inactive=query.include_inactive,
+                                memory_types=tuple(query.filters.memory_types),
+                                lifecycle_states=tuple(query.filters.lifecycle_states),
+                                min_confidence=query.filters.min_confidence,
+                                owner_scope=owner_scope,
+                            )
+                        except (TypeError, RuntimeError) as exc:
+                            if _owner_projection_failure(exc, owner_scope):
+                                raise HttpError("E_PROJECTION_UNAVAILABLE") from None
+                            raise
                         if (
                             type(facts) is not list
                             or len(facts) > query.limit
@@ -483,6 +567,7 @@ class GatewayRetrievalPort(RetrievalPort):
                     session,
                     outcomes.get("semantic"),
                     expected,
+                    owner_scope=owner_scope,
                 )
                 batches["graph"] = await self._resolve_graph(
                     query,
@@ -490,6 +575,7 @@ class GatewayRetrievalPort(RetrievalPort):
                     session,
                     outcomes.get("graph"),
                     expected,
+                    owner_scope=owner_scope,
                 )
                 records = await self._hydrate_candidates(query, resources.provider, session, batches, expected)
                 self._deadline(ctx)
@@ -610,15 +696,17 @@ class GatewayRetrievalPort(RetrievalPort):
             if merge_started is not None:
                 self.metrics.retrieval_completed(ctx, "merge", monotonic() - merge_started, merge_code)
 
-    async def _context(self, ctx, query, retrieval, resources, observer=None):
+    async def _context(self, ctx, query, retrieval, resources, observer=None, *, identity):
         raw = await retrieval.get_context(
             ContextCommand(
                 task=query.task,
                 subject=query.subject,
                 max_results=query.max_results,
                 include_inactive=query.include_inactive,
+                caller_identity=identity,
             )
         )
+        raw = _strip_context_owner(raw)
         try:
             # Validate shape before DTO normalization or masking could hide missing/extra fields.
             mask_context_package(raw)

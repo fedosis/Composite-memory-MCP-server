@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 
 class Fact(BaseModel):
@@ -29,6 +29,10 @@ class Fact(BaseModel):
     verification_status: str = "candidate"
     lifecycle_state: str = "active"
     version: int = 1
+
+    _owner: str | None = PrivateAttr()
+    _creator_kind: str = PrivateAttr()
+    _tags: list[str] = PrivateAttr(default_factory=list)
 
     @field_validator("version", mode="before")
     @classmethod

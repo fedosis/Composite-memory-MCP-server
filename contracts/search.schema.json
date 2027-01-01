@@ -16,6 +16,11 @@
     "type": "object",
     "properties": {
       "include_inactive": { "type": "boolean", "default": false },
+      "all_owners": {
+        "type": "boolean",
+        "description": "Return rows from every owner partition (explicit all-owners read); default false",
+        "default": false
+      },
       "query": {
         "type": "string",
         "description": "Free-text keyword to search across subject, predicate, object",
@@ -37,6 +42,11 @@
         "default": 50,
         "minimum": 1,
         "maximum": 1000
+      },
+      "tags": {
+        "type": "string",
+        "description": "Optional JSON array of tag names; all tags must match (AND), resolved strictly; no auto-create",
+        "default": ""
       }
     },
     "additionalProperties": false

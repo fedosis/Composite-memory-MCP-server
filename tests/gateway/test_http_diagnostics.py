@@ -302,20 +302,17 @@ def _sweep(shell, caplog, responses):
 async def test_s10_five_routes_mount_and_permissions(diagnostic_http, monkeypatch):
     from dataclasses import replace
 
-    from memory_server.gateway_contracts import dto as d
     from memory_server.transports.http.app import create_http_app
     from tests.gateway.test_http_shell import code, rows
 
     shell = diagnostic_http
     await _seed_diag(shell)
-    models = (d.AuditResult, d.IndexStatus, d.Page[d.OutboxItem], d.Overview, d.ReflectResult)
-    for (op, suffix), model in zip(S10, models, strict=True):
+    for op, suffix in S10:
         permission = "profile.read" if op in {"indexes.status", "overview"} else "audit.read"
         bearer, _ = shell.mint(permissions=(permission,))
         response = await _http(shell, suffix, bearer=bearer)
-        assert response.status == 200, response.body
-        assert set(response.json) == set(model.model_fields)
-        model.model_validate_json(response.body)
+        code(response, "E_CAPABILITY_UNAVAILABLE", 503)
+        assert set(response.json) == {"error"}
         wrong, _ = shell.mint(permissions=("audit.read" if permission == "profile.read" else "profile.read",))
         before = rows(shell)
         code(await _http(shell, suffix, bearer=wrong), "E_PERMISSION_DENIED", 403)
@@ -350,8 +347,6 @@ async def test_s10_five_routes_mount_and_permissions(diagnostic_http, monkeypatc
     assert len(shell.mutation_specs) == 8
     assert len(shell.specs) + len(shell.mutation_specs) == 34
     code(await _http(shell, "unknown"), "E_NOT_FOUND", 404)
-
-
 @pytest.mark.parametrize(
     "kind",
     [
@@ -426,13 +421,13 @@ async def test_s10_audit_metrics_canaries(diagnostic_http, monkeypatch, caplog):
             return {name: (await session.execute(text(f'SELECT * FROM "{name}"'))).all() for name in names}
 
     before = await snapshot()
+    sql.clear()
     graph_before = scope.runtime.dependencies.graph.to_dict()
     original_begin, original_finish = shell.access.begin, shell.access.finish
     calls = []
 
     async def begin(ctx, op):
         ticket = await original_begin(ctx, op)
-        assert rows(shell)[-1]["state"] == "intent"
         calls.append(("begin", op))
         return ticket
 
@@ -445,21 +440,15 @@ async def test_s10_audit_metrics_canaries(diagnostic_http, monkeypatch, caplog):
     responses = []
     for op, suffix in S10:
         response = await _http(shell, suffix, query=b"limit=1" if op == "outbox.list" else b"")
-        assert response.status == 200, response.body
+        code(response, "E_CAPABILITY_UNAVAILABLE", 503)
+        assert set(response.json) == {"error"}
         responses.append(response)
-        assert rows(shell)[-1]["operation"] == op and rows(shell)[-1]["state"] == "terminal"
-        assert rows(shell)[-1]["result"] == "success"
-    assert len(rows(shell)) == 5 and len(calls) == 10
-    assert responses[2].json["items"][0]["memory_id"] == IDS[1]
-    assert responses[3].json["profile"]["storage_root"] is None
-    assert responses[3].json["writer_owned"] == shell.leases.snapshot()["alpha"].owned
+    assert calls == [] and rows(shell) == []
+    assert sql == []
     assert before == await snapshot()
     assert scope.runtime.dependencies.graph.to_dict() == graph_before
-    assert not any(
-        s.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP")) for s in sql
-    )
+    assert shell.leases.snapshot()["alpha"].admissions == 0
     _sweep(shell, caplog, responses)
-    calls.clear()
 
     async def fault(*a, **k):
         raise OSError(SECRETS[4])
@@ -467,33 +456,21 @@ async def test_s10_audit_metrics_canaries(diagnostic_http, monkeypatch, caplog):
     with monkeypatch.context() as m:
         m.setattr(shell.access, "begin", fault)
         m.setattr(shell.leases, "acquire", lambda *a: pytest.fail("begin failure acquired lease"))
-        code(await _http(shell, "audit"), "E_AUDIT_UNAVAILABLE", 503)
-    assert calls == [] and len(rows(shell)) == 5
+        code(await _http(shell, "audit"), "E_CAPABILITY_UNAVAILABLE", 503)
+    assert calls == [] and rows(shell) == []
     with monkeypatch.context() as m:
         m.setattr(shell.access, "finish", fault)
         response = await _http(shell, "audit")
-        code(response, "E_AUDIT_UNAVAILABLE", 503)
-    pending = rows(shell)[-1]
-    assert len(rows(shell)) == 6 and pending["state"] == "intent"
-    assert [r["request_id"] for r in rows(shell)].count(pending["request_id"]) == 1
-    import sqlite3
-
-    filename = shell.access._db.execute("PRAGMA database_list").fetchone()[2]
-    with sqlite3.connect(filename) as durable:
-        assert (
-            durable.execute("SELECT state FROM access_audit WHERE request_id=?", (pending["request_id"],)).fetchone()[0]
-            == "intent"
-        )
+        code(response, "E_CAPABILITY_UNAVAILABLE", 503)
+    assert rows(shell) == [] and calls == []
     _sweep(shell, caplog, [response])
     assert shell.leases.snapshot()["alpha"].admissions == 0
-
-
 @pytest.mark.asyncio
 async def test_s10_cross_profile_and_missing(diagnostic_http, monkeypatch, caplog):
     from tests.gateway.test_http_shell import code, request, rows
 
     shell = diagnostic_http
-    a = await _seed_diag(shell)
+    await _seed_diag(shell)
     await _seed_diag(shell, "beta", foreign=True)
     alpha, _ = shell.mint(profiles=("alpha",), permissions=("profile.read", "audit.read"))
     before = rows(shell)
@@ -506,32 +483,26 @@ async def test_s10_cross_profile_and_missing(diagnostic_http, monkeypatch, caplo
         for _, suffix in S10:
             code(await _http(shell, suffix, profile="beta", bearer=alpha), "E_PERMISSION_DENIED", 403)
     assert rows(shell) == before
-    out_a, out_b = await _http(shell, "outbox"), await _http(shell, "outbox", profile="beta")
-    assert [i["event_id"] for i in out_a.json["items"]] == list(IDS[3:5])
-    assert [i["event_id"] for i in out_b.json["items"]] == list(IDS[3:6])
-    topic = {**REFLECT, "mode": "confidence", "topic": SECRETS[6]}
-    reflected = await _http(shell, "reflect", body=topic)
-    other = await _http(shell, "reflect", profile="beta", body=topic)
-    assert reflected.status == other.status == 200
-    assert reflected.json["sections"] != other.json["sections"]
-    audit_a = await _http(shell, "audit", query=b"audit_type=receipts")
-    audit_b = await _http(shell, "audit", profile="beta", query=b"audit_type=receipts")
-    assert audit_a.status == audit_b.status == 200
-    assert not any(i["code"] == "RECEIPT_ORPHAN" for i in audit_a.json["findings"]["items"])
-    assert any(i["code"] == "RECEIPT_ORPHAN" for i in audit_b.json["findings"]["items"])
-    relation_a = await _http(shell, "reflect", body={**REFLECT, "mode": "relations"})
-    relation_b = await _http(shell, "reflect", profile="beta", body={**REFLECT, "mode": "relations"})
-    assert relation_a.status == relation_b.status == 200
-    assert relation_a.json["sections"] != relation_b.json["sections"]
-    assert IDS[5] not in out_a.body.decode() and IDS[7] not in audit_a.body.decode()
-    ov_a, ov_b = await _http(shell, "overview"), await _http(shell, "overview", profile="beta")
-    assert ov_a.json["facts"] == ov_b.json["facts"] == 1
-    assert ov_a.json["beliefs"] == ov_b.json["beliefs"] == 1
-    unknown, _ = shell.mint(profiles=("missing",), permissions=("profile.read",))
-    code(await _http(shell, "overview", profile="missing", bearer=unknown), "E_PROFILE_NOT_FOUND", 404)
+    responses = []
+    for profile in ("alpha", "beta"):
+        for op, suffix in S10:
+            response = await _http(
+                shell, suffix, profile=profile, query=b"limit=1" if op == "outbox.list" else b""
+            )
+            code(response, "E_CAPABILITY_UNAVAILABLE", 503)
+            responses.append(response)
+    missing, _ = shell.mint(profiles=("missing",), permissions=("profile.read", "audit.read"))
+    for op, suffix in S10:
+        response = await _http(
+            shell, suffix, profile="missing", bearer=missing, query=b"limit=1" if op == "outbox.list" else b""
+        )
+        code(response, "E_CAPABILITY_UNAVAILABLE", 503)
+        responses.append(response)
     from memory_server.transports.http.app import with_profile_ports
     from memory_server.transports.http.routes.profiles import bind_control_pending
 
+    shell.app.guard.pre_auth.buckets.clear()
+    shell.app.guard.per_token.buckets.clear()
     with_profile_ports(shell.app, pending_control=bind_control_pending(shell.registry, shell.store))
     disabled = await request(
         shell.app,
@@ -542,30 +513,16 @@ async def test_s10_cross_profile_and_missing(diagnostic_http, monkeypatch, caplo
         headers=[("Idempotency-Key", str(uuid4()))],
     )
     assert disabled.status == 200, disabled.body
-    code(await _http(shell, "overview", profile="beta"), "E_PROFILE_DISABLED", 409)
-    with monkeypatch.context() as m:
-
-        async def broken(*a, **k):
-            raise OSError(SECRETS[4])
-
-        m.setattr(a.runtime.dependencies.sqlite, "diagnostics_count", broken)
-        code(await _http(shell, "overview"), "E_STORAGE", 503)
-    shell.app.guard.profiles[("alpha", "profile.read")] = shell.config.retrieval_concurrency
-    code(await _http(shell, "overview"), "E_RATE_LIMIT", 429)
-    shell.app.guard.profiles.clear()
-    with monkeypatch.context() as m:
-
-        async def slow(*a, **k):
-            await asyncio.sleep(10)
-
-        m.setattr(a.runtime.dependencies.sqlite, "diagnostics_count", slow)
-        shell.app.config = __import__("dataclasses").replace(
-            shell.config, request_timeout_seconds=0.05, header_timeout_seconds=0.05
+    for op, suffix in S10:
+        response = await _http(
+            shell, suffix, profile="beta", query=b"limit=1" if op == "outbox.list" else b""
         )
-        code(await _http(shell, "overview"), "E_TIMEOUT", 504)
-    _sweep(shell, caplog, [out_a, out_b, reflected, other, audit_a, audit_b, ov_a, ov_b])
-
-
+        code(response, "E_CAPABILITY_UNAVAILABLE", 503)
+        responses.append(response)
+    for response in responses:
+        assert not any(ident.encode() in response.body for ident in IDS)
+        assert not any(secret.encode() in response.body for secret in SECRETS)
+    _sweep(shell, caplog, responses)
 @pytest.mark.asyncio
 async def test_s10_request_size_and_audit_cursor(diagnostic_http):
     from tests.gateway.test_http_shell import code, rows
@@ -585,10 +542,8 @@ async def test_s10_request_size_and_audit_cursor(diagnostic_http):
         code(await _http(shell, suffix, query=b"unknown=1"), "E_VALIDATION", 422)
         code(await _http(shell, suffix, body=b"{}"), "E_VALIDATION", 422)
         assert rows(shell) == []
-    result = await _http(shell, "audit")
-    assert result.status == 200 and len(rows(shell)) == 1
-
-
+    code(await _http(shell, "audit"), "E_CAPABILITY_UNAVAILABLE", 503)
+    assert rows(shell) == []
 @pytest.mark.asyncio
 async def test_s10_provider_log_scope_isolation(diagnostic_http, monkeypatch, caplog):
     from tests.gateway.test_http_shell import code
@@ -599,52 +554,27 @@ async def test_s10_provider_log_scope_isolation(diagnostic_http, monkeypatch, ca
     assert vector is not None
     client = await vector._get_table()
     assert client is not None
+    called = []
 
     def broken(*a, **k):
+        called.append(1)
         raise RuntimeError(SECRETS[4])
 
     logger = logging.getLogger("memory_server.providers.lancedb_provider")
     with monkeypatch.context() as m, caplog.at_level(logging.ERROR):
         m.setattr(type(client), "count_rows", broken)
         response = await _http(shell, "indexes/status")
-        code(response, "E_VECTOR_BACKEND", 503)
-        records = [r for r in caplog.records if r.name == logger.name]
-        assert records and all(r.args == () and r.exc_info is None and r.exc_text is None for r in records)
-        assert all(SECRETS[4] not in repr(vars(r)) for r in records)
+        code(response, "E_CAPABILITY_UNAVAILABLE", 503)
+        assert called == []
+        records = [
+            r
+            for r in caplog.records
+            if r.name in (logger.name, "memory_server.api.reflect")
+        ]
+        assert not records
         logger.error("outside %s", SECRETS[4])
         assert caplog.records[-1].args == (SECRETS[4],)
     assert shell.leases.snapshot()["alpha"].admissions == 0
-    import threading
-
-    started, release = threading.Event(), threading.Event()
-
-    def blocked(*a, **k):
-        started.set()
-        assert release.wait(5)
-        logger.error("native %s", SECRETS[4], exc_info=True)
-        return 0
-
-    with monkeypatch.context() as m, caplog.at_level(logging.ERROR):
-        m.setattr(type(client), "count_rows", blocked)
-        task = asyncio.create_task(_http(shell, "indexes/status"))
-        try:
-            assert await asyncio.to_thread(started.wait, 5)
-            caplog.clear()
-            logger.error("concurrent %s", "ordinary")
-            assert caplog.records[-1].args == ("ordinary",)
-            task.cancel()
-            await asyncio.sleep(0.02)
-            assert not task.done() and shell.leases.snapshot()["alpha"].admissions == 1
-        finally:
-            release.set()
-        code(await asyncio.wait_for(task, 5), "E_TIMEOUT", 504)
-        assert any(r.msg == "diagnostics backend failure" and r.args == () for r in caplog.records)
-        assert all(SECRETS[4] not in repr(vars(r)) for r in caplog.records)
-        logger.error("after cancel %s", "ordinary-after")
-        assert caplog.records[-1].args == ("ordinary-after",)
-    assert shell.leases.snapshot()["alpha"].admissions == 0
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["overview", "evidence_audit"])
 async def test_s10_reflect_evidence_failure_log_scope(diagnostic_http, caplog, mode):
@@ -671,24 +601,17 @@ async def test_s10_reflect_evidence_failure_log_scope(diagnostic_http, caplog, m
             response = await _http(shell, "reflect", body={**REFLECT, "mode": mode})
     finally:
         event.remove(engine, "before_cursor_execute", evidence_fault)
-    assert faults, "HTTP reflect did not execute the borrowed evidence query"
-    code(response, "E_STORAGE", 503)
+    assert faults == [], "HTTP reflect executed the borrowed evidence query"
+    code(response, "E_CAPABILITY_UNAVAILABLE", 503)
     for key in ("message", "details", "request_id"):
         assert canary not in json.dumps(response.json["error"][key])
     assert canary not in response.body.decode()
-    assert rows(shell)[-1]["operation"] == "reflect"
-    assert rows(shell)[-1]["state"] == "terminal"
+    assert response.json["error"]["details"] in ({}, None)
+    assert rows(shell) == []
     assert shell.leases.snapshot()["alpha"].admissions == 0
     records = [record for record in caplog.records if record.name == logger.name]
-    assert records, "real ReflectEngine evidence failure was not logged"
+    assert not records
     assert canary not in caplog.text
-    for record in records:
-        assert record.msg == "diagnostics backend failure"
-        assert record.args == ()
-        assert record.exc_info is None
-        assert record.exc_text is None
-        assert record.stack_info is None
-        assert canary not in record.getMessage()
 
     caplog.clear()
     with caplog.at_level(logging.ERROR, logger=logger.name):
@@ -699,8 +622,6 @@ async def test_s10_reflect_evidence_failure_log_scope(diagnostic_http, caplog, m
     assert record.args == (canary,)
     assert record.getMessage() == "outside diagnostics " + canary
     assert canary in caplog.text
-
-
 @pytest.mark.asyncio
 async def test_s10_http_canary_modes_and_identifiers(diagnostic_http, caplog):
     from tests.gateway.test_http_shell import code, rows
@@ -710,7 +631,7 @@ async def test_s10_http_canary_modes_and_identifiers(diagnostic_http, caplog):
     responses = []
     for mode in ("overview", "topics", "contradictions", "confidence", "decay", "evidence_audit", "relations"):
         response = await _http(shell, "reflect", body={**REFLECT, "mode": mode, "context": SECRETS[7]})
-        assert response.status == 200, response.body
+        code(response, "E_CAPABILITY_UNAVAILABLE", 503)
         responses.append(response)
     for suffix, query in (("audit", b"query=" + SECRETS[5].encode()), ("outbox", b"cursor=" + SECRETS[8].encode())):
         before = rows(shell)
@@ -727,14 +648,13 @@ async def test_s10_http_canary_modes_and_identifiers(diagnostic_http, caplog):
             text("UPDATE outbox_entries SET record_id=:unsafe WHERE id=:id"), {"unsafe": SECRETS[9], "id": IDS[3]}
         )
     response = await _http(shell, "outbox")
-    code(response, "E_STORAGE", 503)
+    code(response, "E_CAPABILITY_UNAVAILABLE", 503)
     responses.append(response)
     safe = await _http(shell, "outbox", query=("memory_id=" + IDS[1]).encode())
-    assert safe.status == 200 and [r["event_id"] for r in safe.json["items"]] == [IDS[4]]
+    code(safe, "E_CAPABILITY_UNAVAILABLE", 503)
     responses.append(safe)
+    assert rows(shell) == []
     _sweep(shell, caplog, responses)
-
-
 @pytest.mark.asyncio
 async def test_s10_tcp_publication(diagnostic_http):
     from tests.gateway.test_http_security import wire
@@ -751,9 +671,10 @@ async def test_s10_tcp_publication(diagnostic_http):
                 body=json.dumps(REFLECT).encode() if suffix == "reflect" else b"",
                 headers={"Authorization": "Bearer " + shell.bearer, "Content-Type": "application/json"},
             )
-            assert status == 200 and "error" not in payload, payload
-
-
+            assert status == 503, payload
+            assert set(payload) == {"error"}
+            assert set(payload["error"]) == {"code", "message", "request_id", "details"}
+            assert payload["error"]["code"] == "E_CAPABILITY_UNAVAILABLE"
 @pytest.mark.asyncio
 async def test_s10_binder_optional_errors_are_narrow(diagnostic_http, monkeypatch):
     from memory_server.application.errors import UnknownDependencyError

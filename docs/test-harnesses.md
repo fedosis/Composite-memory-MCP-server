@@ -18,7 +18,7 @@ non-executable, failing, or timed-out interpreter fails with a clear diagnostic.
 Child environments disable bytecode writes and place HOME, HERMES_HOME, TMPDIR,
 SQLite, LanceDB and graph snapshots beneath their disposable root.
 
-Default parity coverage keeps the 16-tool inventory, all 21 happy-path success
+Default parity coverage keeps the 18-tool inventory, all 21 happy-path success
 and transcript-hash assertions, all 16 invalid-input cases (error flags/prefixes
 except the existing ping/metrics exceptions), graph key order/set, projection
 JSON/error flags, non-projection reraising, imports, and single-service dispatch.

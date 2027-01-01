@@ -199,13 +199,13 @@ async def test_stage_status_matrix(gateway, monkeypatch):
 
         with monkeypatch.context() as patch:
             patch.setattr(router._vector_provider, "search", fail)
-            result = await port.execute(ctx, _command())
-            assert any(f.source == "semantic" and f.code == "E_VECTOR_BACKEND" for f in result.degraded)
-            assert store.observers[-1].stage_status["semantic"] == "failed"
+            with pytest.raises(HttpError) as error:
+                await port.execute(ctx, _command())
+            assert error.value.code == "E_PROJECTION_UNAVAILABLE"
             count = len(store.observers)
             with pytest.raises(HttpError) as error:
                 await port.execute(ctx, _command("semantic"))
-            assert error.value.code == "E_VECTOR_BACKEND" and len(store.observers) == count
+            assert error.value.code == "E_PROJECTION_UNAVAILABLE" and len(store.observers) == count
         with monkeypatch.context() as patch:
             patch.setattr(retrieval, "_get_embedding_router", None)
             result = await port.execute(ctx, _command())
