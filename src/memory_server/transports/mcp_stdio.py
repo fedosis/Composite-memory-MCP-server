@@ -69,6 +69,7 @@ from memory_server.providers.sqlite_provider import SQLiteProvider
 from memory_server.router.graph_router import GraphRouter
 from memory_server.runtime.dependencies import RuntimeDependencies
 from memory_server.runtime.errors import RuntimeNotReadyError
+from memory_server.runtime.local_vector import RuntimeLanceDBProvider
 from memory_server.runtime.runtime import ShutdownReport
 from memory_server.runtime.runtime_factory import RuntimeFactory
 from memory_server.services.ingestion_service import reinforce_belief_item
@@ -277,6 +278,17 @@ class MCPComposition:
             await handle.result()
         except ImportError:
             logger.warning("SentenceTransformer pre-import failed; lazy error/retry path remains enabled")
+
+        if isinstance(self.runtime.dependencies.vector, RuntimeLanceDBProvider):
+            # First-write prewarm, so the first vector flush can run during EOF
+            # without having to import the backend in the shutdown window.
+            handle = await self.runtime.submit_native(
+                importlib.import_module, "lancedb", kind="mcp-vector-import"
+            )
+            try:
+                await handle.result()
+            except Exception:
+                logger.warning("LanceDB pre-import failed; normal vector retry remains enabled")
 
     async def close(self) -> Any:
         return await self.runtime.close()

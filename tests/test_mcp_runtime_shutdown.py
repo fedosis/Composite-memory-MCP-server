@@ -537,13 +537,14 @@ async def test_mcp_eof_waits_for_native_embedding_before_releasing_storage(tmp_p
     _v1_run(_v1_ini(db), "upgrade", "head")
     entered, release, eof, unlocked = (root / n for n in ("entered", "release", "eof", "unlocked"))
     driver = f"""
-import json, time
+import json, sys, time
 from pathlib import Path
 from memory_server.providers.embedding_provider import SentenceTransformerEmbeddingProvider
 from memory_server.transports.mcp_stdio import _MCPRuntimeHooks, _runtime_or_raise
 from memory_server.storage_lock import RuntimeStorageLock
 root = Path({str(root)!r})
 def embed(self, texts):
+    assert 'lancedb' in sys.modules, 'the first write must prewarm LanceDB before enqueue'
     with (root / 'batches').open('a') as batches:
         batches.write(f"{{len(texts)}}\\n")
     (root / 'entered').touch()

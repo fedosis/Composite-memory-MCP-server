@@ -31,10 +31,12 @@ def provider():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("create_directory", [False, True])
 async def test_empty_store_count_and_optimize_do_not_create_table(tmp_path, create_directory):
+    from memory_server.runtime.local_vector import RuntimeLanceDBProvider
+
     root = tmp_path / "lancedb"
     if create_directory:
         root.mkdir()
-    provider = LanceDBProvider(db_path=str(root))
+    provider = RuntimeLanceDBProvider(db_path=str(root))
 
     assert await provider.count_points() == 0
     assert await provider.optimize() is True
@@ -43,7 +45,7 @@ async def test_empty_store_count_and_optimize_do_not_create_table(tmp_path, crea
 
     assert await provider.upsert(point_id="point", vector=[0.1] * 384)
     await provider.close()
-    reopened = LanceDBProvider(db_path=str(root))
+    reopened = RuntimeLanceDBProvider(db_path=str(root))
     assert await reopened.count_points() == 1
     assert await reopened.optimize() is True
     await reopened.close()

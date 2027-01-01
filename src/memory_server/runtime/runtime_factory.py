@@ -139,9 +139,9 @@ def build_vector(runtime: Any) -> Any:
             distance=config.vector_metric,
             settings=settings,
         )
-    from memory_server.providers.lancedb_provider import LanceDBProvider
+    from memory_server.runtime.local_vector import RuntimeLanceDBProvider
 
-    return LanceDBProvider(
+    return RuntimeLanceDBProvider(
         db_path=str(config.vector_local_path),
         table=config.vector_collection,
         metric=config.vector_metric,
