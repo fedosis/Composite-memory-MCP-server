@@ -29,6 +29,27 @@ def provider():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("create_directory", [False, True])
+async def test_empty_store_count_and_optimize_do_not_create_table(tmp_path, create_directory):
+    root = tmp_path / "lancedb"
+    if create_directory:
+        root.mkdir()
+    provider = LanceDBProvider(db_path=str(root))
+
+    assert await provider.count_points() == 0
+    assert await provider.optimize() is True
+    assert root.exists() == create_directory
+    assert not list(root.glob("*"))
+
+    assert await provider.upsert(point_id="point", vector=[0.1] * 384)
+    await provider.close()
+    reopened = LanceDBProvider(db_path=str(root))
+    assert await reopened.count_points() == 1
+    assert await reopened.optimize() is True
+    await reopened.close()
+
+
+@pytest.mark.asyncio
 class TestLanceDBCollectionManagement:
     """Test table (collection) CRUD operations."""
 

@@ -48,7 +48,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m venv .venv
-          .venv/bin/python -m pip install -e ".[dev]"
+          .venv/bin/python -m pip install -e ".[dev]" "mcp==1.30.0"
       - uses: actions/checkout@v4
         with:
           repository: NousResearch/hermes-agent
@@ -96,7 +96,25 @@ jobs:
         env:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
-        run: TMPDIR="$CMMS_C00_SCRATCH" PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH" ./scripts/run-tests.sh tests/ -q -k "not integration and not e2e and not benchmark and not loadtest and not migration"
+        run: TMPDIR="$CMMS_C00_SCRATCH" PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH" ./scripts/run-tests.sh tests/ -q -k "not integration and not e2e and not benchmark and not loadtest and not migration" --ignore=tests/test_v1_owner_identity.py
+      - name: Run frozen V1 capsule
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' \
+            cb761d736599be717987042261424e284dbed232a9cd1bd49dbe375e5f34d27a tests/test_v1_owner_identity.py \
+            4ce6eb8f62fcdafd1dfbcdc70b1d47c445bdcec1a0f07a11ac2042d5c00dce22 tests/fixtures/v1-base-wire-contract.json | sha256sum --check
+          for path in /candidate /scratch /inputs; do test ! -e "$path"; done
+          sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /candidate /scratch /inputs
+          git archive HEAD | tar -xf - -C /candidate
+          install -m 0444 tests/fixtures/v1-base-wire-contract.json /inputs/base-wire-contract.json
+          mkdir -m 0700 /scratch/{home,hermes,tmp,cache,report}
+          bin="$GITHUB_WORKSPACE/.venv/bin"
+          cd /scratch
+          env -i PATH="$bin:/usr/bin:/bin" HOME=/scratch/home HERMES_HOME=/scratch/hermes TMPDIR=/scratch/tmp \
+            XDG_CACHE_HOME=/scratch/cache LANG=C.UTF-8 LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
+            PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/candidate/src:/candidate \
+            HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 "$bin/python" -m pytest -vv -o faulthandler_timeout=90 \
+            -p no:cacheprovider --basetemp=/scratch/test /candidate/tests/test_v1_owner_identity.py
 
   integration-tests:
     runs-on: ubuntu-latest

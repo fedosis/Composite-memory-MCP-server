@@ -59,6 +59,21 @@ def _indexes(conn):
     return [tuple(row) for row in conn.execute("PRAGMA index_list('facts')")]
 
 
+def _upgrade_occupied_f1_db(db):
+    from tests.test_migration_fact_dedup import run_upgrade, write_copy_ini
+    from tests.test_v1_owner_identity import _historical_v1_fact
+
+    db.touch()
+    ini = db.with_suffix(".ini")
+    write_copy_ini(ini, db.resolve())
+    result = run_upgrade(db, ini, target="0007")
+    assert result.returncode == 0, result.stderr
+    with sqlite3.connect(db) as conn:
+        _historical_v1_fact(conn)
+    result = run_upgrade(db, ini, target="head")
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.asyncio
 async def test_f1_fresh_and_upgraded_schema_have_same_fact_contract(tmp_path):
     fresh = tmp_path / "fresh.db"
@@ -67,18 +82,7 @@ async def test_f1_fresh_and_upgraded_schema_have_same_fact_contract(tmp_path):
     await provider.initialize()
     await provider.close()
 
-    from tests.test_migration_fact_dedup import run_upgrade, write_copy_ini
-    from tests.test_v1_owner_identity import _historical_v1_fact
-
-    upgraded.touch()
-    ini = tmp_path / "upgrade.ini"
-    write_copy_ini(ini, upgraded.resolve())
-    result = run_upgrade(upgraded, ini, target="0007")
-    assert result.returncode == 0, result.stderr
-    with sqlite3.connect(upgraded) as conn:
-        _historical_v1_fact(conn)
-    result = run_upgrade(upgraded, ini, target="head")
-    assert result.returncode == 0, result.stderr
+    _upgrade_occupied_f1_db(upgraded)
 
     def dedup_indexes(conn):
         rows = conn.execute(
@@ -117,14 +121,8 @@ def test_f1_fact_orm_computes_missing_canonical_key():
 
 @pytest.mark.asyncio
 async def test_f1_real_provider_upgrade_remember_learn_and_reinforce(tmp_path):
-    from tests.test_migration_fact_dedup import create_fixture_database, run_upgrade, write_copy_ini
-
     db = tmp_path / "provider-upgrade.db"
-    create_fixture_database(db)
-    ini = tmp_path / "upgrade.ini"
-    write_copy_ini(ini, db.resolve())
-    result = run_upgrade(db, ini)
-    assert result.returncode == 0, result.stderr
+    _upgrade_occupied_f1_db(db)
 
     provider = SQLiteProvider(url=f"sqlite+aiosqlite:///{db}")
     await provider.initialize()

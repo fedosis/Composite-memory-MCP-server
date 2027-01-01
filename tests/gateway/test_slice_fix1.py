@@ -69,7 +69,7 @@ async def test_fix1_like_matches_literal_characters(provider, query):
         event.listen(provider.engine.sync_engine, "before_cursor_execute", trace)
         try:
             assert [f.id for f in await repo.search(text=query)] == ["literal"]
-            assert "ESCAPE '\\'" in statements[-1]
+            assert any("ESCAPE '\\'" in sql and "FROM facts" in sql for sql in statements), statements
         finally:
             event.remove(provider.engine.sync_engine, "before_cursor_execute", trace)
 

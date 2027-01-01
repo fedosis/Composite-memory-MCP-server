@@ -210,6 +210,9 @@ class _FakeComposition:
     def __init__(self, retrieval=None):
         self.runtime = _FakeRuntime()
         self.app = SimpleNamespace(retrieval=retrieval)
+    async def prepare_embedding_import(self):
+        # This application fixture deliberately has no embedder or outbox worker.
+        pass
     async def get_graph_router(self):
         raise RuntimeError("E_PROJECTION_UNAVAILABLE: test graph")
 def _install_fake_mcp(monkeypatch, provider, retrieval=None):

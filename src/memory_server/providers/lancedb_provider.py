@@ -534,8 +534,22 @@ class LanceDBProvider:
                 f"lancedb list_collections failed: {exc}"
             ) from exc
 
+    def _is_empty_local_store(self) -> bool:
+        # Counting and compaction do not need to create an empty table.
+        path = Path(self._db_path)
+        if self._db is not None or not path.is_absolute():
+            return False
+        try:
+            return next(path.iterdir(), None) is None
+        except FileNotFoundError:
+            return not path.is_symlink()
+        except OSError:
+            return False
+
     async def count_points(self, collection: str | None = None) -> int:
         """Return the number of vector rows in the collection/table."""
+        if self._is_empty_local_store():
+            return 0
         try:
             table = await self._get_table(collection)
             return int(await self._blocking(table.count_rows))
@@ -1003,6 +1017,8 @@ class LanceDBProvider:
         Returns:
             True on success.
         """
+        if self._is_empty_local_store():
+            return True
         try:
             table = await self._get_table(collection)
             await self._run(
